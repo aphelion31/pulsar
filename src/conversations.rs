@@ -1911,6 +1911,14 @@ async fn create(
     if let Some(a) = assignee {
         require_member(&st.db, account_id, a).await?;
     }
+    if let Some(t) = num(&b["team_id"]).filter(|t| *t > 0) {
+        let ok: Option<i32> = sqlx::query_scalar("SELECT 1 FROM teams WHERE id = $1 AND account_id = $2")
+            .bind(t)
+            .bind(account_id)
+            .fetch_optional(&st.db)
+            .await?;
+        ok.ok_or_else(ApiError::not_found)?;
+    }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO conversations (account_id, inbox_id, status, assignee_id, contact_id, contact_inbox_id, team_id,
             additional_attributes, custom_attributes, last_activity_at, created_at, updated_at)
