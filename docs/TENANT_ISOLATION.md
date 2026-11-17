@@ -18,6 +18,13 @@ every id reaching the statement comes from an earlier account-scoped lookup, and
 ## Known limits
 
 - The guard test only reads string literals. SQL assembled with `format!` is checked per literal fragment.
+- What is left in the baseline (118 statements) falls in four groups:
+  - help center articles and categories, scoped through `portal_id` (the portal lookup ties it to the account);
+  - channel webhooks and inbound email (Twilio, Telegram, LINE, email), scoped through `inbox_id`, which the
+    verified channel supplies;
+  - system jobs that work across accounts by design (`scheduler.rs`, the event outbox, `platform.rs`);
+  - reads and workers that receive an id an account-scoped handler already resolved (`data_imports.rs`,
+    `dyte.rs`, `shopify.rs`, child deletes when a conversation is destroyed, label helpers).
 - The baseline is debt: statements that are safe only because a previous query scoped the id. The help center
   queries are scoped through `portal_id`, which the portal lookup ties to the account.
 - The probe covers routes whose id source it can create through the API. It prints how many routes had none.

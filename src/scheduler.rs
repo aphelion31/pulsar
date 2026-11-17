@@ -161,8 +161,9 @@ async fn auto_resolve(st: &AppState) -> anyhow::Result<()> {
                     .await
                     .ok();
             }
-            sqlx::query("UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now() WHERE id = $1 AND status = 0")
+            sqlx::query("UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now() WHERE id = $1 AND status = 0 AND account_id = $2")
                 .bind(id)
+                .bind(c.account_id)
                 .execute(&st.db)
                 .await?;
             let content_attributes = json!({ "activity": { "type": "conversation_status_changed", "status": "resolved" } });

@@ -288,9 +288,10 @@ async fn events(
     )
     .await?;
     // MessageBuilder#campaign_id stores it in message additional_attributes
-    sqlx::query("UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object('campaign_id', $2::bigint) WHERE id = $1")
+    sqlx::query("UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object('campaign_id', $2::bigint) WHERE id = $1 AND account_id = $3")
         .bind(m["id"].as_i64().unwrap_or_default())
         .bind(campaign_id)
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
     Ok(Json(json!({})))
@@ -1018,8 +1019,9 @@ async fn update_last_seen(
         return Ok(Json(json!({})));
     };
     if let Some(c) = latest_conv(&st.db, &w, s.c.ci_id).await? {
-        sqlx::query("UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1")
+        sqlx::query("UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1 AND account_id = $2")
             .bind(c.id as i32)
+            .bind(w.account_id)
             .execute(&st.db)
             .await?;
     }
@@ -1074,8 +1076,9 @@ async fn toggle_status(
         .await?
         .ok_or_else(ApiError::not_found)?;
     if c.status != 1 {
-        sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1 AND account_id = $2")
             .bind(c.id as i32)
+            .bind(w.account_id)
             .execute(&st.db)
             .await?;
         let c = reload(&st.db, c.id).await?;
@@ -1244,10 +1247,11 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1",
+               updated_at = now() WHERE id = $1 AND account_id = $3",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
         // message_updated drives the CSAT response builder (csat_survey_listener.rb) and webhooks
@@ -1437,9 +1441,10 @@ async fn contact_destroy_custom_attributes(
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
     let s = required(&st, &w, &headers).await?;
     let keys = string_list(&b["custom_attributes"]);
-    sqlx::query("UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now() WHERE id = $1::bigint")
+    sqlx::query("UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now() WHERE id = $1::bigint AND account_id = $3")
         .bind(s.c.contact_id)
         .bind(&keys)
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
     let fresh = find_contact(&st.db, &w, &s.c.source_id)
@@ -1476,10 +1481,11 @@ async fn conv_set_custom_attributes(
         json!({})
     };
     sqlx::query(
-        "UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1",
+        "UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
     )
     .bind(c.id)
     .bind(&attrs)
+    .bind(w.account_id)
     .execute(&st.db)
     .await?;
     Ok(Json(json!({ "custom_attributes": attrs })))
@@ -1500,10 +1506,11 @@ async fn conv_destroy_custom_attributes(
     let keys = string_list(&b["custom_attribute"]);
     let attrs: Value = sqlx::query_scalar(
         "UPDATE conversations SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now()
-         WHERE id = $1 RETURNING custom_attributes",
+         WHERE id = $1 AND account_id = $3 RETURNING custom_attributes",
     )
     .bind(c.id)
     .bind(&keys)
+    .bind(w.account_id)
     .fetch_one(&st.db)
     .await?;
     Ok(Json(json!({ "custom_attributes": attrs })))

@@ -1,6 +1,5 @@
 # Reviewed SQL that touches an account_id table without mentioning account_id.
 # key = file|fnv1a(normalized sql)|tables. Regenerate with TENANT_SCOPE_UPDATE=1 cargo test --test tenant_scope
-src/assignment_policies.rs|53998bb2455910ee|inboxes  # 213: SELECT id FROM inboxes WHERE id=$1 FOR UPDATE
 src/auth.rs|f76ba5a10348190f|account_users  # 266: UPDATE users SET encrypted_password=$1, reset_password_token=NULL, reset_password_sent_at=NULL, confirmation_t
 src/channels/line.rs|457b9d5145f1a509|channel_line  # 59: SELECT 1 FROM channel_line WHERE line_channel_id = $1 LIMIT 1
 src/channels/line.rs|8c11ed05e27bcbc4|messages  # 174: SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1
@@ -93,14 +92,7 @@ src/help_center.rs|e8f1bd9b44f240f6|articles  # 1065: UPDATE articles SET associ
 src/inbox_actions.rs|21c152f02d9ee13b|channel_whatsapp  # 73: SELECT provider FROM channel_whatsapp WHERE id::bigint = $1
 src/inbox_actions.rs|769a4aa3cafc3ced|channel_twilio_sms  # 81: SELECT COALESCE(medium, 0) FROM channel_twilio_sms WHERE id::bigint = $1
 src/listeners/automation.rs|154e4cd2df66acb8|messages  # 920: SELECT sender_id FROM messages WHERE conversation_id = $1 AND message_type = 1 AND NOT private AND sender_type
-src/listeners/automation.rs|59c975ac81ea32a1|contacts  # 1052: UPDATE contacts SET blocked = true, updated_at = now() WHERE id = $1
-src/listeners/automation.rs|7a3677c726e7d344|conversations  # 1058: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL WHERE
-src/listeners/automation.rs|95e78624ada80045|conversations  # 1120: UPDATE conversations SET status = $1, status_changed_at = now(), updated_at = now() WHERE id = $2
-src/listeners/automation.rs|b8ad99bfc6350bb3|conversations  # 1085: UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1
-src/listeners/automation.rs|ba71c70e3d6650e4|conversations  # 1076: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL, firs
 src/listeners/automation.rs|f10fa92c7a365bd5|contacts  # 192: SELECT id::bigint AS id, name, email, phone_number, identifier, blocked, additional_attributes, custom_attribu
-src/listeners/automation.rs|f4a21f73f32be7a0|conversations  # 1102: UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2
-src/listeners/automation.rs|fdb7aa1b67103c40|conversations  # 1067: UPDATE conversations SET status = 3, status_changed_at = now(), updated_at = now() WHERE id = $1
 src/listeners/csat.rs|5ee796bdf42d6855|csat_survey_responses  # 86: UPDATE csat_survey_responses SET rating = $2, feedback_message = $3, updated_at = now() WHERE message_id = $1
 src/listeners/notifications.rs|4f50038e3832b22e|conversation_participants  # 172: SELECT user_id::bigint FROM conversation_participants WHERE conversation_id = $1::bigint
 src/listeners/notifications.rs|602c33d08b090899|contacts  # 235: SELECT blocked FROM contacts WHERE id = $1::bigint
@@ -116,22 +108,13 @@ src/public_api.rs|48180073e25004b9|contacts  # 358: SELECT ci.source_id, ci.pubs
 src/public_api.rs|abc300bb67fcc5c4|messages  # 118: UPDATE messages SET content_attributes = jsonb_set(coalesce(content_attributes::jsonb,'{}'::jsonb), '{submitte
 src/scheduler.rs|757373bcb111e39e|notifications  # 48: UPDATE notifications SET meta = COALESCE(meta, '{}'::jsonb) || jsonb_build_object('last_snoozed_at', snoozed_u
 src/scheduler.rs|c1e6e75f53fc9d5a|conversations  # 35: UPDATE conversations SET status = 0, snoozed_until = NULL, status_changed_at = now(), updated_at = now() WHERE
-src/scheduler.rs|f6d8e92cde3bf310|conversations  # 98: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now() WHERE id = $1 AND status = 
 src/shopify.rs|3e18f803935203a5|integrations_hooks  # 606: SELECT id::bigint, COALESCE(settings, '{}'::jsonb) FROM integrations_hooks WHERE app_id = 'shopify' AND LOWER(
 src/shopify.rs|f56423299e14baec|integrations_hooks  # 532: UPDATE integrations_hooks SET access_token = $2, status = 1, reference_id = $3, settings = $4, updated_at = no
 src/shopify.rs|f67d092851d11c27|integrations_hooks  # 625: DELETE FROM integrations_hooks WHERE id = $1::bigint
-src/storage.rs|1d7dd9e62b9cd16d|conversations  # 482: UPDATE conversations SET last_activity_at = now(), updated_at = now(), first_reply_created_at = CASE WHEN NOT 
-src/storage.rs|41547d63d9dfc06c|messages  # 508: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
-src/widget.rs|0061ddc03d6cc145|messages  # 926: SELECT {MSG_COLS} FROM messages m WHERE m.id::bigint = $1
-src/widget.rs|15363a67581e39aa|contacts  # 1095: UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = no
-src/widget.rs|18269e433613944f|messages  # 956: UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json
-src/widget.rs|373d630b18960459|conversations  # 806: UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1
-src/widget.rs|3b5c7412266fe746|messages  # 205: UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object(
-src/widget.rs|41547d63d9dfc06c|messages  # 964: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
-src/widget.rs|43294c4941e13c09|working_hours  # 685: SELECT COALESCE(json_agg(json_build_object('day_of_week', day_of_week, 'open_hour', open_hour, 'open_minutes',
+src/storage.rs|41547d63d9dfc06c|messages  # 509: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
+src/widget.rs|0061ddc03d6cc145|messages  # 929: SELECT {MSG_COLS} FROM messages m WHERE m.id::bigint = $1
+src/widget.rs|41547d63d9dfc06c|messages  # 968: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
+src/widget.rs|43294c4941e13c09|working_hours  # 686: SELECT COALESCE(json_agg(json_build_object('day_of_week', day_of_week, 'open_hour', open_hour, 'open_minutes',
 src/widget.rs|4fbbe45f0b17fbfc|conversations  # 173: SELECT 1 FROM conversations WHERE contact_inbox_id = $1 LIMIT 1
-src/widget.rs|55e0e31d8f30bbf5|conversations  # 912: SELECT {CONV_COLS} FROM conversations c WHERE c.id = $1
-src/widget.rs|62c610593295f4f1|conversations  # 845: UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1
-src/widget.rs|660a7d27d3c9c61b|conversations  # 1114: UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1
-src/widget.rs|7d6ad9c277274477|conversations  # 1125: UPDATE conversations SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at
-src/widget.rs|a6495f0fc3d90b54|channel_web_widgets  # 1053: SELECT hmac_token FROM channel_web_widgets WHERE website_token = $1
+src/widget.rs|55e0e31d8f30bbf5|conversations  # 915: SELECT {CONV_COLS} FROM conversations c WHERE c.id = $1
+src/widget.rs|a6495f0fc3d90b54|channel_web_widgets  # 1057: SELECT hmac_token FROM channel_web_widgets WHERE website_token = $1

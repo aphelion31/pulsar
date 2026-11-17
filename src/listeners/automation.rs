@@ -1096,43 +1096,48 @@ async fn execute_rule(
             "mute_conversation" => {
                 if let Some(cid) = conv.contact_id {
                     sqlx::query(
-                        "UPDATE contacts SET blocked = true, updated_at = now() WHERE id = $1",
+                        "UPDATE contacts SET blocked = true, updated_at = now() WHERE id = $1 AND account_id = $2",
                     )
                     .bind(cid)
+                    .bind(conv.account_id)
                     .execute(&st.db)
                     .await?;
                 }
                 sqlx::query(
-                    "UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL WHERE id = $1",
+                    "UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL WHERE id = $1 AND account_id = $2",
                 )
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
 
             "snooze_conversation" => {
                 sqlx::query(
-                    "UPDATE conversations SET status = 3, status_changed_at = now(), updated_at = now() WHERE id = $1",
+                    "UPDATE conversations SET status = 3, status_changed_at = now(), updated_at = now() WHERE id = $1 AND account_id = $2",
                 )
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
 
             "resolve_conversation" => {
                 sqlx::query(
-                    "UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL, first_reply_created_at = COALESCE(first_reply_created_at, now()) WHERE id = $1",
+                    "UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL, first_reply_created_at = COALESCE(first_reply_created_at, now()) WHERE id = $1 AND account_id = $2",
                 )
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
 
             "open_conversation" => {
                 sqlx::query(
-                    "UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1",
+                    "UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1 AND account_id = $2",
                 )
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
@@ -1147,10 +1152,11 @@ async fn execute_rule(
                     _ => None,
                 };
                 sqlx::query(
-                    "UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(prio_val)
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
@@ -1165,10 +1171,11 @@ async fn execute_rule(
                     _ => 0,
                 };
                 sqlx::query(
-                    "UPDATE conversations SET status = $1, status_changed_at = now(), updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET status = $1, status_changed_at = now(), updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(s_val)
                 .bind(conv.id)
+                .bind(conv.account_id)
                 .execute(&st.db)
                 .await?;
             }
@@ -1217,8 +1224,9 @@ async fn execute_rule(
                         .await?;
 
                         if let Some(mid) = msg_id {
-                            let _ = sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1")
+                            let _ = sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2")
                                 .bind(conv.id)
+                                .bind(conv.account_id)
                                 .execute(&st.db)
                                 .await;
                             for (blob_id, fname, ct) in blobs {
@@ -1269,10 +1277,11 @@ async fn execute_rule(
                     .await?;
                     if exists.is_some() && conv.sla_policy_id.is_none() {
                         sqlx::query(
-                            "UPDATE conversations SET sla_policy_id = $1, updated_at = now() WHERE id = $2",
+                            "UPDATE conversations SET sla_policy_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                         )
                         .bind(sla_id)
                         .bind(conv.id)
+                        .bind(conv.account_id)
                         .execute(&st.db)
                         .await?;
                         sqlx::query(

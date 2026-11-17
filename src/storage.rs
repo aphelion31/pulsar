@@ -1029,10 +1029,11 @@ pub(crate) async fn create_with_attachments(
            first_reply_created_at = CASE WHEN NOT $2 THEN COALESCE(first_reply_created_at, now()) ELSE first_reply_created_at END,
            waiting_since = CASE WHEN NOT $2 THEN NULL ELSE waiting_since END,
            last_message_at = CASE WHEN NOT $2 THEN now() ELSE last_message_at END
-         WHERE id = $1",
+         WHERE id = $1 AND account_id = $3",
     )
     .bind(conv.id)
     .bind(private)
+    .bind(conv.account_id)
     .execute(&st.db)
     .await?;
 
