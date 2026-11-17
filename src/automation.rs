@@ -458,9 +458,10 @@ async fn macros_execute(
                 "mute_conversation" => {
                     if let Some(cid) = conv.contact_id {
                         sqlx::query(
-                            "UPDATE contacts SET blocked=true,updated_at=now() WHERE id=$1",
+                            "UPDATE contacts SET blocked=true,updated_at=now() WHERE id=$1 AND account_id=$2",
                         )
                         .bind(cid)
+                        .bind(a)
                         .execute(&st.db)
                         .await?;
                     }

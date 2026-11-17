@@ -1542,8 +1542,9 @@ async fn set_mute(
         let mut tx = st.db.begin().await?;
         sqlx::query("UPDATE contacts SET blocked = $1, updated_at = now() WHERE id = $2 AND account_id = $3").bind(blocked).bind(contact_id).bind(account_id).execute(&mut *tx).await?;
         if blocked {
-            sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1")
+            sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1 AND account_id = $2")
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -1627,10 +1628,11 @@ async fn destroy_custom_attributes(
         }
     }
     sqlx::query(
-        "UPDATE conversations SET custom_attributes = $1, updated_at = now() WHERE id = $2",
+        "UPDATE conversations SET custom_attributes = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
     )
     .bind(&attrs)
     .bind(c.id)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     emit_conv(&st, c.id, "conversation.updated").await?;
@@ -1654,9 +1656,10 @@ async fn update_conversation(
                     .ok_or_else(|| ApiError::bad("Invalid priority"))?,
             )
         };
-        sqlx::query("UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(p)
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
     }
@@ -1677,9 +1680,10 @@ async fn update_conversation(
             }
             Some(sid)
         };
-        sqlx::query("UPDATE conversations SET sla_policy_id = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET sla_policy_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(sla_id)
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         if let Some(sid) = sla_id {
@@ -1723,10 +1727,14 @@ async fn destroy_conversation(
         "DELETE FROM notifications WHERE primary_actor_type = 'Conversation' AND primary_actor_id = $1",
         "DELETE FROM taggings WHERE taggable_type = 'Conversation' AND taggable_id = $1",
         "DELETE FROM messages WHERE conversation_id = $1",
-        "DELETE FROM conversations WHERE id = $1",
     ] {
         sqlx::query(statement).bind(c.id).execute(&mut *tx).await?;
     }
+    sqlx::query("DELETE FROM conversations WHERE id = $1 AND account_id = $2")
+        .bind(c.id)
+        .bind(account_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({})))
 }
@@ -2001,10 +2009,11 @@ async fn toggle_status(
     } else {
         None
     };
-    sqlx::query("UPDATE conversations SET status = $1, snoozed_until = $2, status_changed_at = now(), updated_at = now() WHERE id = $3")
+    sqlx::query("UPDATE conversations SET status = $1, snoozed_until = $2, status_changed_at = now(), updated_at = now() WHERE id = $3 AND account_id = $4")
         .bind(new)
         .bind(snooze)
         .bind(c.id)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
     if new != c.status {
@@ -2041,9 +2050,10 @@ async fn toggle_priority(
         Some(p) => Some(idx(&PRIORITIES, p).ok_or_else(|| ApiError::bad("Invalid priority"))?),
         None => None,
     };
-    sqlx::query("UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2")
+    sqlx::query("UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
         .bind(new)
         .bind(c.id)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
     if new != c.priority {
@@ -2104,9 +2114,10 @@ async fn assign(
         if let Some(a) = new {
             require_member(&st.db, account_id, a).await?;
         }
-        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(new.map(|a| a as i32))
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         let agent = match new {
@@ -2145,9 +2156,10 @@ async fn assign(
                     .await?;
             ok.ok_or_else(ApiError::not_found)?;
         }
-        sqlx::query("UPDATE conversations SET team_id = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET team_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(new)
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         let team = team_json(&st.db, new).await;
@@ -2184,10 +2196,11 @@ async fn update_last_seen(
     let c = load(&st.db, &au, id).await?;
     sqlx::query(
         "UPDATE conversations SET agent_last_seen_at = now(),
-           assignee_last_seen_at = CASE WHEN assignee_id = $2 THEN now() ELSE assignee_last_seen_at END WHERE id = $1",
+           assignee_last_seen_at = CASE WHEN assignee_id = $2 THEN now() ELSE assignee_last_seen_at END WHERE id = $1 AND account_id = $3",
     )
     .bind(c.id)
     .bind(user.id)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     let c = reload(&st.db, c.id).await?;
@@ -2205,9 +2218,10 @@ async fn unread(
     sqlx::query(
         "UPDATE conversations SET agent_last_seen_at = x.t, assignee_last_seen_at = x.t
          FROM (SELECT MAX(created_at) - interval '1 second' AS t FROM messages WHERE conversation_id = $1 AND message_type = 0) x
-         WHERE id = $1 AND x.t IS NOT NULL",
+         WHERE id = $1 AND account_id = $2 AND x.t IS NOT NULL",
     )
     .bind(c.id)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     let c = emit_conv(&st, c.id, "conversation.updated").await?;
@@ -2239,10 +2253,11 @@ async fn custom_attributes(
         attrs = merged;
     }
     sqlx::query(
-        "UPDATE conversations SET custom_attributes = $1, updated_at = now() WHERE id = $2",
+        "UPDATE conversations SET custom_attributes = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
     )
     .bind(&attrs)
     .bind(c.id)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     emit_conv(&st, c.id, "conversation.updated").await?;
@@ -3568,10 +3583,11 @@ async fn bulk_actions_create(
 
             if let Some(new_assignee) = assignee_opt {
                 sqlx::query(
-                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(new_assignee.map(|a| a as i32))
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&st.db)
                 .await?;
                 if new_assignee != c.assignee_id {
@@ -3602,10 +3618,11 @@ async fn bulk_actions_create(
 
             if let Some(new_team) = team_opt {
                 sqlx::query(
-                    "UPDATE conversations SET team_id = $1, updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET team_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(new_team)
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&st.db)
                 .await?;
                 if new_team != c.team_id {
@@ -3635,11 +3652,12 @@ async fn bulk_actions_create(
             if let Some(new_status) = status_opt {
                 let sn = if new_status == 3 { snoozed_until } else { None };
                 sqlx::query(
-                    "UPDATE conversations SET status = $1, snoozed_until = $2, status_changed_at = now(), updated_at = now() WHERE id = $3",
+                    "UPDATE conversations SET status = $1, snoozed_until = $2, status_changed_at = now(), updated_at = now() WHERE id = $3 AND account_id = $4",
                 )
                 .bind(new_status)
                 .bind(sn)
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&st.db)
                 .await?;
                 if new_status != c.status {
