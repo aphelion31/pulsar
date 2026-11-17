@@ -25,6 +25,9 @@ Read [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before making structural cha
 Tenant isolation lives in the handler, not the database. A query without the account filter leaks one
 customer's data to another.
 
+`cargo test --test tenant_scope` fails when SQL touches an `account_id` table without an `account_id` filter and is not in
+`tests/tenant_scope_baseline.txt`. Prefer adding the filter over adding to the baseline. See `docs/TENANT_ISOLATION.md`.
+
 **Bind every value.** Use `sqlx::query(...).bind(...)`. The only text ever formatted into SQL is a constant
 (column lists like `CONV_COLS`) or a value picked from a fixed whitelist (`ORDER BY`, `date_trunc` units).
 Never format request input into SQL.
@@ -74,6 +77,8 @@ cd web && PULSAR_URL=http://127.0.0.1:3000 bun run dev   # hot reload, proxies A
 
 ```bash
 BASE=http://127.0.0.1:3000 tools/smoke.sh                    # API flows over real HTTP
+BASE=http://127.0.0.1:3000 DB=postgres://localhost/pulsar tools/tenant-isolation.sh   # account B cannot read or attach A's data
+BASE=http://127.0.0.1:3000 DB=postgres://localhost/pulsar tools/tenant-probe.py            # sweeps every id route as account B
 BASE=http://127.0.0.1:3000 node tools/e2e.js                 # sign in, reply, realtime
 BASE=... WEBSITE_TOKEN=... node tools/e2e-widget.js          # website widget end to end
 ```
