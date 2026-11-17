@@ -1,0 +1,137 @@
+# Reviewed SQL that touches an account_id table without mentioning account_id.
+# key = file|fnv1a(normalized sql)|tables. Regenerate with TENANT_SCOPE_UPDATE=1 cargo test --test tenant_scope
+src/assignment_policies.rs|53998bb2455910ee|inboxes  # 213: SELECT id FROM inboxes WHERE id=$1 FOR UPDATE
+src/auth.rs|f76ba5a10348190f|account_users  # 266: UPDATE users SET encrypted_password=$1, reset_password_token=NULL, reset_password_sent_at=NULL, confirmation_t
+src/channels/line.rs|457b9d5145f1a509|channel_line  # 59: SELECT 1 FROM channel_line WHERE line_channel_id = $1 LIMIT 1
+src/channels/line.rs|8c11ed05e27bcbc4|messages  # 174: SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1
+src/channels/telegram.rs|8c11ed05e27bcbc4|messages  # 208: SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1
+src/channels/telegram.rs|d8705b7c0782e9bf|messages  # 331: SELECT {} FROM messages m WHERE m.id = $1
+src/channels/telegram.rs|fac0103003c2d30a|channel_telegram,inboxes  # 302: SELECT ct.bot_token FROM inboxes i JOIN channel_telegram ct ON ct.id = i.channel_id WHERE i.id = $1 AND i.chan
+src/channels/twilio.rs|029bc2c2e2198d95|messages  # 722: UPDATE messages SET status = $1, content_attributes = COALESCE(content_attributes, '{}'::json)::jsonb || jsonb
+src/channels/twilio.rs|8c11ed05e27bcbc4|messages  # 476: SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1
+src/channels/twilio.rs|90ba3e593c249da9|channel_twilio_sms  # 129: SELECT 1 FROM channel_twilio_sms WHERE phone_number = $1 LIMIT 1
+src/channels/twilio.rs|e0de7dd69a64fc39|messages  # 739: UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3
+src/channels/twilio.rs|f1e8daa01e296192|channel_twilio_sms  # 117: SELECT 1 FROM channel_twilio_sms WHERE messaging_service_sid = $1 LIMIT 1
+src/contacts.rs|7b5c4453111d761c|conversations  # 1425: SELECT ci.source_id FROM contact_inboxes ci LEFT JOIN conversations c ON c.contact_inbox_id = ci.id WHERE ci.i
+src/contacts.rs|8ad985a2f12596ba|conversations  # 1784: UPDATE conversations SET contact_inbox_id = $1 WHERE contact_inbox_id = $2
+src/conversations.rs|106e9c392c85972c|conversation_participants  # 702: DELETE FROM conversation_participants WHERE conversation_id = $1
+src/conversations.rs|339d44c5c3c0f6d7|conversations  # 1099: SELECT cached_label_list FROM conversations WHERE id = $1 FOR UPDATE
+src/conversations.rs|35aa25c9458abc8c|conversations  # 1618: SELECT c.team_id::bigint, COUNT(DISTINCT c.id)::bigint FROM conversations c WHERE {unread_cond} AND c.team_id 
+src/conversations.rs|434a1965e2eca297|inboxes  # 1442: SELECT channel_type FROM inboxes WHERE id = $1
+src/conversations.rs|45b444a8f76f4815|conversations  # 1572: SELECT c.inbox_id::bigint, COUNT(DISTINCT c.id)::bigint FROM conversations c WHERE {unread_cond} GROUP BY c.in
+src/conversations.rs|45ee8ce265c1f244|conversations  # 442: UPDATE conversations SET last_activity_at = now(), updated_at = now(), first_reply_created_at = CASE WHEN $2 =
+src/conversations.rs|4b474cea67a95fcc|reporting_events  # 704: DELETE FROM reporting_events WHERE conversation_id = $1
+src/conversations.rs|4b986988cd25b17f|messages  # 1396: UPDATE messages AS m SET status = 0, source_id = CASE WHEN $2 THEN m.source_id ELSE NULL END, updated_at = now
+src/conversations.rs|4e37b9db7261f31d|contacts  # 197: SELECT id::bigint, name, email, phone_number, identifier, additional_attributes, custom_attributes, blocked, c
+src/conversations.rs|4f3e9c1beeb0adf7|notifications  # 706: DELETE FROM notifications WHERE primary_actor_type = 'Conversation' AND primary_actor_id = $1
+src/conversations.rs|55e0e31d8f30bbf5|conversations  # 178: SELECT {CONV_COLS} FROM conversations c WHERE c.id = $1
+src/conversations.rs|657698b0bafba40e|automation_rule_pending_executions  # 705: DELETE FROM automation_rule_pending_executions WHERE conversation_id = $1
+src/conversations.rs|741b83013ecded4e|messages  # 708: DELETE FROM messages WHERE conversation_id = $1
+src/conversations.rs|7a876fc3d73e4cdb|attachments,messages  # 700: DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE conversation_id = $1)
+src/conversations.rs|a1e9b467e690670b|mentions  # 701: DELETE FROM mentions WHERE conversation_id = $1
+src/conversations.rs|ac61e35a599ec7e3|messages  # 1328: SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND source_id = $2 ORDER BY id LIMIT 1
+src/conversations.rs|ada3fdae8c023de1|messages  # 1327: SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND id = $2
+src/conversations.rs|d6dd054b5de7ede1|messages  # 1376: UPDATE messages AS m SET status = $2, updated_at = now() WHERE m.id = $1 RETURNING {MSG_COLS}
+src/conversations.rs|d7fbaffb49fef618|conversations  # 1068: UPDATE conversations SET cached_label_list = $1, updated_at = now() WHERE id = $2
+src/conversations.rs|e4095a375c4824a3|attachments,messages  # 699: DELETE FROM active_storage_attachments WHERE record_type = 'Attachment' AND record_id IN (SELECT a.id FROM att
+src/conversations.rs|ebb5e876a6b07ed5|conversations  # 165: SELECT {} FROM conversations c WHERE c.id = $1
+src/conversations.rs|ffcab3a0723bf18d|csat_survey_responses  # 703: DELETE FROM csat_survey_responses WHERE conversation_id = $1
+src/data_imports.rs|00ee319b519903a3|data_imports  # 530: UPDATE data_imports SET status = $2, processed_records = $3, stats = $4, completed_at = $5, updated_at = $5, l
+src/data_imports.rs|1b45644ef8930d67|data_imports  # 513: UPDATE data_imports SET processed_records = $2, stats = $3, updated_at = $4 WHERE id = $1 AND status = $5
+src/data_imports.rs|4fd6ebb25fe3c854|data_imports  # 461: UPDATE data_imports SET status = $2, started_at = $3, updated_at = $3 WHERE id = $1 AND status = $4
+src/data_imports.rs|974bee2758900115|data_imports  # 445: UPDATE data_imports SET status = $2, processing_errors = $3, last_error_at = $4, updated_at = $4 WHERE id = $1
+src/data_imports.rs|d81fe15cdc60e613|data_imports  # 47: SELECT d.id, d.name, d.data_type, d.source_type, d.source_provider, d.import_types, d.status, d.total_records,
+src/dyte.rs|91031a64c525e7a5|conversations,messages  # 515: SELECT m.content_type, m.content_attributes::jsonb FROM messages m JOIN conversations c ON c.id = m.conversati
+src/dyte.rs|99bb485618b0cae8|messages  # 248: UPDATE messages SET content_attributes = $2::json, updated_at = now() WHERE id = $1::bigint
+src/dyte.rs|ebb5e876a6b07ed5|conversations  # 102: SELECT {} FROM conversations c WHERE c.id = $1
+src/email_inbound.rs|3d7b1598c029dd02|messages  # 428: DELETE FROM messages WHERE inbox_id = $1 AND source_id IN ($2, $3)
+src/email_inbound.rs|8c11ed05e27bcbc4|messages  # 214: SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1
+src/email_inbound.rs|a8a98189f7231c99|messages  # 421: SELECT DISTINCT conversation_id::bigint FROM messages WHERE inbox_id = $1 AND source_id IN ($2, $3)
+src/email_inbound.rs|b35ee4315907c4df|messages  # 411: SELECT count(*) FROM messages WHERE conversation_id = $1 AND message_type = 0
+src/email_inbound.rs|fda554273f917131|conversations,messages  # 429: DELETE FROM conversations WHERE id = ANY($1) AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id 
+src/events.rs|6630e144a70eebe4|pulsar_events  # 90: DELETE FROM pulsar_events WHERE attempts >= $1
+src/events.rs|909614fbbd9aba8f|pulsar_events  # 81: DELETE FROM pulsar_events WHERE id = $1
+src/help_center.rs|0efa0c2eda626537|categories  # 781: UPDATE categories SET parent_category_id=NULL WHERE parent_category_id=$1 AND portal_id=$2
+src/help_center.rs|10ffff9ac6cfe8e7|categories  # 955: SELECT locale FROM categories WHERE id=$1 AND portal_id=$2
+src/help_center.rs|23ba18dc427140b7|articles  # 1124: UPDATE articles SET status=$1, updated_at=now() WHERE portal_id=$2 AND id = ANY($3)
+src/help_center.rs|2af4d4db60ecb288|articles  # 776: UPDATE articles SET category_id=NULL WHERE category_id=$1 AND portal_id=$2
+src/help_center.rs|45027e4483e446e6|categories  # 747: SELECT to_jsonb(c) FROM categories c WHERE id=$1 AND portal_id=$2
+src/help_center.rs|4a9a4556dcbde4a4|articles  # 195: SELECT count(*) FROM articles WHERE category_id=$1 AND ($2::text IS NULL OR locale=$2) AND (NOT $3 OR status=1
+src/help_center.rs|4b8db88bee60c74e|categories  # 787: DELETE FROM categories WHERE id=$1 AND portal_id=$2
+src/help_center.rs|4e1bb29443ba1797|categories  # 782: UPDATE categories SET associated_category_id=NULL WHERE associated_category_id=$1 AND portal_id=$2
+src/help_center.rs|4fa3df6381bb0fdd|categories  # 480: DELETE FROM categories WHERE portal_id=$1
+src/help_center.rs|5a3db80d13d117de|articles  # 1209: DELETE FROM articles WHERE portal_id=$1 AND id = ANY($2)
+src/help_center.rs|5b55f2417e1cf217|articles  # 1203: UPDATE articles SET associated_article_id=NULL WHERE portal_id=$1 AND associated_article_id = ANY($2)
+src/help_center.rs|5ed8399cf0fd1c74|categories  # 171: SELECT count(*) FROM categories WHERE portal_id=$1 AND locale=$2
+src/help_center.rs|60d7afb834b35b78|articles  # 476: DELETE FROM articles WHERE portal_id=$1
+src/help_center.rs|646890b7ec88659b|portals  # 231: SELECT to_jsonb(p) FROM portals p WHERE id=$1
+src/help_center.rs|69f1e4a363c0c575|portals  # 125: SELECT to_jsonb(p) FROM portals p WHERE slug=$1 AND archived IS NOT TRUE
+src/help_center.rs|6e4ebed76a0ab828|articles  # 1374: SELECT to_jsonb(a) FROM articles a WHERE portal_id=$1 AND slug=$2 AND status=1
+src/help_center.rs|70279ef82ae3c827|articles  # 866: SELECT count(*) FROM articles WHERE portal_id=$1
+src/help_center.rs|77568ae655d0c377|articles  # 247: SELECT extract(epoch from updated_at)::bigint FROM articles WHERE id=$1
+src/help_center.rs|7ac2ee41e54df460|articles,categories  # 1346: SELECT to_jsonb(a) FROM articles a LEFT JOIN categories c ON c.id=a.category_id WHERE a.portal_id=$1 AND a.sta
+src/help_center.rs|7b40a25f199488ae|articles  # 1192: SELECT id FROM articles WHERE portal_id=$1 AND id = ANY($2)
+src/help_center.rs|7cab8580bb38fec5|categories  # 1310: SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 ORDER BY position
+src/help_center.rs|7d5333be5fc9ba45|categories  # 1160: SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2)
+src/help_center.rs|8888724e1db737a3|articles  # 999: SELECT to_jsonb(a) FROM articles a WHERE id=$1 AND portal_id=$2
+src/help_center.rs|8c1fcb87f34baeef|articles  # 1169: UPDATE articles SET category_id=$1, updated_at=now() WHERE portal_id=$2 AND id = ANY($3)
+src/help_center.rs|9b8d199d8551103e|categories  # 475: DELETE FROM related_categories WHERE category_id IN (SELECT id FROM categories WHERE portal_id=$1) OR related_
+src/help_center.rs|a2a6dc7d553f40ca|categories  # 150: SELECT count(*) FROM categories WHERE portal_id=$1
+src/help_center.rs|a2b35bc98bd48133|articles  # 1102: SELECT id, content FROM articles WHERE portal_id=$1 AND id = ANY($2)
+src/help_center.rs|acdf04900fca1f30|articles  # 245: SELECT jsonb_build_object('id',id,'title',title,'locale',locale) FROM articles WHERE id=$1 AND portal_id=$2
+src/help_center.rs|b172a5f93fe3218d|articles  # 164: SELECT count(*) FROM articles WHERE portal_id=$1 AND locale=$2
+src/help_center.rs|bc864227d3e64937|inboxes  # 488: UPDATE inboxes SET portal_id=NULL WHERE portal_id=$1
+src/help_center.rs|bf2076a29ba506f4|articles  # 1330: SELECT count(*) FROM articles WHERE portal_id=$1 AND locale=$2 AND status=1
+src/help_center.rs|c20e551d3c55a168|articles,categories  # 865: SELECT to_jsonb(a) FROM articles a LEFT JOIN categories c ON c.id=a.category_id WHERE a.portal_id=$1 AND ($2::
+src/help_center.rs|c6686cb4d12f7dfd|categories  # 706: INSERT INTO related_categories(category_id,related_category_id,created_at,updated_at) SELECT $1,id,now(),now()
+src/help_center.rs|c7c4c4bbd7280c2f|articles  # 1066: DELETE FROM articles WHERE id=$1 AND portal_id=$2
+src/help_center.rs|d132db7d81b17fad|articles  # 146: SELECT count(*), count(*) FILTER (WHERE status=2), count(*) FILTER (WHERE status=1), count(*) FILTER (WHERE st
+src/help_center.rs|d1c8ce9da880dc72|articles  # 966: SELECT EXISTS(SELECT 1 FROM articles WHERE id=$1 AND portal_id=$2)
+src/help_center.rs|d30ade2f8fce73c6|articles  # 270: SELECT count(*) FROM articles WHERE portal_id=$1 AND status=1
+src/help_center.rs|db917e25d1b05e1f|categories  # 616: SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 AND ($2::text IS NULL OR locale=$2) ORDER BY position 
+src/help_center.rs|e8f1bd9b44f240f6|articles  # 1065: UPDATE articles SET associated_article_id=NULL WHERE associated_article_id=$1 AND portal_id=$2
+src/inbox_actions.rs|21c152f02d9ee13b|channel_whatsapp  # 73: SELECT provider FROM channel_whatsapp WHERE id::bigint = $1
+src/inbox_actions.rs|769a4aa3cafc3ced|channel_twilio_sms  # 81: SELECT COALESCE(medium, 0) FROM channel_twilio_sms WHERE id::bigint = $1
+src/listeners/automation.rs|154e4cd2df66acb8|messages  # 920: SELECT sender_id FROM messages WHERE conversation_id = $1 AND message_type = 1 AND NOT private AND sender_type
+src/listeners/automation.rs|59c975ac81ea32a1|contacts  # 1052: UPDATE contacts SET blocked = true, updated_at = now() WHERE id = $1
+src/listeners/automation.rs|7a3677c726e7d344|conversations  # 1058: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL WHERE
+src/listeners/automation.rs|95e78624ada80045|conversations  # 1120: UPDATE conversations SET status = $1, status_changed_at = now(), updated_at = now() WHERE id = $2
+src/listeners/automation.rs|b8ad99bfc6350bb3|conversations  # 1085: UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1
+src/listeners/automation.rs|ba71c70e3d6650e4|conversations  # 1076: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now(), waiting_since = NULL, firs
+src/listeners/automation.rs|f10fa92c7a365bd5|contacts  # 192: SELECT id::bigint AS id, name, email, phone_number, identifier, blocked, additional_attributes, custom_attribu
+src/listeners/automation.rs|f4a21f73f32be7a0|conversations  # 1102: UPDATE conversations SET priority = $1, updated_at = now() WHERE id = $2
+src/listeners/automation.rs|fdb7aa1b67103c40|conversations  # 1067: UPDATE conversations SET status = 3, status_changed_at = now(), updated_at = now() WHERE id = $1
+src/listeners/csat.rs|5ee796bdf42d6855|csat_survey_responses  # 86: UPDATE csat_survey_responses SET rating = $2, feedback_message = $3, updated_at = now() WHERE message_id = $1
+src/listeners/notifications.rs|4f50038e3832b22e|conversation_participants  # 172: SELECT user_id::bigint FROM conversation_participants WHERE conversation_id = $1::bigint
+src/listeners/notifications.rs|602c33d08b090899|contacts  # 235: SELECT blocked FROM contacts WHERE id = $1::bigint
+src/listeners/notifications.rs|6fd8f5233169cb0b|notifications  # 102: SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id = $1::bigint AND primary_actor_type = 'Conversation' A
+src/listeners/notifications.rs|72a053d12653ac3e|messages  # 342: SELECT content FROM messages WHERE id = $1
+src/listeners/notifications.rs|a051921490e9e3fc|notifications  # 370: SELECT n.notification_type, n.primary_actor_id, n.created_at, n.last_activity_at, u.name, u.pubsub_token FROM 
+src/listeners/notifications.rs|c76de0de4ac44d8d|notifications  # 193: SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id = $1::bigint AND primary_actor_type = 'Conversation' A
+src/platform.rs|39bf343c12cd0dcf|account_users,messages  # 347: SELECT EXISTS(SELECT 1 FROM account_users WHERE user_id=$1) OR EXISTS(SELECT 1 FROM messages WHERE sender_type
+src/platform.rs|9bbe29ff3c8bceba|agent_bots  # 507: DELETE FROM agent_bots WHERE id=$1
+src/public_api.rs|01fa97e32111c779|conversations,messages  # 37: SELECT m.id::bigint FROM conversations c JOIN messages m ON m.conversation_id = c.id WHERE c.uuid = $1 AND m.c
+src/public_api.rs|41547d63d9dfc06c|messages  # 123: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
+src/public_api.rs|48180073e25004b9|contacts  # 358: SELECT ci.source_id, ci.pubsub_token, c.id::bigint, c.name, c.email, c.phone_number FROM contact_inboxes ci JO
+src/public_api.rs|abc300bb67fcc5c4|messages  # 118: UPDATE messages SET content_attributes = jsonb_set(coalesce(content_attributes::jsonb,'{}'::jsonb), '{submitte
+src/scheduler.rs|757373bcb111e39e|notifications  # 48: UPDATE notifications SET meta = COALESCE(meta, '{}'::jsonb) || jsonb_build_object('last_snoozed_at', snoozed_u
+src/scheduler.rs|c1e6e75f53fc9d5a|conversations  # 35: UPDATE conversations SET status = 0, snoozed_until = NULL, status_changed_at = now(), updated_at = now() WHERE
+src/scheduler.rs|f6d8e92cde3bf310|conversations  # 98: UPDATE conversations SET status = 1, status_changed_at = now(), updated_at = now() WHERE id = $1 AND status = 
+src/shopify.rs|3e18f803935203a5|integrations_hooks  # 606: SELECT id::bigint, COALESCE(settings, '{}'::jsonb) FROM integrations_hooks WHERE app_id = 'shopify' AND LOWER(
+src/shopify.rs|f56423299e14baec|integrations_hooks  # 532: UPDATE integrations_hooks SET access_token = $2, status = 1, reference_id = $3, settings = $4, updated_at = no
+src/shopify.rs|f67d092851d11c27|integrations_hooks  # 625: DELETE FROM integrations_hooks WHERE id = $1::bigint
+src/storage.rs|1d7dd9e62b9cd16d|conversations  # 482: UPDATE conversations SET last_activity_at = now(), updated_at = now(), first_reply_created_at = CASE WHEN NOT 
+src/storage.rs|41547d63d9dfc06c|messages  # 508: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
+src/widget.rs|0061ddc03d6cc145|messages  # 926: SELECT {MSG_COLS} FROM messages m WHERE m.id::bigint = $1
+src/widget.rs|15363a67581e39aa|contacts  # 1095: UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = no
+src/widget.rs|18269e433613944f|messages  # 956: UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json
+src/widget.rs|373d630b18960459|conversations  # 806: UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1
+src/widget.rs|3b5c7412266fe746|messages  # 205: UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object(
+src/widget.rs|41547d63d9dfc06c|messages  # 964: SELECT {MSG_COLS} FROM messages m WHERE m.id = $1
+src/widget.rs|43294c4941e13c09|working_hours  # 685: SELECT COALESCE(json_agg(json_build_object('day_of_week', day_of_week, 'open_hour', open_hour, 'open_minutes',
+src/widget.rs|4fbbe45f0b17fbfc|conversations  # 173: SELECT 1 FROM conversations WHERE contact_inbox_id = $1 LIMIT 1
+src/widget.rs|55e0e31d8f30bbf5|conversations  # 912: SELECT {CONV_COLS} FROM conversations c WHERE c.id = $1
+src/widget.rs|62c610593295f4f1|conversations  # 845: UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1
+src/widget.rs|660a7d27d3c9c61b|conversations  # 1114: UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1
+src/widget.rs|7d6ad9c277274477|conversations  # 1125: UPDATE conversations SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at
+src/widget.rs|a6495f0fc3d90b54|channel_web_widgets  # 1053: SELECT hmac_token FROM channel_web_widgets WHERE website_token = $1
