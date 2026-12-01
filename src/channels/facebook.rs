@@ -90,6 +90,40 @@ async fn exchange_long_lived_token(short_token: &str) -> Result<String, ApiError
         .unwrap_or_else(|| short_token.to_string()))
 }
 
+async fn verify_page_token(page_access_token: &str, expected_page_id: &str) -> Result<(), ApiError> {
+    let resp = reqwest::Client::new()
+        .get(format!("{}/me", graph_base()))
+        .query(&[("fields", "id"), ("access_token", page_access_token)])
+        .send()
+        .await
+        .map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not reach Facebook. Please try again.".into(),
+            )
+        })?;
+    let status = resp.status();
+    if status.is_server_error() {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Could not reach Facebook. Please try again.".into(),
+        ));
+    }
+    if !status.is_success() {
+        return Err(ApiError::bad(
+            "Page access token does not belong to the page",
+        ));
+    }
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if v["id"].as_str() != Some(expected_page_id) {
+        return Err(ApiError::bad(
+            "Page access token does not belong to the page",
+        ));
+    }
+    Ok(())
+}
+
 async fn register_facebook_page(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -119,6 +153,8 @@ async fn register_facebook_page(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("Facebook Page");
+
+    verify_page_token(page_token, page_id).await?;
 
     let mut tx = st.db.begin().await?;
     let channel_id: i32 = sqlx::query_scalar(

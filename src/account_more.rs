@@ -79,6 +79,116 @@ fn new_access_token() -> String {
         .collect()
 }
 
+pub fn dialogflow_endpoint(region: &str) -> Result<&'static str, ApiError> {
+    match region.trim() {
+        "" | "global" => Ok("https://dialogflow.googleapis.com"),
+        "asia-northeast1" => Ok("https://asia-northeast1-dialogflow.googleapis.com"),
+        "australia-southeast1" => Ok("https://australia-southeast1-dialogflow.googleapis.com"),
+        "europe-west1" => Ok("https://europe-west1-dialogflow.googleapis.com"),
+        "europe-west2" => Ok("https://europe-west2-dialogflow.googleapis.com"),
+        _ => Err(ApiError::bad("Invalid Dialogflow region")),
+    }
+}
+
+pub fn validate_google_service_account(
+    credentials: &Value,
+    fallback_project_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(obj) = credentials.as_object() else {
+        return Err(ApiError::bad("Invalid Google service account credentials"));
+    };
+    for (k, v) in obj {
+        if !v.is_string() {
+            return Err(ApiError::bad(format!(
+                "Invalid Google credential field {k}: must be a string"
+            )));
+        }
+    }
+    if obj.get("type").and_then(Value::as_str) != Some("service_account") {
+        return Err(ApiError::bad("Google credentials type must be service_account"));
+    }
+    let email = obj
+        .get("client_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let key = obj
+        .get("private_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let project_id = obj
+        .get("project_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| fallback_project_id.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if email.is_empty() || key.is_empty() || project_id.is_empty() {
+        return Err(ApiError::bad(
+            "Google credentials require project_id, client_email, and private_key",
+        ));
+    }
+    if let Some(u) = obj.get("auth_uri").and_then(Value::as_str)
+        && u != "https://accounts.google.com/o/oauth2/auth"
+    {
+        return Err(ApiError::bad("Invalid Google auth_uri"));
+    }
+    if let Some(u) = obj.get("token_uri").and_then(Value::as_str)
+        && !matches!(
+            u,
+            "https://oauth2.googleapis.com/token" | "https://accounts.google.com/o/oauth2/token"
+        )
+    {
+        return Err(ApiError::bad("Invalid Google token_uri"));
+    }
+    if let Some(u) = obj
+        .get("auth_provider_x509_cert_url")
+        .and_then(Value::as_str)
+        && u != "https://www.googleapis.com/oauth2/v1/certs"
+    {
+        return Err(ApiError::bad("Invalid Google auth_provider_x509_cert_url"));
+    }
+    if let Some(u) = obj.get("universe_domain").and_then(Value::as_str)
+        && u != "googleapis.com"
+    {
+        return Err(ApiError::bad("Invalid Google universe_domain"));
+    }
+    if let Some(u) = obj.get("client_x509_cert_url").and_then(Value::as_str) {
+        let prefix = "https://www.googleapis.com/robot/v1/metadata/x509/";
+        let suffix = u.strip_prefix(prefix).unwrap_or("");
+        if suffix.is_empty()
+            || suffix.contains("..")
+            || suffix.contains('@')
+            || suffix.contains('?')
+            || suffix.contains('#')
+            || suffix.chars().any(char::is_whitespace)
+        {
+            return Err(ApiError::bad("Invalid Google client_x509_cert_url"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_hook_settings(app_id: &str, settings: &Value) -> Result<(), ApiError> {
+    match app_id {
+        "google_translate" => {
+            if let Some(creds) = settings.get("credentials").filter(|v| !v.is_null()) {
+                validate_google_service_account(creds, settings["project_id"].as_str())?;
+            }
+        }
+        "dialogflow" => {
+            let region = settings["region"].as_str().unwrap_or("global");
+            dialogflow_endpoint(region)?;
+            if let Some(creds) = settings.get("credentials").filter(|v| !v.is_null()) {
+                validate_google_service_account(creds, settings["project_id"].as_str())?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn hook_create(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -115,6 +225,7 @@ async fn hook_create(
         .filter(|s| s.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    validate_hook_settings(app_id, &settings)?;
     let hook_type: i32 = if inbox_id.is_some() { 1 } else { 0 };
     // Chatwoot validates app_id uniqueness per account (apps that allow several hooks are not modelled here).
     let dup: bool = sqlx::query_scalar(
@@ -163,6 +274,9 @@ async fn hook_update(
     // Chatwoot: update!(permitted_params.slice(:status, :settings)). app_id, inbox_id and hook_type are read-only.
     let status = status_int(h.get("status").unwrap_or(&Value::Null))?;
     let settings = h.get("settings").filter(|s| s.is_object()).cloned();
+    if let Some(ref s) = settings {
+        validate_hook_settings(&app_id, s)?;
+    }
     sqlx::query(
         "UPDATE integrations_hooks SET status = COALESCE($3, status), settings = COALESCE($4, settings), updated_at = now()
          WHERE account_id=$1::bigint AND id=$2::bigint",
@@ -466,4 +580,57 @@ async fn csat_download(
         out,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn google_service_account_validation() {
+        let valid = json!({
+            "type": "service_account",
+            "project_id": "demo-proj",
+            "client_email": "bot@demo-proj.iam.gserviceaccount.com",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nABC\n-----END PRIVATE KEY-----\n",
+            "token_uri": "https://oauth2.googleapis.com/token"
+        });
+        assert!(validate_google_service_account(&valid, None).is_ok());
+
+        let bad_token_uri = json!({
+            "type": "service_account",
+            "project_id": "demo-proj",
+            "client_email": "bot@demo-proj.iam.gserviceaccount.com",
+            "private_key": "key",
+            "token_uri": "http://169.254.169.254/latest/meta-data"
+        });
+        assert!(validate_google_service_account(&bad_token_uri, None).is_err());
+
+        let nested = json!({
+            "type": "service_account",
+            "project_id": "demo-proj",
+            "client_email": "bot@demo-proj.iam.gserviceaccount.com",
+            "private_key": "key",
+            "extra": { "a": 1 }
+        });
+        assert!(validate_google_service_account(&nested, None).is_err());
+
+        let missing_key = json!({
+            "type": "service_account",
+            "project_id": "demo-proj",
+            "client_email": "bot@demo-proj.iam.gserviceaccount.com"
+        });
+        assert!(validate_google_service_account(&missing_key, None).is_err());
+    }
+
+    #[test]
+    fn dialogflow_region_validation() {
+        assert_eq!(dialogflow_endpoint("").unwrap(), "https://dialogflow.googleapis.com");
+        assert_eq!(dialogflow_endpoint("global").unwrap(), "https://dialogflow.googleapis.com");
+        assert_eq!(
+            dialogflow_endpoint("europe-west1").unwrap(),
+            "https://europe-west1-dialogflow.googleapis.com"
+        );
+        assert!(dialogflow_endpoint("us-evil-1").is_err());
+    }
 }

@@ -32,9 +32,15 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(n)
+        raw = self.rfile.read(n).decode()
         if self.path == "/admin/oauth/access_token":
             self._json(200, {"access_token": "shpat_test_123", "scope": "read_customers,read_orders,read_fulfillments"})
+        elif self.path == "/admin/api/2025-01/graphql.json":
+            if self.headers.get("X-Shopify-Access-Token") != "shpat_test_123":
+                self._json(401, {"errors": "unauthorized"})
+                return
+            _ = json.loads(raw or "{}")
+            self._json(200, {"data": {"customers": {"edges": [{"node": {"orders": {"edges": [{"node": {"legacyResourceId": "9991", "name": "#9991", "createdAt": "2026-01-01T00:00:00Z", "currencyCode": "USD", "displayFinancialStatus": "PAID", "displayFulfillmentStatus": "FULFILLED", "totalPriceSet": {"shopMoney": {"amount": "42.00", "currencyCode": "USD"}}}}]}}}]}}})
         else:
             self._json(404, {"error": "unknown"})
     def do_GET(self):

@@ -19,6 +19,53 @@ const FEATURE_BITS: [(&str, i64); 4] = [
     ("use_inbox_avatar_for_bot", 8),
 ];
 
+pub const DEFAULT_CSAT_RESPONSE_WINDOW_DAYS: i64 = 14;
+
+pub async fn csat_response_window_days(db: &PgPool, inbox_id: i64) -> i64 {
+    let raw: Option<Value> = sqlx::query_scalar(
+        "SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1",
+    )
+    .bind(inbox_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    raw.and_then(|v| v.as_i64())
+        .filter(|&d| d >= 1)
+        .unwrap_or(DEFAULT_CSAT_RESPONSE_WINDOW_DAYS)
+}
+
+pub fn csat_survey_expired(
+    content_type: i32,
+    created_at_epoch: i64,
+    now_epoch: i64,
+    window_days: i64,
+) -> bool {
+    let days = window_days.max(1);
+    content_type == 9 && (now_epoch - created_at_epoch) >= days * 86_400
+}
+
+fn validate_and_normalize_csat_config(raw: &Value) -> Result<Value, ApiError> {
+    let Some(obj) = raw.as_object() else {
+        return Err(ApiError::bad("csat_config must be an object"));
+    };
+    let mut out = obj.clone();
+    if let Some(v) = out.get("response_window_days")
+        && !v.is_null()
+    {
+        let valid_int = v
+            .as_i64()
+            .filter(|&n| n >= 1 && (v.is_i64() || v.is_u64()));
+        let Some(n) = valid_int else {
+            return Err(ApiError::bad(
+                "response_window_days must be a positive integer",
+            ));
+        };
+        out.insert("response_window_days".into(), json!(n));
+    }
+    Ok(Value::Object(out))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/inboxes", get(inbox_index).post(inbox_create))
@@ -938,6 +985,11 @@ async fn inbox_create(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::bad("Name can't be blank"))?;
     let ch = &body["channel"];
+    let b = pick(&body, "inbox");
+    let csat_config = match b.get("csat_config").filter(|v| !v.is_null()) {
+        Some(raw) => Some(validate_and_normalize_csat_config(raw)?),
+        None => None,
+    };
 
     let mut tx = st.db.begin().await?;
     let (channel_id, channel_type): (i64, &str) = match ch["type"].as_str() {
@@ -1002,13 +1054,14 @@ async fn inbox_create(
     };
 
     let inbox_id: i64 = sqlx::query_scalar(
-        "INSERT INTO inboxes (channel_id, account_id, name, channel_type, created_at, updated_at)
-         VALUES ($1::bigint, $2::bigint, $3, $4, now(), now()) RETURNING id::bigint",
+        "INSERT INTO inboxes (channel_id, account_id, name, channel_type, csat_config, created_at, updated_at)
+         VALUES ($1::bigint, $2::bigint, $3, $4, COALESCE($5::jsonb, '{}'::jsonb), now(), now()) RETURNING id::bigint",
     )
     .bind(channel_id)
     .bind(account_id)
     .bind(&name)
     .bind(channel_type)
+    .bind(&csat_config)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -1061,6 +1114,10 @@ async fn inbox_update(
     inbox_in_account(&st.db, account_id, id).await?;
     let b = pick(&body, "inbox");
     let ch = &body["channel"];
+    let csat_config = match b.get("csat_config").filter(|v| !v.is_null()) {
+        Some(raw) => Some(validate_and_normalize_csat_config(raw)?),
+        None => None,
+    };
 
     let mut tx = st.db.begin().await?;
     sqlx::query(
@@ -1077,6 +1134,7 @@ async fn inbox_update(
             allow_messages_after_resolved = COALESCE($12, allow_messages_after_resolved),
             lock_to_single_conversation = COALESCE($13, lock_to_single_conversation),
             business_name = COALESCE($14, business_name),
+            csat_config = COALESCE($15::jsonb, csat_config),
             updated_at = now()
          WHERE id::bigint = $1 AND account_id::bigint = $2",
     )
@@ -1094,6 +1152,7 @@ async fn inbox_update(
     .bind(obool(b, "allow_messages_after_resolved"))
     .bind(obool(b, "lock_to_single_conversation"))
     .bind(ostr(b, "business_name"))
+    .bind(&csat_config)
     .execute(&mut *tx)
     .await?;
 
@@ -2047,4 +2106,30 @@ async fn team_members_remove(
         .await?;
     st.hub.invalidate_cache(account_id, "team");
     Ok(Json(team_member_list(&st.db, account_id, id).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csat_config_validation() {
+        assert!(validate_and_normalize_csat_config(&json!({})).is_ok());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": null})).is_ok());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": 1})).is_ok());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": 30})).is_ok());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": 0})).is_err());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": -1})).is_err());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": 1.5})).is_err());
+        assert!(validate_and_normalize_csat_config(&json!({"response_window_days": "7"})).is_err());
+    }
+
+    #[test]
+    fn csat_expiry_boundary() {
+        let created = 1_700_000_000;
+        let window = 7;
+        assert!(!csat_survey_expired(9, created, created + window * 86_400 - 1, window));
+        assert!(csat_survey_expired(9, created, created + window * 86_400, window));
+        assert!(!csat_survey_expired(0, created, created + 30 * 86_400, window));
+    }
 }
