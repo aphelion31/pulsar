@@ -452,10 +452,15 @@ st, _, _ = req("POST", "/api/v1/notification_subscriptions", {
     }
 }, sa_hdr)
 assert st == 200, st
-st, _, _ = req("POST", f"/api/v1/accounts/{aid}/conversations/{sms_conv_did}/messages", {
-    "content": "Customer reply triggers FCM push",
-    "message_type": "incoming"
-}, sa_hdr)
+st, _, _ = req("POST", "/webhooks/sms/+15550001111", [{
+    "type": "message-received",
+    "to": "+15550001111",
+    "message": {
+        "id": "bw-msg-2",
+        "from": "+15559990000",
+        "text": "Customer reply triggers FCM push"
+    }
+}], {"Authorization": f"Basic {sms_auth}"})
 assert st == 200, st
 fcm_ev = wait_for("FCM push notification delivery", lambda: mock_events("fcm"))
 assert fcm_ev[0]["payload"]["to"] == "fcm-device-tok-1" and fcm_ev[0]["payload"]["notification"]["title"], fcm_ev[0]

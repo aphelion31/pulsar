@@ -475,7 +475,7 @@ async fn team_json(db: &PgPool, team_id: Option<i64>) -> Value {
 async fn unread_count(db: &PgPool, c: &Conv) -> i64 {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE conversation_id = $1 AND account_id = $2 AND message_type = 0
-           AND ($3::timestamp IS NULL OR created_at > $3) LIMIT 10) s",
+           AND created_at > COALESCE($3::timestamp, '-infinity'::timestamp) ORDER BY created_at DESC LIMIT 10) s",
     )
     .bind(c.id)
     .bind(c.account_id)
@@ -520,64 +520,41 @@ pub(crate) async fn msg_json(db: &PgPool, m: &Msg, c: &Conv) -> Value {
     build_msg_value(m, c, sender, sid.as_deref(), unread, atts, err.as_deref())
 }
 
-async fn last_message(db: &PgPool, c: &Conv, non_activity: bool) -> Value {
-    let filter = if non_activity {
-        "AND m.message_type <> 2"
-    } else {
-        ""
-    };
-    let m: Option<Msg> = sqlx::query_as(&format!(
-        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 {filter} ORDER BY m.created_at DESC, m.id DESC LIMIT 1"
-    ))
-    .bind(c.id)
-    .bind(c.account_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    match m {
-        Some(m) => msg_json(db, &m, c).await,
-        None => Value::Null,
-    }
-}
-
 /// conversations/partials/_conversation.json.jbuilder + EventDataPresenter#push_data.
 pub(crate) async fn conv_json(db: &PgPool, c: &Conv) -> Value {
-    let channel: Option<String> =
-        sqlx::query_scalar("SELECT channel_type FROM inboxes WHERE id = $1")
-            .bind(c.inbox_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
-    let (sid, hmac) = source_id(db, c).await;
-    let sender = contact_json(db, c.contact_id).await;
-    let assignee = match c.assignee_id {
-        Some(a) => Some(user_json(db, c.account_id, a).await),
-        None => None,
-    };
-    let team = c.team_id.map(|_| ());
-    let team_val = if team.is_some() {
-        Some(team_json(db, c.team_id).await)
-    } else {
-        None
-    };
-    let unread = unread_count(db, c).await;
-    let last_any = last_message(db, c, false).await;
-    let last_non_activity = last_message(db, c, true).await;
-    build_conv_value(
-        c,
-        channel,
-        sid,
-        hmac,
-        sender,
-        assignee,
-        team_val,
-        unread,
-        last_any,
-        last_non_activity,
+    convs_json_batch(db, c.account_id, std::slice::from_ref(c))
+        .await
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null)
+}
+
+/// One statement for the whole page: latest message id, latest non-activity message id and unread count
+/// per conversation (Chatwoot #16825 Conversations::MessageSummaryQuery). Each value reads the
+/// conversation newest first and stops early; no lookup searches by a single message type.
+async fn load_message_summaries(
+    db: &PgPool,
+    conv_ids: &[i64],
+) -> Vec<(i64, Option<i64>, Option<i64>, i64)> {
+    sqlx::query_as(
+        "SELECT c.id::bigint,
+                (SELECT m.id::bigint FROM messages m
+                  WHERE m.conversation_id = c.id AND m.account_id = c.account_id
+                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                (SELECT m.id::bigint FROM messages m
+                  WHERE m.conversation_id = c.id AND m.account_id = c.account_id AND m.message_type <> 2
+                  ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                (SELECT COUNT(*)::bigint FROM (
+                    SELECT 1 FROM messages m
+                     WHERE m.conversation_id = c.id AND m.account_id = c.account_id AND m.message_type = 0
+                       AND m.created_at > COALESCE(c.agent_last_seen_at, '-infinity'::timestamp)
+                     ORDER BY m.created_at DESC LIMIT 10) s)
+         FROM conversations c WHERE c.id = ANY($1)",
     )
+    .bind(conv_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
 }
 
 /// Set-based batch serializer for conversation listings, avoiding N+1 lookups.
@@ -615,41 +592,44 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
     team_ids.sort_unstable();
     team_ids.dedup();
 
-    let last_any_rows: Vec<Msg> = sqlx::query_as(&format!(
-        "SELECT DISTINCT ON (m.conversation_id) {MSG_COLS}
-         FROM messages m
-         WHERE m.account_id = $1 AND m.conversation_id = ANY($2)
-         ORDER BY m.conversation_id, m.created_at DESC, m.id DESC"
-    ))
-    .bind(account_id)
-    .bind(&conv_ids)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    let summaries = load_message_summaries(db, &conv_ids).await;
+    let mut summaries_map: HashMap<i64, (Option<i64>, Option<i64>, i64)> =
+        HashMap::with_capacity(summaries.len());
+    let mut msg_ids: Vec<i64> = Vec::with_capacity(summaries.len() * 2);
+    for (cid, last_any_id, last_non_id, unread) in summaries {
+        if let Some(id) = last_any_id {
+            msg_ids.push(id);
+        }
+        if let Some(id) = last_non_id {
+            msg_ids.push(id);
+        }
+        summaries_map.insert(cid, (last_any_id, last_non_id, unread));
+    }
+    msg_ids.sort_unstable();
+    msg_ids.dedup();
 
-    let last_non_rows: Vec<Msg> = sqlx::query_as(&format!(
-        "SELECT DISTINCT ON (m.conversation_id) {MSG_COLS}
-         FROM messages m
-         WHERE m.account_id = $1 AND m.conversation_id = ANY($2) AND m.message_type <> 2
-         ORDER BY m.conversation_id, m.created_at DESC, m.id DESC"
-    ))
-    .bind(account_id)
-    .bind(&conv_ids)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
+    let msgs_by_id: HashMap<i64, Msg> = if msg_ids.is_empty() {
+        HashMap::new()
+    } else {
+        sqlx::query_as::<_, Msg>(&format!(
+            "SELECT {MSG_COLS} FROM messages m WHERE m.id = ANY($1)"
+        ))
+        .bind(&msg_ids)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| (m.id, m))
+        .collect()
+    };
 
-    let mut msg_ids: Vec<i64> = Vec::new();
-    for m in last_any_rows.iter().chain(last_non_rows.iter()) {
-        msg_ids.push(m.id);
+    for m in msgs_by_id.values() {
         if let (Some("User"), Some(uid)) = (m.sender_type.as_deref(), m.sender_id) {
             user_ids.push(uid);
         } else if let (Some("Contact"), Some(cid)) = (m.sender_type.as_deref(), m.sender_id) {
             contact_ids.push(cid);
         }
     }
-    msg_ids.sort_unstable();
-    msg_ids.dedup();
     contact_ids.sort_unstable();
     contact_ids.dedup();
     user_ids.sort_unstable();
@@ -736,24 +716,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
         .collect()
     };
 
-    let unreads: HashMap<i64, i64> = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT c.id::bigint,
-                (SELECT COUNT(*)::bigint FROM (
-                    SELECT 1 FROM messages m
-                    WHERE m.conversation_id = c.id AND m.account_id = c.account_id AND m.message_type = 0
-                      AND (c.agent_last_seen_at IS NULL OR m.created_at > c.agent_last_seen_at)
-                    LIMIT 10
-                ) s)
-         FROM conversations c WHERE c.id = ANY($1)",
-    )
-    .bind(&conv_ids)
-    .fetch_all(db)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .collect();
-
-    let mut atts_map = crate::storage::attachments_json_batch(db, &msg_ids).await;
+    let atts_map = crate::storage::attachments_json_batch(db, &msg_ids).await;
     let errors_map: HashMap<i64, String> = if msg_ids.is_empty() {
         HashMap::new()
     } else {
@@ -768,21 +731,13 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
         .collect()
     };
 
-    let last_any_map: HashMap<i64, Msg> = last_any_rows
-        .into_iter()
-        .map(|m| (m.conversation_id, m))
-        .collect();
-    let last_non_map: HashMap<i64, Msg> = last_non_rows
-        .into_iter()
-        .map(|m| (m.conversation_id, m))
-        .collect();
-
-    let format_msg = |m: &Msg, c: &Conv, sid: Option<&str>, unread: i64, atts: &[Value]| {
+    let format_msg = |m: &Msg, c: &Conv, sid: Option<&str>, unread: i64| {
         let sender = match (m.sender_type.as_deref(), m.sender_id) {
             (Some("User"), Some(uid)) => users.get(&uid).cloned().unwrap_or(Value::Null),
             (Some("Contact"), Some(cid)) => contacts.get(&cid).cloned().unwrap_or_else(|| json!({})),
             _ => Value::Null,
         };
+        let atts = atts_map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
         let err = errors_map.get(&m.id).map(String::as_str);
         build_msg_value(m, c, sender, sid, unread, atts.to_vec(), err)
     };
@@ -802,21 +757,20 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
                 .assignee_id
                 .map(|aid| users.get(&aid).cloned().unwrap_or(Value::Null));
             let team = c.team_id.and_then(|tid| teams.get(&tid).cloned());
-            let unread = *unreads.get(&c.id).unwrap_or(&0);
-            let last_any = last_any_map
-                .get(&c.id)
-                .map(|m| {
-                    let atts = atts_map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
-                    format_msg(m, c, sid.as_deref(), unread, atts)
-                })
+            let (last_any_id, last_non_id, unread) =
+                summaries_map.get(&c.id).copied().unwrap_or((None, None, 0));
+            let last_any = last_any_id
+                .and_then(|id| msgs_by_id.get(&id))
+                .map(|m| format_msg(m, c, sid.as_deref(), unread))
                 .unwrap_or(Value::Null);
-            let last_non = last_non_map
-                .get(&c.id)
-                .map(|m| {
-                    let atts = atts_map.remove(&m.id).unwrap_or_default();
-                    format_msg(m, c, sid.as_deref(), unread, &atts)
-                })
-                .unwrap_or(Value::Null);
+            let last_non = if last_non_id == last_any_id {
+                last_any.clone()
+            } else {
+                last_non_id
+                    .and_then(|id| msgs_by_id.get(&id))
+                    .map(|m| format_msg(m, c, sid.as_deref(), unread))
+                    .unwrap_or(Value::Null)
+            };
             build_conv_value(
                 c,
                 channel,
@@ -1426,14 +1380,12 @@ async fn filter_conversations(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(1)
         .max(1);
-    let mut payload = Vec::new();
-    for c in rows
-        .iter()
+    let page_rows: Vec<Conv> = rows
+        .into_iter()
         .skip(page.saturating_sub(1).saturating_mul(PER_PAGE as usize))
         .take(PER_PAGE as usize)
-    {
-        payload.push(conv_json(&st.db, c).await);
-    }
+        .collect();
+    let payload = convs_json_batch(&st.db, account_id, &page_rows).await;
     Ok(axum::response::IntoResponse::into_response(Json(
         json!({"meta":{"mine_count":mine,"unassigned_count":unassigned,"all_count":count},"payload":payload}),
     )))

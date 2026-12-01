@@ -1319,92 +1319,95 @@ async fn destroy_avatar(
     Ok(Json(json!({ "message": "Avatar deleted" })))
 }
 
+#[derive(Deserialize, Default)]
+struct ContactConversationsQuery {
+    conversation_id: Option<i64>,
+}
+
 // GET /contacts/{id}/conversations -> {payload:[conversation]}
-#[allow(dead_code)]
-#[derive(Debug, sqlx::FromRow)]
-struct ConversationRow {
-    id: i32,
-    display_id: i32,
-    inbox_id: i32,
-    status: i32,
-    created_at: NaiveDateTime,
-    last_activity_at: NaiveDateTime,
-    cached_label_list: Option<String>,
-    account_id: i32,
-}
-
-fn conv_status_string(status: i32) -> &'static str {
-    match status {
-        0 => "open",
-        1 => "resolved",
-        2 => "pending",
-        3 => "snoozed",
-        _ => "open",
-    }
-}
-
 async fn conversations(
     Path((account_id, id)): Path<(i64, i64)>,
+    Query(q): Query<ContactConversationsQuery>,
     user: CurrentUser,
     State(st): State<AppState>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
-    let contact = sqlx::query_as::<_, ContactRow>(
-        "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
-                additional_attributes, identifier, custom_attributes, last_activity_at, blocked, company_id
-         FROM contacts WHERE account_id = $1 AND id = $2"
-    )
-    .bind(account_id)
-    .bind(id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-
-    let sender_json = contact_to_json(&contact, None);
-
-    let rows = sqlx::query_as::<_, ConversationRow>(
-        "SELECT id, display_id, inbox_id, status, created_at, last_activity_at, cached_label_list, account_id
-         FROM conversations
-         WHERE account_id = $1 AND contact_id = $2
-         ORDER BY last_activity_at DESC, id DESC
-         LIMIT 25"
-    )
-    .bind(account_id)
-    .bind(id)
-    .fetch_all(&st.db)
-    .await?;
-
-    let mut payload = Vec::with_capacity(rows.len());
-    for conv in rows {
-        let labels: Vec<String> = conv
-            .cached_label_list
-            .as_deref()
-            .map(|s| {
-                s.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let conv_obj = json!({
-            "id": conv.display_id,
-            "inbox_id": conv.inbox_id,
-            "status": conv_status_string(conv.status),
-            "messages": [],
-            "meta": {
-                "sender": sender_json.clone()
-            },
-            "timestamp": ts(Some(conv.last_activity_at)),
-            "created_at": ts(Some(conv.created_at)),
-            "labels": labels,
-            "account_id": conv.account_id
-        });
-        payload.push(conv_obj);
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2)")
+            .bind(account_id)
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    if !exists {
+        return Err(ApiError::not_found());
     }
 
+    let scope = au.custom_scope_sql("$4");
+    let permitted = format!(
+        "c.account_id = $1 AND c.contact_id = $2 \
+         AND ($3::bool OR c.inbox_id IN (SELECT inbox_id FROM inbox_members WHERE user_id = $4)) \
+         AND ({scope})"
+    );
+
+    let rows: Vec<crate::conversations::Conv> = if let Some(display_id) = q.conversation_id {
+        let target: crate::conversations::Conv = sqlx::query_as(&format!(
+            "SELECT {} FROM conversations c WHERE {permitted} AND c.display_id = $5 LIMIT 1",
+            crate::conversations::CONV_COLS
+        ))
+        .bind(account_id)
+        .bind(id)
+        .bind(au.is_admin())
+        .bind(au.user_id)
+        .bind(display_id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+
+        let older: Option<crate::conversations::Conv> = sqlx::query_as(&format!(
+            "SELECT {} FROM conversations c WHERE {permitted} AND (c.created_at, c.id) < ($5, $6)
+             ORDER BY c.created_at DESC, c.id DESC LIMIT 1",
+            crate::conversations::CONV_COLS
+        ))
+        .bind(account_id)
+        .bind(id)
+        .bind(au.is_admin())
+        .bind(au.user_id)
+        .bind(target.created_at)
+        .bind(target.id as i32)
+        .fetch_optional(&st.db)
+        .await?;
+
+        let newer: Option<crate::conversations::Conv> = sqlx::query_as(&format!(
+            "SELECT {} FROM conversations c WHERE {permitted} AND (c.created_at, c.id) > ($5, $6)
+             ORDER BY c.created_at ASC, c.id ASC LIMIT 1",
+            crate::conversations::CONV_COLS
+        ))
+        .bind(account_id)
+        .bind(id)
+        .bind(au.is_admin())
+        .bind(au.user_id)
+        .bind(target.created_at)
+        .bind(target.id as i32)
+        .fetch_optional(&st.db)
+        .await?;
+
+        [older, Some(target), newer].into_iter().flatten().collect()
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT {} FROM conversations c WHERE {permitted}
+             ORDER BY c.last_activity_at DESC, c.id DESC LIMIT 25",
+            crate::conversations::CONV_COLS
+        ))
+        .bind(account_id)
+        .bind(id)
+        .bind(au.is_admin())
+        .bind(au.user_id)
+        .fetch_all(&st.db)
+        .await?
+    };
+
+    let payload = crate::conversations::convs_json_batch(&st.db, account_id, &rows).await;
     Ok(Json(json!({ "payload": payload })))
 }
 
