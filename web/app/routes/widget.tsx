@@ -91,7 +91,9 @@ const REPLY: Record<string, string> = {
 function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, rating: number) => Promise<void> }) {
   const picked = message.content_attributes?.submitted_values?.csat_survey_response?.rating;
   const [busy, setBusy] = useState(false);
+  const [expiredMsg, setExpiredMsg] = useState("");
   if (picked) return <p className="mt-2 text-xs text-n-slate-11">Thank you for submitting the rating</p>;
+  if (expiredMsg) return <p className="mt-2 text-xs text-n-slate-11">{expiredMsg}</p>;
   return (
     <div className="mt-2" role="group" aria-label="Rate your conversation">
       <div className="flex gap-1">
@@ -105,7 +107,14 @@ function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, ra
             className="rounded-md p-1 text-2xl leading-none transition hover:scale-110 disabled:opacity-50"
             onClick={async () => {
               setBusy(true);
-              await rate(message.id, r.value).finally(() => setBusy(false));
+              try {
+                await rate(message.id, r.value);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : "CSAT survey response window has expired";
+                setExpiredMsg(msg);
+              } finally {
+                setBusy(false);
+              }
             }}
           >
             {r.emoji}

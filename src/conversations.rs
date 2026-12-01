@@ -2498,6 +2498,15 @@ async fn messages_create_any(
     messages_create(State(st), user, Path((account_id, id)), Json(b)).await
 }
 
+fn parse_message_type(v: Option<&Value>) -> Result<i32, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(1),
+        Some(Value::String(s)) => idx(&MSG_TYPES, s)
+            .ok_or_else(|| ApiError::bad("Message type is not supported")),
+        _ => Err(ApiError::bad("Message type is not supported")),
+    }
+}
+
 /// POST /conversations/{id}/messages {content, private, message_type?, content_type?, content_attributes?, echo_id?}
 async fn messages_create(
     State(st): State<AppState>,
@@ -2511,17 +2520,19 @@ async fn messages_create(
     if content.trim().is_empty() {
         return Err(ApiError::bad("Message content can't be blank"));
     }
-    let message_type = match &b["message_type"] {
-        Value::String(s) => {
-            idx(&MSG_TYPES, s).ok_or_else(|| ApiError::bad("Invalid message_type"))?
+    let message_type = parse_message_type(b.get("message_type"))?;
+    if message_type == 0 {
+        let channel_type: Option<String> =
+            sqlx::query_scalar("SELECT channel_type FROM inboxes WHERE id = $1")
+                .bind(c.inbox_id)
+                .fetch_optional(&st.db)
+                .await?;
+        if channel_type.as_deref() != Some("Channel::Api") {
+            return Err(ApiError::bad(
+                "Incoming messages are only allowed in Api inboxes",
+            ));
         }
-        Value::Number(n) => {
-            n.as_i64()
-                .filter(|n| (0..4).contains(n))
-                .ok_or_else(|| ApiError::bad("Invalid message_type"))? as i32
-        }
-        _ => 1,
-    };
+    }
     let content_type = b["content_type"]
         .as_str()
         .and_then(|s| idx(&CONTENT_TYPES, s))
@@ -3477,6 +3488,20 @@ mod tests {
         assert_eq!(f.conv_type, None);
         let q = vec![("sort_by".to_string(), "last_message_at_desc".to_string())];
         assert_eq!(parse_filter(&q).sort, LAST_MESSAGE_DESC);
+    }
+
+    #[test]
+    fn parse_message_type_names_only() {
+        assert_eq!(parse_message_type(None).unwrap(), 1);
+        assert_eq!(parse_message_type(Some(&Value::Null)).unwrap(), 1);
+        assert_eq!(parse_message_type(Some(&json!("incoming"))).unwrap(), 0);
+        assert_eq!(parse_message_type(Some(&json!("outgoing"))).unwrap(), 1);
+        assert_eq!(parse_message_type(Some(&json!("activity"))).unwrap(), 2);
+        assert_eq!(parse_message_type(Some(&json!("template"))).unwrap(), 3);
+        assert!(parse_message_type(Some(&json!(0))).is_err());
+        assert!(parse_message_type(Some(&json!(1))).is_err());
+        assert!(parse_message_type(Some(&json!("unknown"))).is_err());
+        assert!(parse_message_type(Some(&json!(true))).is_err());
     }
 }
 

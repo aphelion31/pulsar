@@ -13,6 +13,27 @@ export function clock(unix: number): string {
   return new Date(unix * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
+export function exactTimestamp(unix: number, showSeconds = true): string {
+  return new Date(unix * 1000).toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(showSeconds ? { second: "2-digit" } : {}),
+  });
+}
+
+export function isSafeHttpLink(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 // Chatwoot PR #13233/#14229/#14595: a phone-number name ("+44 7700 900123") shows its last two digits,
 // not "+7". Names start with a letter elsewhere, so a leading symbol is skipped.
 export function initials(name: string | null | undefined): string {

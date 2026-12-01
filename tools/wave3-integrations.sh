@@ -26,7 +26,7 @@ trap cleanup EXIT
 
 initdb -D "$work/db" -U fixture -A trust --locale=C --encoding=UTF8 >/dev/null
 pg_ctl -D "$work/db" -l "$work/postgres.log" -o "-h '' -k $work -c timezone=UTC" start >/dev/null
-for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql; do
+for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql migrations/0006_data_exports.sql migrations/0007_parity_extras.sql migrations/0008_chatwoot_4_20.sql; do
   psql -h "$work" -U fixture -d postgres -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null
 done
 
@@ -287,7 +287,7 @@ atr, _ = req(f"/api/v1/accounts/1/conversations/{conv_id}/messages/auto_translat
 assert atr["translations"][str(msg_id)] == "Hola mundo", atr
 
 req("/api/v1/accounts/1/integrations/hooks", "POST", {
-    "hook": {"app_id": "dialogflow", "inbox_id": inbox_id, "settings": {"project_id": "df1", "region": "en"}}
+    "hook": {"app_id": "dialogflow", "inbox_id": inbox_id, "settings": {"project_id": "df1", "region": "global"}}
 }, H_ADMIN)
 req(f"/api/v1/accounts/1/conversations/{conv_id}/messages", "POST", {
     "content": "Hi bot!", "message_type": "incoming"
