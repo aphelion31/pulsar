@@ -1,6 +1,6 @@
 # Chatwoot -> Pulsar Parity Audit & TODO
 
-> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/chatwoot` (`b0d70aa345`, `v4.20.2`, schema `20261125100456`).
+> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/chatwoot` (`d96d81a0b8`, `v4.20.2`, schema `20261125100456`).
 > Shipped frontend verification via REA CLI (`rea analyze-javascript-application web/build/client --json`).
 
 ---
@@ -169,10 +169,11 @@
 - [x] **Channels & Integrations (`src/channels/sms.rs`, `src/channels/instagram.rs`, `src/shopify.rs`, `src/bots.rs`, `src/reports.rs`)**: Enforced Bandwidth SMS Basic Auth (`chatwoot:<secret>`), added Instagram unified login `/instagram/accounts` + `/instagram/connections`, added `/integrations/shopify_storefront_widget`, removed Cloud-only `/whatsapp/access_request`, exposed system agent bots cleanly, filtered `reports_bot_metrics` to bot senders, and added `document.hidden` polling guard in `Live.tsx`.
 - [ ] **Cloud-only SaaS skips**: Billing `legal_compliance`, Shopify theme-app-extension packaging, and mailer `app` route scope remain intentionally excluded for self-hosted Pulsar.
 
-### P5 — Chatwoot `v4.20.2`+ Upstream Sync (`b0d70aa345`, no schema change)
+### P5 — Chatwoot `v4.20.2`+ Upstream Sync (`d96d81a0b8`, no schema change)
 
 - [x] **Version, Messages & Facebook Auth (`src/web.rs`, `src/conversations.rs`, `src/channels/facebook.rs`)**: Bumped `APP_VERSION` to `4.20.2`, enforced string-only `message_type` names + `Channel::Api` guard for `incoming` (`#16887`), and added `/me?fields=id` Facebook page access token ownership verification (`#16822`).
 - [x] **Configurable CSAT Response Window (`src/inboxes.rs`, `src/widget.rs`, `src/public_api.rs`, `web/app/routes/widget.tsx`)**: Validated and persisted `csat_config.response_window_days`, enforced elapsed-second window checks with `csat_survey_expired` (`422`), and locked expired widget CSAT ratings (`#16789`).
 - [x] **Shopify Admin GraphQL Orders & Safe Links (`src/shopify.rs`, `web/app/lib/format.ts`, `web/app/components/next/conversation/ConversationSidebar.tsx`)**: Migrated `orders` from REST to Admin GraphQL (`CustomerOrders`, `#16842`) and guarded external URLs with `isSafeHttpLink` (`#16877`, `#16899`).
 - [x] **Help Center Layout, Canonical & Sitemap (`src/help_center.rs`, `web/app/routes/help-center/index.tsx`)**: Changed default portal `layout` to `"documentation"` (`#16804`), added `canonical_url` + `Link: rel="canonical"`, `X-Robots-Tag: noindex` on search/noindex articles, and filtered `sitemap.xml` by `public_locale_codes` and `noindex` (`#16818`).
 - [x] **Captain Prompt Hardening, Message Timestamps & Google/Dialogflow Validation (`src/captain.rs`, `src/listeners/captain.rs`, `src/account_more.rs`, `src/listeners/dialogflow.rs`, `web/app/routes/inbox.tsx`)**: Added sanitized delimited attribute context + anti-injection rule (`#16872`, `#16875`), hover `exactTimestamp` tooltips (`#16830`), strict Google service account credential allowlists, and Dialogflow regional endpoints + `languageCode` fix (`wave10-chatwoot-4-20-2.sh`).
+- [x] **One-Pass Conversation Page Message Summary Loader (`src/conversations.rs`, `src/contacts.rs`, `src/companies.rs`)**: Consolidated latest-message, latest-non-activity-message, and capped `unread_count` into a single index-backed `load_message_summaries` query + primary-key message fetch (`convs_json_batch`) across all 5 conversation list endpoints (`index`, `search`, `filter`, `contacts/{id}/conversations` with `?conversation_id=` neighbours + permission scoping, and `companies/{id}/conversations`, `#16825`).

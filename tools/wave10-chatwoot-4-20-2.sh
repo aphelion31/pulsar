@@ -303,5 +303,64 @@ req("/api/v1/accounts/1/integrations/hooks", "POST", {
     }}
 }, H_ADMIN, expect=200)
 
+# 8. #16825: One-pass conversation message summary loader across all 5 list endpoints
+ct_sum, _, _ = req("/api/v1/accounts/1/contacts", "POST", {"name": "Summary Contact", "email": "summary@example.com"}, H_ADMIN, expect=200)
+ct_sum_id = ct_sum["payload"]["contact"]["id"]
+comp_res, _, _ = req("/api/v1/accounts/1/companies", "POST", {"company": {"name": "Summary Corp", "domain": "summary.test"}}, H_ADMIN, expect=200)
+comp_id = comp_res.get("payload", comp_res)["id"]
+req(f"/api/v1/accounts/1/companies/{comp_id}/contacts", "POST", {"contact_id": ct_sum_id}, H_ADMIN, expect=200)
+
+c_old, _, _ = req("/api/v1/accounts/1/conversations", "POST", {"inbox_id": api_inbox["id"], "contact_id": ct_sum_id}, H_ADMIN, expect=200)
+c_mid, _, _ = req("/api/v1/accounts/1/conversations", "POST", {"inbox_id": api_inbox["id"], "contact_id": ct_sum_id}, H_ADMIN, expect=200)
+c_new, _, _ = req("/api/v1/accounts/1/conversations", "POST", {"inbox_id": api_inbox["id"], "contact_id": ct_sum_id}, H_ADMIN, expect=200)
+
+# Populate c_mid with 12 incoming messages (>10 cap -> unread_count == 10) + outgoing + trailing activity
+for i in range(12):
+    req(f"/api/v1/accounts/1/conversations/{c_mid['id']}/messages", "POST", {"content": f"in-{i}", "message_type": "incoming"}, H_ADMIN, expect=200)
+req(f"/api/v1/accounts/1/conversations/{c_mid['id']}/messages", "POST", {"content": "sum_needle_reply", "message_type": "outgoing"}, H_ADMIN, expect=200)
+req(f"/api/v1/accounts/1/conversations/{c_mid['id']}/messages", "POST", {"content": "Status updated by system", "message_type": "activity"}, H_ADMIN, expect=200)
+
+# Populate c_new with outgoing message only (last_message == last_non_activity_message, agent_last_seen_at IS NULL -> 0 unread)
+req(f"/api/v1/accounts/1/conversations/{c_new['id']}/messages", "POST", {"content": "sum_needle_only", "message_type": "outgoing"}, H_ADMIN, expect=200)
+
+def check_summary(conv):
+    cid = conv["id"]
+    if cid == c_mid["id"]:
+        assert conv["unread_count"] == 10, conv
+        assert conv["messages"][0]["content"] == "Status updated by system", conv["messages"]
+        assert conv["last_non_activity_message"]["content"] == "sum_needle_reply", conv["last_non_activity_message"]
+    elif cid == c_new["id"]:
+        assert conv["unread_count"] == 0, conv
+        assert conv["messages"][0]["content"] == "sum_needle_only", conv["messages"]
+        assert conv["last_non_activity_message"]["id"] == conv["messages"][0]["id"], conv
+
+idx_res, _, _ = req("/api/v1/accounts/1/conversations?status=all&assignee_type=all", "GET", None, H_ADMIN, expect=200)
+for conv in idx_res["data"]["payload"]:
+    check_summary(conv)
+
+srch_res, _, _ = req("/api/v1/accounts/1/conversations/search?q=sum_needle", "GET", None, H_ADMIN, expect=200)
+assert len(srch_res["payload"]) >= 2, srch_res
+for conv in srch_res["payload"]:
+    check_summary(conv)
+
+flt_res, _, _ = req("/api/v1/accounts/1/conversations/filter", "POST", {
+    "payload": [{"attribute_key": "inbox_id", "filter_operator": "equal_to", "values": [api_inbox["id"]], "query_operator": None}]
+}, H_ADMIN, expect=200)
+for conv in flt_res["payload"]:
+    check_summary(conv)
+
+ct_convs, _, _ = req(f"/api/v1/accounts/1/contacts/{ct_sum_id}/conversations", "GET", None, H_ADMIN, expect=200)
+assert len(ct_convs["payload"]) == 3, ct_convs
+for conv in ct_convs["payload"]:
+    check_summary(conv)
+
+ct_neigh, _, _ = req(f"/api/v1/accounts/1/contacts/{ct_sum_id}/conversations?conversation_id={c_mid['id']}", "GET", None, H_ADMIN, expect=200)
+assert [x["id"] for x in ct_neigh["payload"]] == [c_old["id"], c_mid["id"], c_new["id"]], ct_neigh
+
+comp_convs, _, _ = req(f"/api/v1/accounts/1/companies/{comp_id}/conversations", "GET", None, H_ADMIN, expect=200)
+assert len(comp_convs["payload"]) == 3, comp_convs
+for conv in comp_convs["payload"]:
+    check_summary(conv)
+
 print("WAVE 10 CHATWOOT 4.20.2 PARITY CHECKS PASSED")
 PY
