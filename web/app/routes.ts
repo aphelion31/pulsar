@@ -139,7 +139,11 @@ export default [
 
     // Settings sub-routes
     route("accounts/:accountId/settings/general", "routes/settings/account.tsx"),
+    route("accounts/:accountId/settings/agents", "routes/settings/agents.tsx", { id: "cw-settings-agents" }),
     route("accounts/:accountId/settings/agents/list", "routes/settings/agents.tsx"),
+    route("accounts/:accountId/settings/inboxes", "routes/settings/inboxes.tsx", { id: "cw-settings-inboxes" }),
+    route("accounts/:accountId/settings/labels", "routes/settings/labels.tsx", { id: "cw-settings-labels" }),
+    route("accounts/:accountId/settings/teams", "routes/settings/teams.tsx", { id: "cw-settings-teams" }),
     route("accounts/:accountId/settings/assignment-policy", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy" }),
     route("accounts/:accountId/settings/assignment-policy/index", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy-index" }),
     route("accounts/:accountId/settings/assignment-policy/assignment", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy-assignment" }),

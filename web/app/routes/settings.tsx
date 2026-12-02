@@ -20,7 +20,7 @@ export default function Settings() {
   const { section } = useParams();
   const active = section && sections[section] ? section : "inboxes";
   const admin = me.accounts.find((a) => a.id === accountId)?.role === "administrator";
-  return <div className="flex min-h-0 flex-1 flex-col"><PageHeader title="Settings" /><div className="flex min-h-0 flex-1"><nav aria-label="Settings sections" className="w-48 shrink-0 border-r border-line p-4">{Object.entries(sections).map(([key, value]) => <NavLink key={key} to={`/accounts/${accountId}/settings/${key}`} className={`block rounded-lg px-3 py-2 text-[13px] transition-colors ${active === key ? "bg-accent-soft text-ink" : "text-ink-2 hover:bg-bg"}`}>{value.title}</NavLink>)}</nav><Section key={`${accountId}-${active}`} section={active} accountId={accountId} admin={admin} /></div></div>;
+  return <div className="flex min-h-0 flex-1 flex-col"><PageHeader title="Settings" /><div className="flex min-h-0 flex-1 flex-col md:flex-row"><nav aria-label="Settings sections" className="flex gap-1 overflow-x-auto border-b border-line p-2 md:block md:w-48 md:shrink-0 md:border-b-0 md:border-r md:p-4">{Object.entries(sections).map(([key, value]) => <NavLink key={key} to={`/accounts/${accountId}/settings/${key}`} className={`block shrink-0 rounded-lg px-3 py-2 text-[13px] transition-colors ${active === key ? "bg-accent-soft text-ink" : "text-ink-2 hover:bg-bg"}`}>{value.title}</NavLink>)}</nav><Section key={`${accountId}-${active}`} section={active} accountId={accountId} admin={admin} /></div></div>;
 }
 
 function Section({ section, accountId, admin }: { section: string; accountId: number; admin: boolean }) {

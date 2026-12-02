@@ -447,7 +447,7 @@ export default function Sidebar({
             name: "Settings Inboxes",
             label: "Inboxes",
             icon: "i-lucide-inbox",
-            to: `${acctPrefix}/settings/inboxes`,
+            to: `${acctPrefix}/settings/inboxes/list`,
           },
           {
             name: "Settings Templates",
@@ -554,11 +554,11 @@ export default function Sidebar({
         />
       )}
       <aside
-        className={`bg-n-surface-2 md:bg-n-background flex flex-col text-sm pb-px shrink-0 h-full border-r border-n-weak select-none fixed inset-y-0 left-0 z-50 md:relative md:z-auto transition-transform duration-200 ${
-          mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0"
+        className={`bg-n-surface-2 md:bg-n-background flex flex-col text-sm pb-px shrink-0 h-full border-r border-n-weak select-none fixed inset-y-0 left-0 z-50 md:relative md:z-30 transition-transform duration-200 ${
+          mobileOpen ? "translate-x-0" : "-translate-x-full md:translate-none"
         }`}
         style={{
-          width: `${isCollapsed ? MIN_WIDTH : sidebarWidth}px`,
+          width: mobileOpen ? "min(280px, 88vw)" : `${isCollapsed ? MIN_WIDTH : sidebarWidth}px`,
           transition: isResizing
             ? "none"
             : "width 150ms ease-out, transform 200ms ease-out",
