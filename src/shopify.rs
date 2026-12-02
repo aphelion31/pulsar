@@ -349,129 +349,166 @@ async fn orders(
         )
             .into_response());
     };
-    let email = email.filter(|s| !s.trim().is_empty());
-    let phone = phone.filter(|s| !s.trim().is_empty());
-    if email.is_none() && phone.is_none() {
+    let Some(search_query) = build_customer_query(email.as_deref(), phone.as_deref()) else {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "error": "Contact information missing" })),
         )
             .into_response());
-    }
-
-    let mut query_parts = Vec::new();
-    if let Some(e) = &email {
-        query_parts.push(format!("email:{e}"));
-    }
-    if let Some(p) = &phone {
-        query_parts.push(format!("phone:{p}"));
-    }
-    let search_query = query_parts.join(" OR ");
+    };
 
     let base = shopify_api_base(&shop);
     let client = reqwest::Client::new();
-    let customers_url = format!("{base}/admin/api/{SHOPIFY_API_VERSION}/customers/search.json");
-    let cust_resp = client
-        .get(&customers_url)
+    let graphql_url = format!("{base}/admin/api/{SHOPIFY_API_VERSION}/graphql.json");
+    let payload = serde_json::to_vec(&json!({
+        "query": CUSTOMER_ORDERS_QUERY,
+        "variables": {
+            "query": search_query,
+            "orderLimit": ORDER_LIMIT,
+        }
+    }))
+    .unwrap_or_default();
+    let gql_resp = client
+        .post(&graphql_url)
         .header("X-Shopify-Access-Token", &access_token)
-        .query(&[
-            ("query", search_query.as_str()),
-            ("fields", "id,email,phone"),
-        ])
+        .header("Content-Type", "application/json")
+        .body(payload)
         .send()
-        .await
-        .map_err(|e| ApiError::bad(e.to_string()))?;
+        .await;
 
-    if !cust_resp.status().is_success() {
-        let msg = cust_resp
-            .text()
-            .await
-            .unwrap_or_else(|_| "Shopify API error".into());
+    let Ok(resp) = gql_resp else {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": msg })),
+            Json(json!({ "error": "Shopify could not load orders" })),
         )
             .into_response());
-    }
-    let cust_body: Value = cust_resp
-        .text()
-        .await
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    let customers = cust_body
-        .get("customers")
-        .and_then(|c| c.as_array())
-        .cloned()
-        .unwrap_or_default();
-    if customers.is_empty() {
-        return Ok(Json(json!({ "orders": [] })).into_response());
-    }
-
-    let customer_id = match &customers[0]["id"] {
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => s.clone(),
-        _ => return Ok(Json(json!({ "orders": [] })).into_response()),
     };
-
-    let orders_url = format!("{base}/admin/api/{SHOPIFY_API_VERSION}/orders.json");
-    let ord_resp = client
-        .get(&orders_url)
-        .header("X-Shopify-Access-Token", &access_token)
-        .query(&[
-            ("customer_id", customer_id.as_str()),
-            ("status", "any"),
-            (
-                "fields",
-                "id,email,created_at,total_price,currency,fulfillment_status,financial_status",
-            ),
-        ])
-        .send()
-        .await
-        .map_err(|e| ApiError::bad(e.to_string()))?;
-
-    if !ord_resp.status().is_success() {
-        let msg = ord_resp
-            .text()
-            .await
-            .unwrap_or_else(|_| "Shopify API error".into());
+    if !resp.status().is_success() {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
-            Json(json!({ "error": msg })),
+            Json(json!({ "error": "Shopify could not load orders" })),
         )
             .into_response());
     }
-    let ord_body: Value = ord_resp
-        .text()
-        .await
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    let raw_orders = ord_body
-        .get("orders")
-        .and_then(|o| o.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if body["errors"]
+        .as_array()
+        .is_some_and(|errs| !errs.is_empty())
+    {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "Shopify could not load orders" })),
+        )
+            .into_response());
+    }
 
-    let orders: Vec<Value> = raw_orders
-        .into_iter()
-        .map(|mut o| {
-            if let Some(obj) = o.as_object_mut() {
-                let oid = match obj.get("id") {
-                    Some(Value::Number(n)) => n.to_string(),
-                    Some(Value::String(s)) => s.clone(),
-                    _ => String::new(),
-                };
-                obj.insert(
-                    "admin_url".into(),
-                    json!(format!("https://{shop}/admin/orders/{oid}")),
-                );
-            }
-            o
+    let orders: Vec<Value> = body["data"]["customers"]["edges"]
+        .as_array()
+        .and_then(|edges| edges.first())
+        .and_then(|edge| edge["node"]["orders"]["edges"].as_array())
+        .map(|edges| {
+            edges
+                .iter()
+                .map(|edge| format_graphql_order(&edge["node"], &shop))
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
 
     Ok(Json(json!({ "orders": orders })).into_response())
+}
+
+const ORDER_LIMIT: usize = 50;
+
+const CUSTOMER_ORDERS_QUERY: &str = r#"
+query CustomerOrders($query: String!, $orderLimit: Int!) {
+  customers(first: 1, query: $query) {
+    edges {
+      node {
+        orders(first: $orderLimit, sortKey: CREATED_AT, reverse: true) {
+          edges {
+            node {
+              legacyResourceId
+              name
+              createdAt
+              currencyCode
+              displayFinancialStatus
+              displayFulfillmentStatus
+              totalPriceSet {
+                shopMoney {
+                  amount
+                  currencyCode
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+
+fn escape_shopify_search_value(v: &str) -> String {
+    v.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn build_customer_query(email: Option<&str>, phone: Option<&str>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("email:\"{}\"", escape_shopify_search_value(e)));
+    }
+    if let Some(p) = phone.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("phone:\"{}\"", escape_shopify_search_value(p)));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" OR "))
+    }
+}
+
+fn map_fulfillment_status(raw: Option<&str>) -> Value {
+    match raw {
+        Some("FULFILLED") => json!("fulfilled"),
+        Some("PARTIALLY_FULFILLED") => json!("partial"),
+        Some("RESTOCKED") => json!("restocked"),
+        Some(other) if !other.is_empty() => json!(other.to_lowercase()),
+        _ => Value::Null,
+    }
+}
+
+fn format_graphql_order(node: &Value, shop_domain: &str) -> Value {
+    let legacy_str = node["legacyResourceId"]
+        .as_str()
+        .map(str::to_string)
+        .or_else(|| node["legacyResourceId"].as_i64().map(|n| n.to_string()))
+        .unwrap_or_default();
+    let id_val = legacy_str
+        .parse::<i64>()
+        .map(|n| json!(n))
+        .unwrap_or_else(|_| json!(legacy_str));
+    let money = &node["totalPriceSet"]["shopMoney"];
+    let currency = node["currencyCode"]
+        .as_str()
+        .or_else(|| money["currencyCode"].as_str())
+        .map(|s| json!(s))
+        .unwrap_or(Value::Null);
+    let financial_status = node["displayFinancialStatus"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| json!(s.to_lowercase()))
+        .unwrap_or(Value::Null);
+    json!({
+        "id": id_val,
+        "name": node["name"],
+        "created_at": node["createdAt"],
+        "total_price": money["amount"],
+        "currency": currency,
+        "fulfillment_status": map_fulfillment_status(node["displayFulfillmentStatus"].as_str()),
+        "financial_status": financial_status,
+        "admin_url": format!("https://{shop_domain}/admin/orders/{legacy_str}"),
+    })
 }
 
 async fn destroy(
@@ -1212,4 +1249,42 @@ async fn storefront_widget_update(
         "inbox_id": inbox_id,
         "theme_editor_url": shopify_theme_editor_url(&shop),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shopify_customer_query_escaping() {
+        assert_eq!(build_customer_query(None, Some("  ")), None);
+        assert_eq!(
+            build_customer_query(Some("a\"b\\c@example.com"), None),
+            Some("email:\"a\\\"b\\\\c@example.com\"".into())
+        );
+        assert_eq!(
+            build_customer_query(Some("a@b.com"), Some("+15551234")),
+            Some("email:\"a@b.com\" OR phone:\"+15551234\"".into())
+        );
+    }
+
+    #[test]
+    fn shopify_graphql_order_formatting() {
+        let node = json!({
+            "legacyResourceId": "9001",
+            "name": "#1001",
+            "createdAt": "2026-11-28T00:00:00Z",
+            "currencyCode": "USD",
+            "displayFinancialStatus": "PAID",
+            "displayFulfillmentStatus": "PARTIALLY_FULFILLED",
+            "totalPriceSet": { "shopMoney": { "amount": "49.50", "currencyCode": "USD" } }
+        });
+        let out = format_graphql_order(&node, "demo.myshopify.com");
+        assert_eq!(out["id"], 9001);
+        assert_eq!(out["name"], "#1001");
+        assert_eq!(out["total_price"], "49.50");
+        assert_eq!(out["financial_status"], "paid");
+        assert_eq!(out["fulfillment_status"], "partial");
+        assert_eq!(out["admin_url"], "https://demo.myshopify.com/admin/orders/9001");
+    }
 }

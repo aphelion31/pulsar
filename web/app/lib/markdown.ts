@@ -1,3 +1,5 @@
+import { parseImageSizeStyle } from "~/lib/format";
+
 // Zero-dependency HTML-safe Markdown renderer & HTML-to-Markdown serializer for composer and Help Center articles.
 function escapeHtml(raw: string): string {
   return raw
@@ -33,6 +35,16 @@ function formatInline(escaped: string): string {
     const idx = codes.length;
     codes.push(`<code class="rounded bg-n-alpha-2 px-1 py-0.5 font-mono text-[0.85em]">${code}</code>`);
     return `\u0000CODE${idx}\u0000`;
+  });
+
+  // Markdown images ![alt](url) before links — allow http(s)/relative URLs and bounded pixel sizing (#16907).
+  s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_m, alt: string, url: string) => {
+    const rawUrl = url.replaceAll("&amp;", "&");
+    const href = safeHref(rawUrl);
+    if (!href) return alt || url;
+    const sizeStyle = parseImageSizeStyle(rawUrl);
+    const styleAttr = sizeStyle ? ` style="${sizeStyle}"` : "";
+    return `<img src="${href}" alt="${alt}"${styleAttr} class="my-1 max-w-full rounded" />`;
   });
 
   // Markdown links [text](url) — allow http(s) and relative paths only.

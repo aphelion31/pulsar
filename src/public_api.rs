@@ -5,6 +5,8 @@ use crate::conversations::{
 use axum::{
     Json, Router,
     extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
     routing::get,
 };
 use hmac::{Hmac, Mac};
@@ -28,7 +30,17 @@ pub fn routes() -> Router<AppState> {
 // ---------- csat_survey (public/api/v1/csat_survey_controller.rb) ----------
 
 const INPUT_CSAT_TYPE: i32 = 9;
-const CSAT_LOCK_DAYS: i64 = 14;
+
+fn csat_expired_response(window: i64) -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Json(json!({
+            "error": format!("You cannot update the CSAT survey after {window} days"),
+            "error_code": "csat_survey_expired"
+        })),
+    )
+        .into_response()
+}
 
 /// Survey message of a conversation addressed by its uuid. Mirrors `@conversation.messages.find_by!(content_type: 'input_csat')`.
 async fn csat_message(st: &AppState, uuid: &str) -> Result<(Msg, Conv), ApiError> {
@@ -86,18 +98,22 @@ async fn csat_show(State(st): State<AppState>, Path(uuid): Path<String>) -> ApiR
     Ok(Json(csat_json(&st, &m, &c).await?))
 }
 
-/// Mirrors CsatSurveyController#update: locked after 14 days, otherwise store `submitted_values` (permitted keys
+/// Mirrors CsatSurveyController#update: locked after inbox CSAT window (default 14 days), otherwise store `submitted_values` (permitted keys
 /// only) and emit message.updated so the csat listener records the rating.
 async fn csat_update(
     State(st): State<AppState>,
     Path(uuid): Path<String>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     let (m, c) = csat_message(&st, &uuid).await?;
-    if (chrono::Utc::now().date_naive() - m.created_at.date()).num_days() > CSAT_LOCK_DAYS {
-        return Err(ApiError::bad(
-            "You cannot update the CSAT survey after 14 days",
-        ));
+    let window = crate::inboxes::csat_response_window_days(&st.db, c.inbox_id).await;
+    if crate::inboxes::csat_survey_expired(
+        INPUT_CSAT_TYPE,
+        m.created_at.and_utc().timestamp(),
+        chrono::Utc::now().timestamp(),
+        window,
+    ) {
+        return Ok(csat_expired_response(window));
     }
     let sv = &body["message"]["submitted_values"];
     if !sv.is_null() {
@@ -140,7 +156,7 @@ async fn csat_update(
         let data = msg_json(&st.db, &fresh, &c).await;
         emit(&st, &c, "message.updated", data).await;
     }
-    Ok(Json(csat_json(&st, &m, &c).await?))
+    Ok(Json(csat_json(&st, &m, &c).await?).into_response())
 }
 
 async fn message_index(
@@ -193,17 +209,19 @@ async fn message_update(
     State(st): State<AppState>,
     Path((ident, source, id, mid)): Path<(String, String, i64, i64)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     let mid = i32::try_from(mid).map_err(|_| ApiError::not_found())?;
     let c = scoped_conv(&st, &ident, &source, id).await?;
     let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
         .bind(mid as i32).bind(c.id as i32).bind(c.account_id as i32).fetch_one(&st.db).await?;
-    if m.content_type == 9
-        && (chrono::Utc::now().date_naive() - m.created_at.date()).num_days() > 14
-    {
-        return Err(ApiError::bad(
-            "You cannot update the CSAT survey after 14 days",
-        ));
+    let window = crate::inboxes::csat_response_window_days(&st.db, c.inbox_id).await;
+    if crate::inboxes::csat_survey_expired(
+        m.content_type,
+        m.created_at.and_utc().timestamp(),
+        chrono::Utc::now().timestamp(),
+        window,
+    ) {
+        return Ok(csat_expired_response(window));
     }
     let attrs = body.get("submitted_values").cloned().unwrap_or(Value::Null);
     if !attrs.is_null() {
@@ -212,7 +230,7 @@ async fn message_update(
     }
     let updated: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
         .bind(mid as i32).bind(c.id as i32).bind(c.account_id as i32).fetch_one(&st.db).await?;
-    Ok(Json(public_message(&st, &c, &updated).await))
+    Ok(Json(public_message(&st, &c, &updated).await).into_response())
 }
 
 async fn scoped_conv(

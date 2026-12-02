@@ -49,7 +49,12 @@ type PreChatField = {
   enabled?: boolean;
 };
 
-type PortalSummary = { slug: string; name: string; default_locale?: string };
+type PortalSummary = {
+  slug: string;
+  name?: string;
+  default_locale?: string;
+  config?: { allowed_locales?: string[] };
+};
 type PortalArticle = { id: number; title: string; slug: string; description?: string | null; content?: string | null };
 type CampaignSummary = { id: number; title?: string; message?: string; trigger_rules?: { url?: string; time_on_page?: number } };
 
@@ -91,7 +96,9 @@ const REPLY: Record<string, string> = {
 function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, rating: number) => Promise<void> }) {
   const picked = message.content_attributes?.submitted_values?.csat_survey_response?.rating;
   const [busy, setBusy] = useState(false);
+  const [expiredMsg, setExpiredMsg] = useState("");
   if (picked) return <p className="mt-2 text-xs text-n-slate-11">Thank you for submitting the rating</p>;
+  if (expiredMsg) return <p className="mt-2 text-xs text-n-slate-11">{expiredMsg}</p>;
   return (
     <div className="mt-2" role="group" aria-label="Rate your conversation">
       <div className="flex gap-1">
@@ -105,7 +112,14 @@ function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, ra
             className="rounded-md p-1 text-2xl leading-none transition hover:scale-110 disabled:opacity-50"
             onClick={async () => {
               setBusy(true);
-              await rate(message.id, r.value).finally(() => setBusy(false));
+              try {
+                await rate(message.id, r.value);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : "CSAT survey response window has expired";
+                setExpiredMsg(msg);
+              } finally {
+                setBusy(false);
+              }
             }}
           >
             {r.emoji}
@@ -210,7 +224,7 @@ export default function Widget() {
       }
       const portal = c.website_channel_config.portal;
       if (portal?.slug) {
-        const loc = portal.default_locale || "en";
+        const loc = portal.config?.allowed_locales?.[0] || portal.default_locale || "en";
         fetch(`/hc/${encodeURIComponent(portal.slug)}/${encodeURIComponent(loc)}/articles.json`)
           .then((r) => (r.ok ? r.json() : null))
           .then((body) => {
@@ -552,7 +566,7 @@ export default function Widget() {
             <div className="rounded-xl border border-n-weak bg-white p-4 shadow-xs dark:bg-n-solid-2">
               <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-n-slate-12">
                 <BookOpen className="size-3.5 text-n-brand" />
-                <span>{ch.portal.name}</span>
+                <span>{ch.portal.name || "Help Center"}</span>
               </div>
               <div className="relative mb-2.5">
                 <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-n-slate-10" />

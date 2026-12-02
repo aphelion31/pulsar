@@ -130,10 +130,7 @@ async fn company_conversations(
     .bind((page - 1) * 25)
     .fetch_all(&st.db)
     .await?;
-    let mut payload = Vec::new();
-    for row in &rows {
-        payload.push(crate::conversations::conv_json(&st.db, row).await);
-    }
+    let payload = crate::conversations::convs_json_batch(&st.db, account_id, &rows).await;
     Ok(Json(
         json!({"meta":{"total_count":all_count,"all_count":all_count,"open_count":open_count,"page":page},"payload":payload}),
     ))

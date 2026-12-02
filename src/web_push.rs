@@ -196,6 +196,38 @@ pub(crate) fn sign_vapid_header(
     Ok(format!("vapid t={signing_input}.{sig_b64}, k={pub_key_b64}"))
 }
 
+const BROWSER_PUSH_HOSTS: &[&str] = &["fcm.googleapis.com", "jmt17.google.com"];
+const BROWSER_PUSH_HOST_SUFFIXES: &[&str] = &[
+    ".push.services.mozilla.com",
+    ".notify.windows.com",
+    ".push.apple.com",
+];
+
+/// Validates that a Web Push subscription endpoint is HTTPS on a known browser push service host.
+pub(crate) fn is_supported_browser_push_endpoint(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let allow_loopback = std::env::var("WEB_PUSH_ALLOW_PRIVATE").as_deref() == Ok("1")
+        || std::env::var("PULSAR_WEBHOOK_ALLOW_PRIVATE").as_deref() == Ok("1");
+    if allow_loopback
+        && matches!(url.scheme(), "http" | "https")
+        && matches!(host.as_str(), "127.0.0.1" | "localhost")
+    {
+        return true;
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    BROWSER_PUSH_HOSTS.contains(&host.as_str())
+        || BROWSER_PUSH_HOST_SUFFIXES
+            .iter()
+            .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix))
+}
+
 /// Sends an encrypted RFC 8291 + VAPID RFC 8292 Web Push request using the SSRF-validated client.
 pub(crate) async fn send_encrypted(
     endpoint: &str,
@@ -344,5 +376,31 @@ mod tests {
         let sk = parse_vapid_signing_key(&vapid_priv_b64).unwrap();
         let derived = URL_SAFE_NO_PAD.encode(sk.verifying_key().to_encoded_point(false).as_bytes());
         assert_eq!(derived, k_b64);
+    }
+
+    #[test]
+    fn browser_push_endpoint_allowlist() {
+        assert!(is_supported_browser_push_endpoint(
+            "https://fcm.googleapis.com/fcm/send/abc"
+        ));
+        assert!(is_supported_browser_push_endpoint(
+            "https://updates.push.services.mozilla.com/wpush/v2/abc"
+        ));
+        assert!(is_supported_browser_push_endpoint(
+            "https://wns2-bn3p.notify.windows.com/?token=123"
+        ));
+        assert!(is_supported_browser_push_endpoint(
+            "https://web.push.apple.com/QAbc"
+        ));
+        assert!(!is_supported_browser_push_endpoint(
+            "http://fcm.googleapis.com/fcm/send/abc"
+        ));
+        assert!(!is_supported_browser_push_endpoint(
+            "https://169.254.169.254/latest/meta-data"
+        ));
+        assert!(!is_supported_browser_push_endpoint(
+            "https://evil.example.com/push"
+        ));
+        assert!(!is_supported_browser_push_endpoint("not-a-url"));
     }
 }

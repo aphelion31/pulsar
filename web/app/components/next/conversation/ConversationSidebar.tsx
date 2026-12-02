@@ -22,7 +22,7 @@ import {
   type Label,
   type Team,
 } from "~/lib/api";
-import { timeAgo } from "~/lib/format";
+import { isSafeHttpLink, timeAgo } from "~/lib/format";
 
 type MacroItem = { id: number; name: string; visibility?: string };
 type LinearIssue = {
@@ -35,6 +35,7 @@ type ShopifyOrder = {
   name?: string;
   total_price?: string;
   financial_status?: string;
+  admin_url?: string;
 };
 type StripeData = {
   customer?: { name?: string; email?: string };
@@ -535,7 +536,20 @@ export function ConversationSidebar({
             <div className="space-y-1.5 text-xs">
               {shopifyOrders.map((o) => (
                 <div key={String(o.id)} className="rounded-lg border border-n-weak bg-n-background p-2">
-                  <div className="font-medium text-n-slate-12">{o.name || `#${o.id}`}</div>
+                  <div className="flex items-center justify-between gap-2 font-medium text-n-slate-12">
+                    <span>{o.name || `#${o.id}`}</span>
+                    {isSafeHttpLink(o.admin_url) && (
+                      <a
+                        href={o.admin_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-n-brand hover:underline"
+                        aria-label={`Open order ${o.name || o.id} in Shopify`}
+                      >
+                        <ExternalLink className="size-3" />
+                      </a>
+                    )}
+                  </div>
                   <div className="text-n-slate-11">
                     {o.financial_status} {o.total_price ? `· ${o.total_price}` : ""}
                   </div>

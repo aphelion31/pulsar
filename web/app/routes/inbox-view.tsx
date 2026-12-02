@@ -16,6 +16,7 @@ type NotificationActor = {
 type NotificationItem = {
   id: number;
   notification_type: string;
+  available?: boolean;
   primary_actor_type: string;
   primary_actor_id: number;
   primary_actor?: NotificationActor | null;
@@ -102,8 +103,12 @@ export default function InboxViewRoute() {
     };
   }, [base, page, includeRead, includeSnoozed, sortOrder, version]);
 
-  const activeItem = items.find((n) => String(n.id) === selectedId) ?? items[0] ?? null;
-  const activeConvId = activeItem?.primary_actor?.id ?? (selectedId ? Number(selectedId) : null);
+  const availableItems = items.filter((n) => n.available !== false);
+  const activeItem =
+    availableItems.find((n) => String(n.id) === selectedId) ?? availableItems[0] ?? null;
+  const activeConvId =
+    activeItem?.primary_actor?.id ??
+    (activeItem && selectedId ? Number(selectedId) : null);
 
   useEffect(() => {
     if (!activeConvId) {
@@ -224,25 +229,38 @@ export default function InboxViewRoute() {
               </Empty>
             ) : (
               items.map((n) => {
+                const isAvailable = n.available !== false;
                 const selected = activeItem?.id === n.id;
                 const convId = n.primary_actor?.id ?? n.primary_actor_id;
                 return (
                   <div
                     key={n.id}
-                    className={`cursor-pointer p-3.5 transition-colors hover:bg-raised ${selected ? "bg-accent-soft" : ""}`}
-                    onClick={() => navigate(`/accounts/${accountId}/inbox-view/notification/${n.id}`)}
+                    className={`p-3.5 transition-colors ${isAvailable ? "cursor-pointer hover:bg-raised" : "opacity-75"} ${selected ? "bg-accent-soft" : ""}`}
+                    onClick={() => {
+                      if (isAvailable) {
+                        navigate(`/accounts/${accountId}/inbox-view/notification/${n.id}`);
+                      }
+                    }}
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
                         <p className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
-                          {!n.read_at && <span className="size-2 shrink-0 rounded-full bg-accent" />}
+                          {isAvailable && !n.read_at && (
+                            <span className="size-2 shrink-0 rounded-full bg-accent" />
+                          )}
                           <span className="truncate capitalize">
                             {n.notification_type.replaceAll("_", " ")}
                           </span>
                         </p>
                         <p className="mt-0.5 text-[12px] text-ink-2">
-                          Conversation #{convId}
-                          {n.primary_actor?.contact?.name ? ` · ${n.primary_actor.contact.name}` : ""}
+                          {isAvailable ? (
+                            <>
+                              Conversation #{convId}
+                              {n.primary_actor?.contact?.name ? ` · ${n.primary_actor.contact.name}` : ""}
+                            </>
+                          ) : (
+                            "Conversation no longer available"
+                          )}
                         </p>
                       </div>
                       {n.created_at && (
@@ -250,28 +268,32 @@ export default function InboxViewRoute() {
                       )}
                     </div>
                     <div className="mt-2 flex flex-wrap gap-2 text-[11px]" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => mutate(n.read_at ? `/${n.id}/unread` : `/${n.id}`, n.read_at ? "POST" : "PATCH")}
-                        className="rounded border border-line px-2 py-0.5 text-ink-2 hover:bg-surface"
-                      >
-                        {n.read_at ? "Mark unread" : "Mark read"}
-                      </button>
-                      {!n.snoozed_until && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            mutate(`/${n.id}/snooze`, "POST", {
-                              snoozed_until: Math.floor(Date.now() / 1000) + 3600,
-                            })
-                          }
-                          className="inline-flex items-center gap-1 rounded border border-line px-2 py-0.5 text-ink-2 hover:bg-surface"
-                        >
-                          <Clock className="size-3" />
-                          Snooze 1h
-                        </button>
+                      {isAvailable && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => mutate(n.read_at ? `/${n.id}/unread` : `/${n.id}`, n.read_at ? "POST" : "PATCH")}
+                            className="rounded border border-line px-2 py-0.5 text-ink-2 hover:bg-surface"
+                          >
+                            {n.read_at ? "Mark unread" : "Mark read"}
+                          </button>
+                          {!n.snoozed_until && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() =>
+                                mutate(`/${n.id}/snooze`, "POST", {
+                                  snoozed_until: Math.floor(Date.now() / 1000) + 3600,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-line px-2 py-0.5 text-ink-2 hover:bg-surface"
+                            >
+                              <Clock className="size-3" />
+                              Snooze 1h
+                            </button>
+                          )}
+                        </>
                       )}
                       <button
                         type="button"

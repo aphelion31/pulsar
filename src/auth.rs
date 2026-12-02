@@ -104,6 +104,16 @@ pub async fn notification_subscription_create(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if sub_type == 1
+        && !attrs
+            .get("endpoint")
+            .and_then(Value::as_str)
+            .is_some_and(crate::web_push::is_supported_browser_push_endpoint)
+    {
+        return Err(ApiError::bad(
+            "Subscription attributes endpoint is not a supported push service",
+        ));
+    }
 
     let existing_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM notification_subscriptions WHERE identifier = $1 LIMIT 1",
@@ -1251,6 +1261,54 @@ pub async fn account_show(
     Ok(Json(account_json(&db, id).await?))
 }
 
+pub(crate) fn validate_and_merge_copilot_settings(
+    existing: Option<&Value>,
+    incoming: &Value,
+) -> Result<Value, ApiError> {
+    if incoming.is_null() {
+        return Ok(Value::Null);
+    }
+    let obj = incoming.as_object().ok_or_else(|| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid copilot settings".into(),
+        )
+    })?;
+    let mut merged = existing
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in obj {
+        match k.as_str() {
+            "show_on_home" => {
+                if !v.is_null() && !v.is_boolean() {
+                    return Err(ApiError(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Invalid copilot show_on_home".into(),
+                    ));
+                }
+                merged.insert(k.clone(), v.clone());
+            }
+            "assistant_id" => {
+                if !v.is_null() && v.as_i64().is_none() {
+                    return Err(ApiError(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "Invalid copilot assistant_id".into(),
+                    ));
+                }
+                merged.insert(k.clone(), v.clone());
+            }
+            _ => {
+                return Err(ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Unknown copilot setting key".into(),
+                ));
+            }
+        }
+    }
+    Ok(Value::Object(merged))
+}
+
 /// PATCH /api/v1/accounts/{id} (admin)
 pub async fn account_update(
     State(db): State<PgPool>,
@@ -1271,10 +1329,25 @@ pub async fn account_update(
         }
     }
     if let Some(s) = b.get("settings").filter(|v| v.is_object()) {
+        let mut patch = s.clone();
+        if let Some(incoming_copilot) = s.get("copilot") {
+            let current_settings: Option<Value> =
+                sqlx::query_scalar("SELECT settings FROM accounts WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&db)
+                    .await?
+                    .flatten();
+            let existing_copilot = current_settings.as_ref().and_then(|cs| cs.get("copilot"));
+            let merged_copilot =
+                validate_and_merge_copilot_settings(existing_copilot, incoming_copilot)?;
+            if let Some(obj) = patch.as_object_mut() {
+                obj.insert("copilot".into(), merged_copilot);
+            }
+        }
         sqlx::query(
             "UPDATE accounts SET settings = COALESCE(settings,'{}'::jsonb) || $1 WHERE id=$2",
         )
-        .bind(s)
+        .bind(patch)
         .bind(id)
         .execute(&db)
         .await?;
@@ -1695,5 +1768,26 @@ mod tests {
         let f = enabled_features(a, b);
         assert!(f.contains_key("inbound_emails"));
         assert!(!f.contains_key("conversation_unread_counts"));
+    }
+
+    #[test]
+    fn copilot_settings_merge_and_validation() {
+        let existing = json!({"show_on_home": true, "assistant_id": 12});
+        let merged =
+            validate_and_merge_copilot_settings(Some(&existing), &json!({"show_on_home": false}))
+                .unwrap();
+        assert_eq!(merged, json!({"show_on_home": false, "assistant_id": 12}));
+
+        assert!(
+            validate_and_merge_copilot_settings(Some(&existing), &json!({"unknown_key": 1}))
+                .is_err()
+        );
+        assert!(
+            validate_and_merge_copilot_settings(
+                Some(&existing),
+                &json!({"show_on_home": "yes"})
+            )
+            .is_err()
+        );
     }
 }

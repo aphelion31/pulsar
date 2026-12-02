@@ -29,7 +29,7 @@ trap cleanup EXIT
 
 initdb -D "$work/db" -U fixture -A trust --locale=C --encoding=UTF8 >/dev/null
 pg_ctl -D "$work/db" -l "$work/postgres.log" -o "-h '' -k $work -c timezone=UTC" start >/dev/null
-for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql; do
+for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql migrations/0006_data_exports.sql migrations/0007_parity_extras.sql migrations/0008_chatwoot_4_20.sql; do
   psql -h "$work" -U fixture -d postgres -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null
 done
 
@@ -86,7 +86,10 @@ class H(http.server.BaseHTTPRequestHandler):
         elif "/subscribed_apps" in p:
             self.wfile.write(json.dumps({"data": [{"whatsapp_business_api_data": {"id": "app1"}}]}).encode())
         elif p.endswith("/me"):
-            self.wfile.write(json.dumps({"user_id": "ig-biz-1", "username": "wave2_ig"}).encode())
+            if qs.get("fields") == ["id"] or qs.get("access_token") == ["fb-page-tok"]:
+                self.wfile.write(json.dumps({"id": "fb-page-1"}).encode())
+            else:
+                self.wfile.write(json.dumps({"user_id": "ig-biz-1", "username": "wave2_ig"}).encode())
         else:
             self.wfile.write(json.dumps({"id": "ok"}).encode())
 
@@ -254,10 +257,8 @@ assert "accounts.google.com" in goog["url"]
 ms, _ = req("/api/v1/accounts/1/microsoft/authorization", "POST", {"email": "m@example.com"}, H_ADMIN)
 assert "login.microsoftonline.com" in ms["url"]
 
-# 4. WhatsApp access_request, manual preview + connect + webhook_status + embedded signup
-acc_req, _ = req("/api/v1/accounts/1/whatsapp/access_request", "POST", {"use_case": "support"}, H_ADMIN)
-assert acc_req["features"].get("whatsapp_embedded_signup_inbox_creation") is True, acc_req
-req("/api/v1/accounts/1/whatsapp/access_request", "POST", {"use_case": "support"}, H_AGENT, expect=403)
+# 4. WhatsApp access_request (removed Cloud-only endpoint -> 501), manual preview + connect + webhook_status + embedded signup
+req("/api/v1/accounts/1/whatsapp/access_request", "POST", {"use_case": "support"}, H_ADMIN, expect=501)
 
 prev, _ = req("/api/v1/accounts/1/whatsapp/manual/preview", "POST", {
     "waba_id": "waba-1",

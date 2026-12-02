@@ -507,7 +507,7 @@ export default function InboxNewWizard() {
   return (
     <div className="flex h-full w-full flex-col overflow-y-auto bg-n-surface-1">
       {/* Top Header */}
-      <div className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between px-6">
+      <div className="mx-auto flex h-16 w-full max-w-7xl items-center justify-between px-4 sm:px-6">
         <h1 className="flex items-center text-xl font-medium text-n-slate-12">
           <Link
             to={`/accounts/${accountId}/settings/inboxes/list`}
@@ -521,10 +521,13 @@ export default function InboxNewWizard() {
       </div>
 
       {/* Main wizard container */}
-      <div className="mx-auto mb-8 flex w-full max-w-7xl flex-1 flex-col px-6">
+      <div className="mx-auto mb-8 flex w-full max-w-7xl flex-1 flex-col px-4 sm:px-6">
         <div className="grid min-h-[50dvh] flex-1 grid-cols-1 rounded-xl border border-n-weak bg-n-solid-1 lg:grid-cols-8 lg:divide-x lg:divide-n-weak">
+          <div className="border-b border-n-weak px-4 py-3 text-xs text-n-slate-11 lg:hidden">
+            Step {activeStep + 1} of {steps.length} · <strong className="text-n-slate-12">{steps[activeStep]?.title}</strong>
+          </div>
           {/* Stepper (Left 2 cols) */}
-          <div className="col-span-2 hidden h-fit flex-col gap-6 p-8 lg:flex">
+          <div className="hidden h-fit flex-col gap-6 p-8 lg:col-span-2 lg:flex">
             {steps.map((step, idx) => {
               const isActive = idx === activeStep;
               const isOver = idx < activeStep;
@@ -566,7 +569,7 @@ export default function InboxNewWizard() {
           </div>
 
           {/* Wizard Content (Right 6 cols) */}
-          <div className="col-span-6 flex min-h-0 flex-col overflow-y-auto p-6 sm:p-8">
+          <div className="flex min-w-0 min-h-0 flex-col overflow-y-auto p-4 sm:p-8 lg:col-span-6">
             {error && (
               <div
                 role="alert"

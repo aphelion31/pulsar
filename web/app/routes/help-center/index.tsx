@@ -101,7 +101,7 @@ export default function HelpCenterDashboard() {
   const [editHomepage, setEditHomepage] = useState("");
   const [editDomain, setEditDomain] = useState("");
   const [editColor, setEditColor] = useState("#3B7AF5");
-  const [editLayout, setEditLayout] = useState("classic");
+  const [editLayout, setEditLayout] = useState("documentation");
   const [editNoIndex, setEditNoIndex] = useState(false);
   const [dnsEmail, setDnsEmail] = useState("");
   const [sslStatus, setSslStatus] = useState<{ status?: string | null } | null>(null);
@@ -145,7 +145,7 @@ export default function HelpCenterDashboard() {
       setEditHomepage(p.homepage_link || "");
       setEditDomain(p.custom_domain || "");
       setEditColor(p.color || "#3B7AF5");
-      setEditLayout(p.config?.layout || "classic");
+      setEditLayout(p.config?.layout || "documentation");
       setEditNoIndex(Boolean(p.config?.disable_search_indexing));
 
       const catRes = await api<{ payload: Category[] }>(

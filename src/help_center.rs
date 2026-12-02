@@ -203,8 +203,19 @@ async fn portal_json(
     if counts.0 > 0 {
         meta["mine_articles_count"] = json!(counts.4);
     }
+    let logo_row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT b.id::bigint, b.filename
+         FROM active_storage_attachments a
+         JOIN active_storage_blobs b ON b.id = a.blob_id
+         WHERE a.record_type = 'Portal' AND a.record_id = $1 AND a.name = 'logo'
+         ORDER BY a.id DESC LIMIT 1",
+    )
+    .bind(pid)
+    .fetch_optional(db)
+    .await?;
+    let logo = logo_row.map(|(bid, fname)| json!({ "url": crate::storage::blob_url(bid, &fname) }));
     Ok(
-        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
+        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
     )
 }
 async fn category_json(
@@ -344,7 +355,25 @@ async fn portal_create(
     let slug = text(b, "slug")
         .filter(|s| valid_slug(s))
         .ok_or_else(|| ApiError::bad("Slug is invalid"))?;
-    let p:Value=sqlx::query_scalar("INSERT INTO portals (account_id,name,slug,color,custom_domain,homepage_link,page_title,header_text,config,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(portals.*)").bind(account).bind(name).bind(slug).bind(text(b,"color")).bind(text(b,"custom_domain")).bind(text(b,"homepage_link")).bind(text(b,"page_title")).bind(text(b,"header_text")).bind(b.get("config").cloned().unwrap_or(json!({"allowed_locales":["en"]}))).fetch_one(&st.db).await?;
+    let mut cfg = b
+        .get("config")
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({"allowed_locales": ["en"]}));
+    if let Some(obj) = cfg.as_object_mut()
+        && obj.get("layout").is_none_or(|v| v.is_null())
+    {
+        obj.insert("layout".into(), json!("documentation"));
+    }
+    let p:Value=sqlx::query_scalar("INSERT INTO portals (account_id,name,slug,color,custom_domain,homepage_link,page_title,header_text,config,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(portals.*)").bind(account).bind(name).bind(slug).bind(text(b,"color")).bind(text(b,"custom_domain")).bind(text(b,"homepage_link")).bind(text(b,"page_title")).bind(text(b,"header_text")).bind(cfg).fetch_one(&st.db).await?;
+    if let Some(signed) = b
+        .get("blob_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+    {
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+    }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
 // Only static, allowlisted identifiers enter these statements; values remain bound JSON.
@@ -460,6 +489,14 @@ async fn portal_update(
         }
     }
     let p = update(&st.db, "portals", account, id(&p), &b, PORTAL_FIELDS, true).await?;
+    if let Some(signed) = b
+        .get("blob_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+    {
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+    }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
 async fn portal_archive(
@@ -1635,12 +1672,104 @@ async fn public_redirect(
         default_locale(&p)
     )))
 }
+fn public_locale_codes(portal: &Value) -> Vec<String> {
+    let allowed: Vec<String> = portal["config"]["allowed_locales"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["en".into()]);
+    let draft: Vec<&str> = portal["config"]["draft_locales"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    allowed
+        .into_iter()
+        .filter(|loc| !draft.contains(&loc.as_str()))
+        .collect()
+}
+
+fn portal_help_center_url(portal: &Value, frontend_url: &str) -> String {
+    let slug = portal["slug"].as_str().unwrap_or("");
+    let base = portal["custom_domain"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            if s.contains("://") {
+                s.trim_end_matches('/').to_string()
+            } else {
+                format!("https://{}", s.trim_end_matches('/'))
+            }
+        })
+        .unwrap_or_else(|| frontend_url.trim_end_matches('/').to_string());
+    format!("{base}/hc/{slug}")
+}
+
+fn canonical_url_for(
+    portal: &Value,
+    frontend_url: &str,
+    locale: Option<&str>,
+    suffix: &str,
+    is_plain: bool,
+    is_preview: bool,
+    article_noindex: bool,
+) -> Option<String> {
+    if is_plain
+        || is_preview
+        || article_noindex
+        || portal["config"]["disable_search_indexing"]
+            .as_bool()
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    let public_locales = public_locale_codes(portal);
+    if let Some(loc) = locale
+        && !public_locales.iter().any(|l| l == loc)
+    {
+        return None;
+    }
+    let base = portal_help_center_url(portal, frontend_url);
+    if suffix.is_empty() {
+        Some(base)
+    } else {
+        Some(format!("{base}/{suffix}"))
+    }
+}
+
+fn attach_canonical_header(resp: &mut Response, canonical: Option<&str>) {
+    if let Some(url) = canonical
+        && let Ok(hv) = header::HeaderValue::from_str(&format!("<{url}>; rel=\"canonical\""))
+    {
+        resp.headers_mut().insert(header::LINK, hv);
+    }
+}
+
 async fn public_portal(
     State(st): State<AppState>,
-    Path((slug, _locale)): Path<(String, String)>,
-) -> ApiResult {
+    Path((slug, locale)): Path<(String, String)>,
+    Query(q): Query<Params>,
+) -> Result<Response, ApiError> {
     let p = public_portal_row(&st.db, &slug).await?;
-    Ok(Json(public_portal_json(&st.db, &p).await?))
+    let locale = locale.strip_suffix(".json").unwrap_or(&locale);
+    let is_plain = q.get("plain").is_some_and(|v| v == "true");
+    let canonical = canonical_url_for(
+        &p,
+        &st.frontend_url,
+        Some(locale),
+        locale,
+        is_plain,
+        false,
+        false,
+    );
+    let mut body = public_portal_json(&st.db, &p).await?;
+    body["canonical_url"] = json!(canonical);
+    let mut resp = Json(body).into_response();
+    attach_canonical_header(&mut resp, canonical.as_deref());
+    Ok(resp)
 }
 async fn public_categories(
     State(st): State<AppState>,
@@ -1661,11 +1790,12 @@ async fn public_categories(
 }
 async fn public_articles_impl(
     db: &PgPool,
+    frontend_url: &str,
     slug: &str,
     locale: &str,
     q: &Params,
     category: Option<&str>,
-) -> ApiResult {
+) -> Result<(Value, Option<String>), ApiError> {
     let p = public_portal_row(db, slug).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM articles WHERE portal_id=$1 AND locale=$2 AND status=1",
@@ -1689,21 +1819,45 @@ async fn public_articles_impl(
     for a in rows {
         out.push(article_json(db, &a, true).await?);
     }
-    Ok(Json(json!({"payload":out,"meta":{"articles_count":count}})))
+    let is_plain = q.get("plain").is_some_and(|v| v == "true");
+    let suffix = match category {
+        Some(cat) => format!("{locale}/categories/{cat}"),
+        None => format!("{locale}/articles"),
+    };
+    let canonical = canonical_url_for(&p, frontend_url, Some(locale), &suffix, is_plain, false, false);
+    Ok((
+        json!({"payload":out,"meta":{"articles_count":count},"canonical_url":canonical}),
+        canonical,
+    ))
 }
 async fn public_articles(
     State(st): State<AppState>,
     Path((slug, locale)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> ApiResult {
-    public_articles_impl(&st.db, &slug, &locale, &q, None).await
+) -> Result<Response, ApiError> {
+    let (body, canonical) =
+        public_articles_impl(&st.db, &st.frontend_url, &slug, &locale, &q, None).await?;
+    let mut resp = Json(body).into_response();
+    attach_canonical_header(&mut resp, canonical.as_deref());
+    Ok(resp)
 }
 async fn public_category_articles(
     State(st): State<AppState>,
     Path((slug, locale, category)): Path<(String, String, String)>,
     Query(q): Query<Params>,
-) -> ApiResult {
-    public_articles_impl(&st.db, &slug, &locale, &q, Some(&category)).await
+) -> Result<Response, ApiError> {
+    let (body, canonical) = public_articles_impl(
+        &st.db,
+        &st.frontend_url,
+        &slug,
+        &locale,
+        &q,
+        Some(&category),
+    )
+    .await?;
+    let mut resp = Json(body).into_response();
+    attach_canonical_header(&mut resp, canonical.as_deref());
+    Ok(resp)
 }
 async fn public_article(
     State(st): State<AppState>,
@@ -1790,11 +1944,26 @@ async fn public_article(
     .await?
     .ok_or_else(ApiError::not_found)?;
     let is_preview = preview_aid.is_some() && a["status"].as_i64() != Some(1);
-    let mut resp = Json(article_json(&st.db, &a, true).await?).into_response();
-    if is_preview {
+    let is_plain = q.get("plain").is_some_and(|v| v == "true");
+    let article_noindex = a["meta"]["noindex"].as_bool().unwrap_or(false);
+    let art_locale = a["locale"].as_str();
+    let canonical = canonical_url_for(
+        &p,
+        &st.frontend_url,
+        art_locale,
+        &format!("articles/{article}"),
+        is_plain,
+        is_preview,
+        article_noindex,
+    );
+    let mut body = article_json(&st.db, &a, true).await?;
+    body["canonical_url"] = json!(canonical);
+    let mut resp = Json(body).into_response();
+    if is_preview || article_noindex {
         resp.headers_mut()
             .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
     }
+    attach_canonical_header(&mut resp, canonical.as_deref());
     Ok(resp)
 }
 
@@ -1806,25 +1975,23 @@ async fn public_sitemap(
     let disable_index = p["config"]["disable_search_indexing"]
         .as_bool()
         .unwrap_or(false);
-    let base = p["custom_domain"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| {
-            if s.contains("://") {
-                s.trim_end_matches('/').to_string()
-            } else {
-                format!("https://{}", s.trim_end_matches('/'))
-            }
-        })
-        .unwrap_or_else(|| st.frontend_url.trim_end_matches('/').to_string());
-    let rows: Vec<(String, String)> = if disable_index {
+    let public_locales = public_locale_codes(&p);
+    let base_url = portal_help_center_url(&p, &st.frontend_url);
+    let rows: Vec<(String, String)> = if disable_index || public_locales.is_empty() {
         Vec::new()
     } else {
         sqlx::query_as(
-            "SELECT slug, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-             FROM articles WHERE portal_id=$1 AND status=1 ORDER BY id",
+            "SELECT a.slug, to_char(a.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+             FROM articles a
+             LEFT JOIN categories c ON c.id = a.category_id
+             WHERE a.portal_id = $1
+               AND a.status = 1
+               AND COALESCE(c.locale, a.locale) = ANY($2::text[])
+               AND COALESCE((a.meta->>'noindex')::boolean, false) = false
+             ORDER BY a.id",
         )
         .bind(id(&p))
+        .bind(&public_locales)
         .fetch_all(&st.db)
         .await?
     };
@@ -1833,7 +2000,7 @@ async fn public_sitemap(
     );
     for (art_slug, lastmod) in rows {
         xml.push_str(&format!(
-            "  <url>\n    <loc>{base}/hc/{slug}/articles/{art_slug}</loc>\n    <lastmod>{lastmod}</lastmod>\n  </url>\n"
+            "  <url>\n    <loc>{base_url}/articles/{art_slug}</loc>\n    <lastmod>{lastmod}</lastmod>\n  </url>\n"
         ));
     }
     xml.push_str("</urlset>\n");
@@ -1849,27 +2016,33 @@ async fn public_search(
     State(st): State<AppState>,
     Path((slug, locale)): Path<(String, String)>,
     Query(mut q): Query<Params>,
-) -> ApiResult {
-    if q.get("query").is_none_or(|s| s.trim().is_empty()) {
-        return Ok(Json(
-            json!({ "payload": [], "meta": { "articles_count": 0 } }),
-        ));
-    }
-    q.entry("per_page".into()).or_insert_with(|| "10".into());
-    public_articles_impl(&st.db, &slug, &locale, &q, None).await
+) -> Result<Response, ApiError> {
+    let mut resp = if q.get("query").is_none_or(|s| s.trim().is_empty()) {
+        Json(json!({ "payload": [], "meta": { "articles_count": 0 } })).into_response()
+    } else {
+        q.entry("per_page".into()).or_insert_with(|| "10".into());
+        let (body, _) =
+            public_articles_impl(&st.db, &st.frontend_url, &slug, &locale, &q, None).await?;
+        Json(body).into_response()
+    };
+    resp.headers_mut()
+        .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
+    Ok(resp)
 }
 
 async fn public_category_show(
     State(st): State<AppState>,
     Path((slug, locale, category)): Path<(String, String, String)>,
-) -> ApiResult {
+    Query(q): Query<Params>,
+) -> Result<Response, ApiError> {
     let p = public_portal_row(&st.db, &slug).await?;
+    let category = category.strip_suffix(".json").unwrap_or(&category);
     let c: Value = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 AND locale=$2 AND slug=$3 LIMIT 1",
     )
     .bind(id(&p))
     .bind(&locale)
-    .bind(&category)
+    .bind(category)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(ApiError::not_found)?;
@@ -1885,6 +2058,19 @@ async fn public_category_show(
     for a in rows {
         arts.push(article_json(&st.db, &a, true).await?);
     }
+    let is_plain = q.get("plain").is_some_and(|v| v == "true");
+    let canonical = canonical_url_for(
+        &p,
+        &st.frontend_url,
+        Some(&locale),
+        &format!("{locale}/categories/{category}"),
+        is_plain,
+        false,
+        false,
+    );
     cat["articles"] = json!(arts);
-    Ok(Json(cat))
+    cat["canonical_url"] = json!(canonical);
+    let mut resp = Json(cat).into_response();
+    attach_canonical_header(&mut resp, canonical.as_deref());
+    Ok(resp)
 }

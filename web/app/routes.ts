@@ -139,7 +139,11 @@ export default [
 
     // Settings sub-routes
     route("accounts/:accountId/settings/general", "routes/settings/account.tsx"),
+    route("accounts/:accountId/settings/agents", "routes/settings/agents.tsx", { id: "cw-settings-agents" }),
     route("accounts/:accountId/settings/agents/list", "routes/settings/agents.tsx"),
+    route("accounts/:accountId/settings/inboxes", "routes/settings/inboxes.tsx", { id: "cw-settings-inboxes" }),
+    route("accounts/:accountId/settings/labels", "routes/settings/labels.tsx", { id: "cw-settings-labels" }),
+    route("accounts/:accountId/settings/teams", "routes/settings/teams.tsx", { id: "cw-settings-teams" }),
     route("accounts/:accountId/settings/assignment-policy", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy" }),
     route("accounts/:accountId/settings/assignment-policy/index", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy-index" }),
     route("accounts/:accountId/settings/assignment-policy/assignment", "routes/r3/assignment-policy.tsx", { id: "cw-settings-assignment-policy-assignment" }),
@@ -194,6 +198,8 @@ export default [
     route("accounts/:accountId/settings/custom-roles/list", "routes/settings/custom-roles.tsx", { id: "cw-settings-custom-roles-list" }),
     route("accounts/:accountId/settings/security", "routes/settings/r1/security-page.tsx", { id: "cw-settings-security" }),
     route("accounts/:accountId/settings/billing", "routes/settings/billing.tsx", { id: "cw-settings-billing" }),
+    route("accounts/:accountId/settings/copilot", "routes/settings/copilot.tsx", { id: "cw-settings-copilot" }),
+    route("accounts/:accountId/settings/copilot/:tab", "routes/settings/copilot.tsx", { id: "cw-settings-copilot-tab" }),
     route("accounts/:accountId/settings/captain", "routes/captain/preferences.tsx", { id: "cw-settings-captain" }),
     route("accounts/:accountId/settings/conversation-workflow", "routes/settings/r1/conversation-workflow.tsx", { id: "cw-settings-conversation-workflow" }),
 

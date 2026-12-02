@@ -67,12 +67,15 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         })
         .unwrap_or_else(|| {
             let pid = settings["project_id"].as_str().unwrap_or("default");
-            format!("https://dialogflow.googleapis.com/v2/projects/{pid}/agent/sessions/{}:detectIntent", conv.uuid)
+            let region = settings["region"].as_str().unwrap_or("global");
+            let base = crate::account_more::dialogflow_endpoint(region)
+                .unwrap_or("https://dialogflow.googleapis.com");
+            format!("{base}/v2/projects/{pid}/agent/sessions/{}:detectIntent", conv.uuid)
         });
 
     let payload = serde_json::to_vec(&json!({
         "queryInput": {
-            "text": { "text": content.unwrap_or_default(), "languageCode": settings["region"].as_str().unwrap_or("en") }
+            "text": { "text": content.unwrap_or_default(), "languageCode": settings["language_code"].as_str().unwrap_or("en") }
         },
         "conversation_id": conv.display_id,
     }))?;

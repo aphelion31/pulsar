@@ -195,17 +195,22 @@ impl AccountUser {
             return "TRUE".into();
         };
         let has = |k: &str| p.iter().any(|x| x == k);
-        let mine = format!("c.assignee_id = {uid_param}");
         if has("conversation_manage") {
-            "TRUE".into()
-        } else if has("conversation_unassigned_manage") {
-            format!("(({mine}) OR (c.assignee_id IS NULL AND c.assignee_agent_bot_id IS NULL))")
-        } else if has("conversation_participating_manage") {
-            format!(
-                "(({mine}) OR c.id IN (SELECT conversation_id FROM conversation_participants WHERE user_id = {uid_param}))"
-            )
-        } else {
+            return "TRUE".into();
+        }
+        let mut clauses = Vec::new();
+        if has("conversation_unassigned_manage") {
+            clauses.push("(c.assignee_id IS NULL AND c.assignee_agent_bot_id IS NULL)".to_string());
+        }
+        if has("conversation_participating_manage") {
+            clauses.push(format!(
+                "c.id IN (SELECT conversation_id FROM conversation_participants WHERE user_id = {uid_param})"
+            ));
+        }
+        if clauses.is_empty() {
             "FALSE".into()
+        } else {
+            format!("((c.assignee_id = {uid_param}) OR {})", clauses.join(" OR "))
         }
     }
 }
