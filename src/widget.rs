@@ -868,11 +868,12 @@ async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
         .await
         .unwrap_or((0, 0));
     let account_features = crate::auth::enabled_features(acc_flags, acc_flags_ext);
-    let portal_row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT p.slug, p.name, COALESCE(p.config->>'default_locale', 'en')
+    let portal_row: Option<(String, Option<Value>)> = sqlx::query_as(
+        "SELECT p.slug, p.config->'allowed_locales'
          FROM inboxes i
-         JOIN portals p ON p.id = i.portal_id
-            OR (i.channel_type = 'Channel::WebWidget' AND p.channel_web_widget_id = i.channel_id)
+         JOIN portals p ON (p.id = i.portal_id
+            OR (i.channel_type = 'Channel::WebWidget' AND p.channel_web_widget_id = i.channel_id))
+            AND p.account_id = i.account_id
          WHERE i.id = $1::bigint AND NOT COALESCE(p.archived, false)
          LIMIT 1",
     )
@@ -880,8 +881,8 @@ async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
     .fetch_optional(db)
     .await
     .unwrap_or(None);
-    let portal = portal_row.map(|(slug, name, default_locale)| {
-        json!({ "slug": slug, "name": name, "default_locale": default_locale })
+    let portal = portal_row.map(|(slug, allowed_locales)| {
+        json!({ "slug": slug, "config": { "allowed_locales": allowed_locales } })
     });
     json!({
         "allow_messages_after_resolved": w.allow_messages_after_resolved.unwrap_or(true),

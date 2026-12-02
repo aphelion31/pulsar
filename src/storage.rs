@@ -181,7 +181,7 @@ pub(crate) async fn attach(
 
 /// Replace the single attachment `(record_type, record_id, name)` in one transaction.
 /// Returns the blob ids that were detached so the caller can purge them.
-async fn swap_attachment(
+pub(crate) async fn swap_attachment(
     db: &PgPool,
     record_type: &str,
     record_id: i64,
@@ -271,7 +271,7 @@ fn signed_id(blob_id: i64) -> String {
     format!("{blob_id}--{}", sig_for(blob_id))
 }
 
-fn verify_signed_id(s: &str) -> Option<i64> {
+pub(crate) fn verify_signed_id(s: &str) -> Option<i64> {
     let (id_s, sig) = s.split_once("--")?;
     let id: i64 = id_s.parse().ok()?;
     if id <= 0 {
@@ -405,6 +405,109 @@ fn extension_of(filename: &str) -> Option<String> {
     } else {
         Some(e.to_ascii_lowercase())
     }
+}
+
+pub(crate) fn record_table_for_blob(record_type: &str) -> Option<&'static str> {
+    match record_type {
+        "Attachment" => Some("attachments"),
+        "Portal" => Some("portals"),
+        "Article" => Some("articles"),
+        "Inbox" => Some("inboxes"),
+        "Contact" => Some("contacts"),
+        "AutomationRule" => Some("automation_rules"),
+        "Macro" => Some("macros"),
+        "Campaign" => Some("campaigns"),
+        "DataImport" => Some("data_imports"),
+        "DataExport" => Some("data_exports"),
+        "Captain::Document" | "CaptainDocument" => Some("captain_documents"),
+        "Account" => Some("AccountSelf"),
+        _ => None,
+    }
+}
+
+/// Resolves a signed blob ID only if the blob is unattached or all of its attachments belong to `account_id` (#16882).
+pub(crate) async fn find_account_blob(
+    db: &PgPool,
+    account_id: i64,
+    signed: &str,
+) -> Result<Option<(i64, String, String)>, ApiError> {
+    let Some(blob_id) = verify_signed_id(signed.trim()) else {
+        return Ok(None);
+    };
+    let blob: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT filename, content_type FROM active_storage_blobs WHERE id = $1::bigint",
+    )
+    .bind(blob_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((filename, ct)) = blob else {
+        return Ok(None);
+    };
+    let record_types: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT record_type FROM active_storage_attachments WHERE blob_id = $1::bigint",
+    )
+    .bind(blob_id)
+    .fetch_all(db)
+    .await?;
+    for rt in record_types {
+        let Some(target) = record_table_for_blob(&rt) else {
+            return Ok(None);
+        };
+        let outside: bool = if target == "AccountSelf" {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM active_storage_attachments
+                 WHERE blob_id = $1::bigint AND record_type = 'Account' AND record_id::bigint <> $2::bigint)",
+            )
+            .bind(blob_id)
+            .bind(account_id)
+            .fetch_one(db)
+            .await?
+        } else {
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM active_storage_attachments asa
+                 LEFT JOIN {target} r ON r.id::bigint = asa.record_id::bigint
+                 WHERE asa.blob_id = $1::bigint AND asa.record_type = $2
+                   AND r.account_id::bigint IS DISTINCT FROM $3::bigint)"
+            );
+            sqlx::query_scalar(&sql)
+                .bind(blob_id)
+                .bind(&rt)
+                .bind(account_id)
+                .fetch_one(db)
+                .await?
+        };
+        if outside {
+            return Ok(None);
+        }
+    }
+    Ok(Some((
+        blob_id,
+        filename,
+        ct.unwrap_or_else(|| "application/octet-stream".into()),
+    )))
+}
+
+/// Attaches an already-stored blob row to a message.
+pub(crate) async fn attach_existing_blob_to_message(
+    db: &PgPool,
+    account_id: i64,
+    message_id: i64,
+    blob_id: i64,
+    fname: &str,
+    content_type: &str,
+) -> Result<(), ApiError> {
+    let att_id: i64 = sqlx::query_scalar(
+        "INSERT INTO attachments (file_type, message_id, account_id, extension, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, now(), now()) RETURNING id::bigint",
+    )
+    .bind(file_type_of(content_type))
+    .bind(message_id as i32)
+    .bind(account_id as i32)
+    .bind(extension_of(fname))
+    .fetch_one(db)
+    .await?;
+    attach(db, "Attachment", att_id, "file", blob_id).await?;
+    Ok(())
 }
 
 /// Store `bytes` as an attachment of an existing message (channel inbound media). `file_type` overrides the
@@ -554,6 +657,7 @@ pub(crate) async fn create_with_attachments(
     let mut echo_id: Option<String> = None;
     let mut content_attributes = json!({});
     let mut files: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut signed_blobs: Vec<(i64, String, String)> = Vec::new();
     while let Some(field) = multipart.next_field().await.map_err(mp_err)? {
         match field.name().unwrap_or("") {
             "content" => content = Some(field.text().await.map_err(mp_err)?),
@@ -570,30 +674,45 @@ pub(crate) async fn create_with_attachments(
                 }
             }
             "attachments[]" | "attachments" => {
-                let Some(fname) = field.file_name().map(clean_name) else {
-                    continue;
-                };
-                let ct = clean_ct(field.content_type());
-                let bytes = field.bytes().await.map_err(mp_err)?;
-                if bytes.len() > MAX_BYTES {
-                    return Err(ApiError::bad("File is too large (max 40 MB)"));
+                if let Some(fname) = field.file_name().map(clean_name) {
+                    let ct = clean_ct(field.content_type());
+                    let bytes = field.bytes().await.map_err(mp_err)?;
+                    if bytes.len() > MAX_BYTES {
+                        return Err(ApiError::bad("File is too large (max 40 MB)"));
+                    }
+                    files.push((fname, ct, bytes.to_vec()));
+                } else {
+                    let raw = field.text().await.map_err(mp_err)?;
+                    let signed = raw.trim();
+                    if !signed.is_empty() {
+                        let blob = find_account_blob(&st.db, account_id, signed)
+                            .await?
+                            .ok_or_else(|| {
+                                ApiError(
+                                    StatusCode::UNPROCESSABLE_ENTITY,
+                                    "Attachment blob is invalid".into(),
+                                )
+                            })?;
+                        signed_blobs.push(blob);
+                    }
                 }
-                files.push((fname, ct, bytes.to_vec()));
             }
             _ => {}
         }
     }
     let content = content.filter(|c| !c.trim().is_empty());
-    if content.is_none() && files.is_empty() {
+    if content.is_none() && files.is_empty() && signed_blobs.is_empty() {
         return Err(ApiError::bad("Content or attachments required"));
     }
 
     // 1. blobs on disk first (orphans are harmless, purge later)
-    let mut blobs: Vec<(i64, String, String)> = Vec::with_capacity(files.len());
+    let mut blobs: Vec<(i64, String, String)> =
+        Vec::with_capacity(files.len() + signed_blobs.len());
     for (fname, ct, bytes) in &files {
         let (blob_id, _) = save_blob(&st.db, bytes, fname, ct).await?;
         blobs.push((blob_id, fname.clone(), ct.clone()));
     }
+    blobs.extend(signed_blobs);
 
     // 2. message row (outgoing, 1)
     let msg_id: i64 = sqlx::query_scalar(
@@ -760,6 +879,19 @@ mod tests {
             out,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    #[test]
+    fn account_blob_record_type_allowlist() {
+        assert_eq!(record_table_for_blob("Attachment"), Some("attachments"));
+        assert_eq!(record_table_for_blob("Portal"), Some("portals"));
+        assert_eq!(
+            record_table_for_blob("Captain::Document"),
+            Some("captain_documents")
+        );
+        assert_eq!(record_table_for_blob("Account"), Some("AccountSelf"));
+        assert_eq!(record_table_for_blob("User"), None);
+        assert_eq!(record_table_for_blob("UnknownModel"), None);
     }
 }
 

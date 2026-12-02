@@ -99,6 +99,7 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             .unwrap_or_else(|_| "587".into())
             .parse()?
     };
+    let _resolved = crate::email_inbound::resolve_mail_host(&host, port).await?;
     let login = if enabled {
         r.try_get::<Option<String>, _>("smtp_login")?
             .unwrap_or_default()

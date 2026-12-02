@@ -155,7 +155,7 @@ req(f"/api/v1/profile/sessions/{other['id']}", method="DELETE", headers=admin_h,
 req("/api/v1/profile/trusted_devices", method="DELETE", headers=admin_h, expect=200)
 
 sub, _ = req("/api/v1/notification_subscriptions", method="POST", body={
-    "notification_subscription": {"subscription_type": 1, "subscription_attributes": {"push_token": "tok-1"}}
+    "notification_subscription": {"subscription_type": 2, "subscription_attributes": {"push_token": "tok-1"}}
 }, headers=admin_h)
 assert sub["identifier"] == "tok-1"
 req("/api/v1/notification_subscriptions?push_token=tok-1", method="DELETE", headers=admin_h, expect=200)

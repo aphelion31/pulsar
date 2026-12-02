@@ -676,9 +676,50 @@ async fn assistants_index(
     .bind(account_id)
     .fetch_all(&st.db)
     .await?;
+    let approved_counts: std::collections::HashMap<i64, i64> = if ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT assistant_id::bigint, COUNT(*)::bigint FROM captain_assistant_responses
+             WHERE account_id = $1 AND assistant_id = ANY($2) AND status = 1
+             GROUP BY assistant_id",
+        )
+        .bind(account_id)
+        .bind(&ids)
+        .fetch_all(&st.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+    };
+    let mut inbox_map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    if !ids.is_empty() {
+        let pairs: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT captain_assistant_id::bigint, inbox_id::bigint
+             FROM captain_inboxes WHERE captain_assistant_id = ANY($1) ORDER BY id",
+        )
+        .bind(&ids)
+        .fetch_all(&st.db)
+        .await
+        .unwrap_or_default();
+        for (aid, iid) in pairs {
+            inbox_map.entry(aid).or_default().push(iid);
+        }
+    }
     let mut payload = Vec::with_capacity(ids.len());
     for id in &ids {
-        payload.push(assistant_json(&st.db, account_id, *id).await?);
+        let mut item = assistant_json(&st.db, account_id, *id).await?;
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert(
+                "approved_responses_count".into(),
+                json!(approved_counts.get(id).copied().unwrap_or(0)),
+            );
+            obj.insert(
+                "inbox_ids".into(),
+                json!(inbox_map.get(id).cloned().unwrap_or_default()),
+            );
+        }
+        payload.push(item);
     }
     Ok(Json(json!({
         "payload": payload,

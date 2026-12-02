@@ -198,6 +198,8 @@ export default [
     route("accounts/:accountId/settings/custom-roles/list", "routes/settings/custom-roles.tsx", { id: "cw-settings-custom-roles-list" }),
     route("accounts/:accountId/settings/security", "routes/settings/r1/security-page.tsx", { id: "cw-settings-security" }),
     route("accounts/:accountId/settings/billing", "routes/settings/billing.tsx", { id: "cw-settings-billing" }),
+    route("accounts/:accountId/settings/copilot", "routes/settings/copilot.tsx", { id: "cw-settings-copilot" }),
+    route("accounts/:accountId/settings/copilot/:tab", "routes/settings/copilot.tsx", { id: "cw-settings-copilot-tab" }),
     route("accounts/:accountId/settings/captain", "routes/captain/preferences.tsx", { id: "cw-settings-captain" }),
     route("accounts/:accountId/settings/conversation-workflow", "routes/settings/r1/conversation-workflow.tsx", { id: "cw-settings-conversation-workflow" }),
 

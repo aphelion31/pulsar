@@ -3,6 +3,7 @@
 //! fetch_imap_emails_job.rb, app/services/imap/base_fetch_email_service.rb,
 //! app/services/imap/fetch_email_service.rb and app/mailboxes/imap/imap_mailbox.rb.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,11 +97,56 @@ async fn fetch_inbox(st: &AppState, ch: EmailInbox) -> anyhow::Result<()> {
     Ok(())
 }
 
+const MAX_MAIL_ADDRESSES: usize = 3;
+
+/// Filters and orders resolved mail-server addresses (IPv4 first, max 3), enforcing public IPs when enabled.
+pub(crate) fn filter_mail_addrs(
+    mut addrs: Vec<SocketAddr>,
+    enforce_public: bool,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    anyhow::ensure!(!addrs.is_empty(), "mail host resolved to no addresses");
+    if enforce_public {
+        anyhow::ensure!(
+            addrs.iter().all(|a| crate::listeners::webhooks::public_ip(a.ip())),
+            "mail server address is not public"
+        );
+    }
+    addrs.sort_by_key(|a| u8::from(!a.is_ipv4()));
+    addrs.truncate(MAX_MAIL_ADDRESSES);
+    Ok(addrs)
+}
+
+/// Resolves a mail host and enforces public-address checks when `PULSAR_ENFORCE_PUBLIC_MAIL_SERVER=1`.
+pub(crate) async fn resolve_mail_host(host: &str, port: u16) -> anyhow::Result<Vec<SocketAddr>> {
+    let host = host.trim();
+    anyhow::ensure!(!host.is_empty(), "mail host is empty");
+    let enforce_public = std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1");
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("resolve {host}:{port}"))?
+        .collect();
+    filter_mail_addrs(addrs, enforce_public)
+}
+
+async fn connect_mail_tcp(addrs: &[SocketAddr], host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("no addresses to connect for {host}:{port}")))
+        .with_context(|| format!("connect {host}:{port}"))
+}
+
 /// Connect (TLS when imap_enable_ssl), log in, SEARCH SINCE yesterday, return raw bodies not yet stored.
 async fn fetch_raw_messages(ch: &EmailInbox) -> anyhow::Result<Vec<Vec<u8>>> {
-    let tcp = TcpStream::connect((ch.imap_address.as_str(), ch.imap_port as u16))
-        .await
-        .with_context(|| format!("connect {}:{}", ch.imap_address, ch.imap_port))?;
+    let port = u16::try_from(ch.imap_port).context("invalid imap port")?;
+    let addrs = resolve_mail_host(&ch.imap_address, port).await?;
+    let tcp = connect_mail_tcp(&addrs, &ch.imap_address, port).await?;
     if ch.imap_enable_ssl {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -270,6 +316,14 @@ where
     Ok(out)
 }
 
+/// Decoded attachment extracted from an inbound email.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ParsedAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub data: Vec<u8>,
+}
+
 /// Parsed view of an inbound mail. Pure data, no IO.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ParsedMail {
@@ -285,6 +339,7 @@ pub(crate) struct ParsedMail {
     pub text_full: String,
     pub text_reply: String,
     pub html_full: Option<String>,
+    pub attachments: Vec<ParsedAttachment>,
 }
 
 /// Trim whitespace and angle brackets from one Message-ID token.
@@ -319,6 +374,31 @@ fn text_list(l: Option<TextList<'_>>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn extract_part_attachment(part: &mail_parser::MessagePart<'_>) -> Option<ParsedAttachment> {
+    let data = part.decoded().into_owned();
+    if data.is_empty() {
+        return None;
+    }
+    let content_type = part
+        .content_type()
+        .map(|ct| match ct.subtype() {
+            Some(st) => format!("{}/{}", ct.ctype(), st),
+            None => ct.ctype().to_string(),
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let filename = part
+        .attachment_name()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment")
+        .to_string();
+    Some(ParsedAttachment {
+        filename,
+        content_type,
+        data,
+    })
+}
+
 pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
     let msg = MessageParser::default()
         .parse(raw)
@@ -346,6 +426,23 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
     };
     let text_full = msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
     let text_reply = strip_quoted_reply(&text_full);
+    let mut attachments: Vec<ParsedAttachment> = msg
+        .attachments()
+        .filter_map(|p| extract_part_attachment(&p))
+        .collect();
+    // Single-part emails whose entire body is a non-text file have no child parts.
+    if attachments.is_empty() {
+        let root = msg.root_part();
+        let is_attachment_root = !root.is_multipart()
+            && !root.is_text()
+            && (root.attachment_name().is_some()
+                || root
+                    .content_disposition()
+                    .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment")));
+        if is_attachment_root && let Some(att) = extract_part_attachment(&root) {
+            attachments.push(att);
+        }
+    }
     Ok(ParsedMail {
         message_id,
         in_reply_to,
@@ -359,6 +456,7 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
         text_full,
         text_reply,
         html_full: msg.body_html(0).map(|b| b.into_owned()),
+        attachments,
     })
 }
 
@@ -420,7 +518,7 @@ pub(crate) async fn ingest_raw(
         // Internal carrier: insert_message moves this into messages.source_id.
         "__pulsar_source_id": message_id,
     });
-    conversations::insert_message(
+    let msg = conversations::insert_message(
         st,
         &conv,
         Some(("Contact", contact_id)),
@@ -433,6 +531,23 @@ pub(crate) async fn ingest_raw(
     )
     .await
     .map_err(|e| anyhow!("insert_message: {e:?}"))?;
+    if let Some(msg_id) = msg["id"].as_i64() {
+        for att in &mail.attachments {
+            if let Err(e) = crate::storage::attach_to_message(
+                &st.db,
+                account_id,
+                msg_id,
+                &att.filename,
+                &att.content_type,
+                &att.data,
+                None,
+            )
+            .await
+            {
+                tracing::warn!(error = ?e, msg_id, filename = %att.filename, "email attachment store failed");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -569,6 +684,46 @@ mod tests {
         );
         assert_eq!(strip_quoted_reply("Ok\n> q\nmore"), "Ok");
         assert_eq!(strip_quoted_reply("Plain body"), "Plain body");
+    }
+
+    #[test]
+    fn parses_standalone_single_part_attachment_mail() {
+        let raw = concat!(
+            "Message-ID: <standalone@x.com>\r\n",
+            "From: a@x.com\r\n",
+            "Subject: File\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: application/pdf; name=\"doc.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"doc.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n"
+        );
+        let parsed = parse_mail(raw.as_bytes()).unwrap();
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "doc.pdf");
+        assert_eq!(parsed.attachments[0].content_type, "application/pdf");
+        assert_eq!(parsed.attachments[0].data, b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn safe_mail_server_filters_private_and_prefers_ipv4() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        let private = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 993)];
+        assert!(filter_mail_addrs(private.clone(), true).is_err());
+        assert!(filter_mail_addrs(private, false).is_ok());
+
+        let loopback = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 587)];
+        assert!(filter_mail_addrs(loopback, true).is_err());
+
+        let mixed = vec![
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 993),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 993),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)), 993),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 36)), 993),
+        ];
+        let out = filter_mail_addrs(mixed, true).unwrap();
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(SocketAddr::is_ipv4));
     }
 }
 

@@ -539,6 +539,12 @@ export default function Sidebar({
             icon: "i-lucide-credit-card",
             to: `${acctPrefix}/settings/billing`,
           },
+          {
+            name: "Settings Copilot",
+            label: "Copilot",
+            icon: "i-lucide-bot",
+            to: `${acctPrefix}/settings/copilot`,
+          },
         ],
       },
     ];

@@ -170,6 +170,28 @@ pub fn validate_google_service_account(
     Ok(())
 }
 
+fn valid_leadsquared_endpoint_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if url.port().is_some_and(|p| p != 443) {
+        return false;
+    }
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let Some(mid) = host
+        .strip_prefix("api")
+        .and_then(|rest| rest.strip_suffix(".leadsquared.com"))
+    else {
+        return false;
+    };
+    mid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 fn validate_hook_settings(app_id: &str, settings: &Value) -> Result<(), ApiError> {
     match app_id {
         "google_translate" => {
@@ -182,6 +204,17 @@ fn validate_hook_settings(app_id: &str, settings: &Value) -> Result<(), ApiError
             dialogflow_endpoint(region)?;
             if let Some(creds) = settings.get("credentials").filter(|v| !v.is_null()) {
                 validate_google_service_account(creds, settings["project_id"].as_str())?;
+            }
+        }
+        "leadsquared" => {
+            if let Some(ep) = settings
+                .get("endpoint_url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !valid_leadsquared_endpoint_url(ep)
+            {
+                return Err(ApiError::bad("Invalid LeadSquared endpoint URL"));
             }
         }
         _ => {}
@@ -632,5 +665,26 @@ mod tests {
             "https://europe-west1-dialogflow.googleapis.com"
         );
         assert!(dialogflow_endpoint("us-evil-1").is_err());
+    }
+
+    #[test]
+    fn leadsquared_endpoint_validation() {
+        assert!(valid_leadsquared_endpoint_url("https://api.leadsquared.com"));
+        assert!(valid_leadsquared_endpoint_url(
+            "https://api-in21.leadsquared.com/v2"
+        ));
+        assert!(!valid_leadsquared_endpoint_url("http://api.leadsquared.com"));
+        assert!(!valid_leadsquared_endpoint_url(
+            "https://api.leadsquared.com:8443"
+        ));
+        assert!(!valid_leadsquared_endpoint_url(
+            "https://user@api.leadsquared.com"
+        ));
+        assert!(!valid_leadsquared_endpoint_url(
+            "https://evil.example.com/api.leadsquared.com"
+        ));
+        assert!(!valid_leadsquared_endpoint_url(
+            "https://169.254.169.254/latest/meta-data"
+        ));
     }
 }

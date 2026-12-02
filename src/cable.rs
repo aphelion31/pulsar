@@ -205,6 +205,129 @@ impl Hub {
         self.broadcast(&tokens, event, data);
     }
 
+    /// Conversation/message event scoped by custom-role permissions (#16900) and slim contact payloads (#16908).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn to_conversation(
+        &self,
+        db: &PgPool,
+        account_id: i64,
+        conv_id: i64,
+        inbox_id: i64,
+        contact_inbox_id: Option<i64>,
+        assignee_id: Option<i64>,
+        assignee_bot_id: Option<i64>,
+        event: &str,
+        data: Value,
+        changed: Option<&Value>,
+    ) {
+        let agents: Vec<(i64, String, i32, Option<Vec<String>>)> = sqlx::query_as(
+            "SELECT DISTINCT u.id::bigint, u.pubsub_token, au.role, cr.permissions::text[]
+             FROM users u
+             JOIN account_users au ON au.user_id = u.id AND au.account_id = $1
+             LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id
+             WHERE u.pubsub_token IS NOT NULL AND (
+               au.role = 1 OR u.id IN (SELECT user_id FROM inbox_members WHERE inbox_id = $2)
+             )",
+        )
+        .bind(account_id)
+        .bind(inbox_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default();
+
+        let participant_ids: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
+            "SELECT user_id::bigint FROM conversation_participants WHERE conversation_id = $1",
+        )
+        .bind(conv_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+
+        let prev_assignee = (event == "assignee.changed")
+            .then_some(changed)
+            .flatten()
+            .filter(|c| c.get("previous_assignee_id").is_some())
+            .map(|c| c.get("previous_assignee_id").and_then(Value::as_i64));
+
+        let mut mentioned_ids = std::collections::HashSet::new();
+        if event == "message.created"
+            && data["private"].as_bool() == Some(true)
+            && let Some(content) = data["content"].as_str()
+            && content.contains("mention://")
+        {
+            for uid in crate::listeners::notifications::mention_ids(content, "user") {
+                mentioned_ids.insert(uid);
+            }
+            let tids = crate::listeners::notifications::mention_ids(content, "team");
+            if !tids.is_empty() {
+                let team_uids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT tm.user_id::bigint FROM team_members tm
+                     JOIN teams t ON t.id = tm.team_id
+                     WHERE t.account_id = $1 AND tm.team_id = ANY($2)",
+                )
+                .bind(account_id)
+                .bind(&tids)
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+                mentioned_ids.extend(team_uids);
+            }
+        }
+
+        let mut agent_tokens = Vec::new();
+        for (uid, tok, role, perms) in &agents {
+            let perms_slice = perms.as_deref();
+            let is_participant = participant_ids.contains(uid);
+            let allowed_now = agent_permitted_for_conversation(
+                perms_slice,
+                *role,
+                *uid,
+                assignee_id,
+                assignee_bot_id,
+                is_participant,
+            );
+            let revoked_access = !allowed_now
+                && prev_assignee.is_some_and(|prev| {
+                    agent_permitted_for_conversation(
+                        perms_slice,
+                        *role,
+                        *uid,
+                        prev,
+                        assignee_bot_id,
+                        is_participant,
+                    )
+                });
+            let joins_via_mention = !allowed_now
+                && mentioned_ids.contains(uid)
+                && agent_permitted_for_conversation(
+                    perms_slice,
+                    *role,
+                    *uid,
+                    assignee_id,
+                    assignee_bot_id,
+                    true,
+                );
+            if (allowed_now || revoked_access || joins_via_mention) && !agent_tokens.contains(tok)
+            {
+                agent_tokens.push(tok.clone());
+            }
+        }
+        if !agent_tokens.is_empty() {
+            self.broadcast(&agent_tokens, event, data.clone());
+        }
+
+        let Some(ci) = contact_inbox_id else { return };
+        let Some(contact_data) = contact_event_payload(event, &data) else {
+            return;
+        };
+        let contact_tokens = contact_session_tokens(db, ci, event).await;
+        if !contact_tokens.is_empty() {
+            self.broadcast(&contact_tokens, event, contact_data);
+        }
+    }
+
     pub async fn presence_payload(db: &PgPool, account_id: i64) -> Value {
         let snap = presence_snapshot();
         let rows: Vec<(i64, i32)> =
@@ -482,4 +605,213 @@ async fn heartbeat(st: &AppState, who: &Who, params: &Value) {
         .unwrap_or_default()
         .to_string();
     st.hub.broadcast(&[token], "presence.update", data);
+}
+
+/// Checks whether an agent (or custom-role agent) may receive realtime events for a conversation.
+pub(crate) fn agent_permitted_for_conversation(
+    perms: Option<&[String]>,
+    role: i32,
+    user_id: i64,
+    assignee_id: Option<i64>,
+    assignee_bot_id: Option<i64>,
+    is_participant: bool,
+) -> bool {
+    if role == 1 {
+        return true;
+    }
+    let Some(p) = perms else {
+        return true;
+    };
+    let has = |k: &str| p.iter().any(|x| x == k);
+    if has("conversation_manage") || assignee_id == Some(user_id) {
+        return true;
+    }
+    if has("conversation_unassigned_manage") && assignee_id.is_none() && assignee_bot_id.is_none() {
+        return true;
+    }
+    has("conversation_participating_manage") && is_participant
+}
+
+fn pick_fields(src: &Value, keys: &[&str]) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in keys {
+        if let Some(val) = src.get(*key) {
+            out.insert((*key).to_string(), val.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+/// Builds the contact-safe realtime payload, hiding internal notes, activity messages, and internal conversation fields.
+pub(crate) fn contact_event_payload(event: &str, data: &Value) -> Option<Value> {
+    if event.starts_with("message.") {
+        if data["private"].as_bool() == Some(true) || data["message_type"].as_i64() == Some(2) {
+            return None;
+        }
+        return Some(pick_fields(
+            data,
+            &[
+                "id",
+                "content",
+                "account_id",
+                "conversation_id",
+                "inbox_id",
+                "message_type",
+                "content_type",
+                "content_attributes",
+                "created_at",
+                "attachments",
+                "sender",
+                "echo_id",
+            ],
+        ));
+    }
+    if matches!(event, "conversation.updated" | "assignee.changed" | "team.changed") {
+        return None;
+    }
+    if event.starts_with("conversation.") {
+        return Some(pick_fields(
+            data,
+            &[
+                "id",
+                "account_id",
+                "inbox_id",
+                "status",
+                "timestamp",
+                "created_at",
+                "contact_last_seen_at",
+                "agent_last_seen_at",
+                "unread_count",
+            ],
+        ));
+    }
+    Some(data.clone())
+}
+
+async fn contact_session_tokens(db: &PgPool, contact_inbox_id: i64, event: &str) -> Vec<String> {
+    let row: Option<(i64, Option<String>, Option<bool>, Option<String>)> = sqlx::query_as(
+        "SELECT ci.contact_id::bigint, ci.pubsub_token, ci.hmac_verified, i.channel_type
+         FROM contact_inboxes ci
+         JOIN inboxes i ON i.id = ci.inbox_id
+         WHERE ci.id = $1",
+    )
+    .bind(contact_inbox_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some((contact_id, token, hmac_verified, channel_type)) = row else {
+        return Vec::new();
+    };
+    if event == "conversation.updated" && channel_type.as_deref() == Some("Channel::WebWidget") {
+        return Vec::new();
+    }
+    if hmac_verified == Some(true) {
+        return sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT ci.pubsub_token
+             FROM contact_inboxes ci
+             JOIN inboxes i ON i.id = ci.inbox_id
+             WHERE ci.contact_id = $1 AND ci.hmac_verified = true AND ci.pubsub_token IS NOT NULL",
+        )
+        .bind(contact_id)
+        .fetch_all(db)
+        .await
+        .unwrap_or_else(|_| token.into_iter().collect());
+    }
+    token.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn custom_role_permission_checks() {
+        let unassigned_only = vec!["conversation_unassigned_manage".to_string()];
+        assert!(agent_permitted_for_conversation(
+            Some(&unassigned_only),
+            0,
+            7,
+            None,
+            None,
+            false
+        ));
+        assert!(!agent_permitted_for_conversation(
+            Some(&unassigned_only),
+            0,
+            7,
+            Some(9),
+            None,
+            false
+        ));
+        assert!(agent_permitted_for_conversation(
+            Some(&unassigned_only),
+            0,
+            7,
+            Some(7),
+            None,
+            false
+        ));
+        assert!(agent_permitted_for_conversation(
+            Some(&unassigned_only),
+            1,
+            7,
+            Some(9),
+            None,
+            false
+        ));
+
+        let participating = vec!["conversation_participating_manage".to_string()];
+        assert!(agent_permitted_for_conversation(
+            Some(&participating),
+            0,
+            7,
+            Some(9),
+            None,
+            true
+        ));
+        assert!(!agent_permitted_for_conversation(
+            Some(&participating),
+            0,
+            7,
+            Some(9),
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn contact_event_payload_hides_private_and_internal_fields() {
+        assert!(
+            contact_event_payload(
+                "message.created",
+                &json!({"id": 1, "private": true, "message_type": 1, "content": "secret"})
+            )
+            .is_none()
+        );
+        assert!(
+            contact_event_payload(
+                "message.created",
+                &json!({"id": 2, "private": false, "message_type": 2, "content": "assigned"})
+            )
+            .is_none()
+        );
+        let pub_msg = contact_event_payload(
+            "message.created",
+            &json!({"id": 3, "private": false, "message_type": 1, "content": "hi", "internal_note": "x"}),
+        )
+        .unwrap();
+        assert_eq!(pub_msg["id"], 3);
+        assert!(pub_msg.get("internal_note").is_none());
+
+        assert!(contact_event_payload("conversation.updated", &json!({"id": 9})).is_none());
+        let status_ev = contact_event_payload(
+            "conversation.status_changed",
+            &json!({"id": 9, "status": "resolved", "meta": {"assignee": {"id": 1}}, "labels": ["vip"]}),
+        )
+        .unwrap();
+        assert_eq!(status_ev["status"], "resolved");
+        assert!(status_ev.get("meta").is_none());
+        assert!(status_ev.get("labels").is_none());
+    }
 }
