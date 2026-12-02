@@ -203,8 +203,19 @@ async fn portal_json(
     if counts.0 > 0 {
         meta["mine_articles_count"] = json!(counts.4);
     }
+    let logo_row: Option<(i64, String)> = sqlx::query_as(
+        "SELECT b.id::bigint, b.filename
+         FROM active_storage_attachments a
+         JOIN active_storage_blobs b ON b.id = a.blob_id
+         WHERE a.record_type = 'Portal' AND a.record_id = $1 AND a.name = 'logo'
+         ORDER BY a.id DESC LIMIT 1",
+    )
+    .bind(pid)
+    .fetch_optional(db)
+    .await?;
+    let logo = logo_row.map(|(bid, fname)| json!({ "url": crate::storage::blob_url(bid, &fname) }));
     Ok(
-        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
+        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
     )
 }
 async fn category_json(
@@ -355,6 +366,14 @@ async fn portal_create(
         obj.insert("layout".into(), json!("documentation"));
     }
     let p:Value=sqlx::query_scalar("INSERT INTO portals (account_id,name,slug,color,custom_domain,homepage_link,page_title,header_text,config,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(portals.*)").bind(account).bind(name).bind(slug).bind(text(b,"color")).bind(text(b,"custom_domain")).bind(text(b,"homepage_link")).bind(text(b,"page_title")).bind(text(b,"header_text")).bind(cfg).fetch_one(&st.db).await?;
+    if let Some(signed) = b
+        .get("blob_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+    {
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+    }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
 // Only static, allowlisted identifiers enter these statements; values remain bound JSON.
@@ -470,6 +489,14 @@ async fn portal_update(
         }
     }
     let p = update(&st.db, "portals", account, id(&p), &b, PORTAL_FIELDS, true).await?;
+    if let Some(signed) = b
+        .get("blob_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+    {
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+    }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
 async fn portal_archive(

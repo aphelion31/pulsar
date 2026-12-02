@@ -243,7 +243,7 @@ async fn message_created(st: &AppState, ev: &Event) -> sqlx::Result<()> {
 }
 
 /// Chatwoot Messages::MentionService#mentioned_ids: `(mention://user/ID/name)` or `(mention://team/ID/name)`.
-fn mention_ids(text: &str, kind: &str) -> Vec<i64> {
+pub(crate) fn mention_ids(text: &str, kind: &str) -> Vec<i64> {
     let marker = format!("(mention://{kind}/");
     text.split(marker.as_str())
         .skip(1)
@@ -447,12 +447,11 @@ async fn email(st: &AppState, id: i64) -> anyhow::Result<()> {
     };
     let quote = snippet
         .as_deref()
-        .map(str::trim)
+        .map(render_notification_preview)
         .filter(|s| !s.is_empty())
         .map(|s| {
             format!(
-                "<blockquote style=\"padding:8px 16px;border-left:5px solid #eeeeee\">{}</blockquote>",
-                html_escape(s)
+                "<blockquote style=\"padding:8px 16px;border-left:5px solid #eeeeee\">{s}</blockquote>"
             )
         })
         .unwrap_or_default();
@@ -516,6 +515,24 @@ fn html_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Escapes message text and renders paragraph/line breaks like Rails `simple_format`.
+fn render_notification_preview(s: &str) -> String {
+    let normalized = s.trim().replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        return String::new();
+    }
+    normalized
+        .split("\n\n")
+        .filter(|para| !para.trim().is_empty())
+        .map(|para| {
+            let escaped = html_escape(para.trim()).replace('\n', "<br />");
+            format!("<p>{escaped}</p>")
+        })
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn push_summary(
@@ -729,6 +746,16 @@ async fn deliver_push(
             // Web Push subscription (RFC 8291/8292 encrypted delivery when VAPID + keys present, else relay/post fallback)
             1 => {
                 let endpoint = attrs["endpoint"].as_str().filter(|s| !s.is_empty());
+                if web_push_relay.is_none()
+                    && !endpoint.is_some_and(crate::web_push::is_supported_browser_push_endpoint)
+                {
+                    let _ =
+                        sqlx::query("DELETE FROM notification_subscriptions WHERE id = $1::bigint")
+                            .bind(sub_id)
+                            .execute(&st.db)
+                            .await;
+                    continue;
+                }
                 let p256dh = attrs["keys"]["p256dh"].as_str().filter(|s| !s.is_empty());
                 let auth = attrs["keys"]["auth"].as_str().filter(|s| !s.is_empty());
                 if let (Some(ep), Some(k), Some(a)) = (endpoint, p256dh, auth)
@@ -811,5 +838,15 @@ mod tests {
         );
         assert_eq!(mention_ids("(mention://team/3/Support)", "team"), vec![3]);
         assert!(mention_ids("(mention://user/9)", "user").is_empty());
+    }
+
+    #[test]
+    fn notification_preview_escapes_html_and_formats_paragraphs() {
+        let out = render_notification_preview("<script>'alert'</script>\nline2\n\npara & 2");
+        assert_eq!(
+            out,
+            "<p>&lt;script&gt;&#39;alert&#39;&lt;/script&gt;<br />line2</p><p>para &amp; 2</p>"
+        );
+        assert_eq!(render_notification_preview("   \n  "), "");
     }
 }

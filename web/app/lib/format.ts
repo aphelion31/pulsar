@@ -48,3 +48,30 @@ export function bytes(n: number): string {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
+
+const pixelValuePattern = /^(\d+)px$/;
+const MAX_PIXEL_VALUE = 2000;
+
+/** Validates `<digits>px` within 1..=2000px so decoded URL params cannot inject CSS into inline styles (#16907). */
+export function sanitizePixelValue(value: string | null | undefined): string | null {
+  const match = pixelValuePattern.exec(value || "");
+  if (!match) return null;
+  const px = Number(match[1]);
+  return px >= 1 && px <= MAX_PIXEL_VALUE ? `${px}px` : null;
+}
+
+/** Parses `cw_image_width` / `cw_image_height` query params safely for relative or absolute image URLs. */
+export function parseImageSizeStyle(src: string): string | null {
+  let url: URL;
+  try {
+    const base = typeof window !== "undefined" ? window.location.href : "https://pulsar.local/";
+    url = new URL(src, base);
+  } catch {
+    return null;
+  }
+  const width = sanitizePixelValue(url.searchParams.get("cw_image_width"));
+  if (width) return `max-width: ${width}; height: auto;`;
+  const rawHeight = url.searchParams.get("cw_image_height");
+  const height = rawHeight === "auto" ? "auto" : sanitizePixelValue(rawHeight);
+  return height ? `height: ${height};` : null;
+}

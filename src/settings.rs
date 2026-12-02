@@ -1,9 +1,10 @@
 //! Labels, canned responses, custom attributes, custom filters, notifications, notification settings,
 //! cache keys, search, working hours, branded email layout, and reporting events.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
     routing::{get, patch, post},
 };
@@ -872,18 +873,79 @@ struct Notif {
     meta: Option<Value>,
 }
 impl Notif {
-    fn json(&self, user: &CurrentUser) -> Value {
-        json!({
+    fn json(&self, user: &CurrentUser, available: bool) -> Value {
+        let mut out = json!({
             "id": self.id,
             "notification_type": NOTIFICATION_TYPES.get((self.notification_type - 1).max(0) as usize).copied().unwrap_or("conversation_creation"),
-            "push_message_title": "", "push_message_body": "",
-            "primary_actor_type": self.primary_actor_type, "primary_actor_id": self.primary_actor_id,
-            "primary_actor": { "id": self.primary_actor_id }, "read_at": self.read_at, "secondary_actor": null,
-            "user": { "id": user.id, "name": user.name, "type": "user" },
-            "created_at": self.created_at.and_utc().timestamp(), "last_activity_at": ts(self.last_activity_at),
-            "snoozed_until": self.snoozed_until, "meta": self.meta.clone().unwrap_or(json!({})),
-        })
+            "available": available,
+            "primary_actor_type": self.primary_actor_type,
+            "primary_actor_id": self.primary_actor_id,
+            "read_at": self.read_at,
+            "created_at": self.created_at.and_utc().timestamp(),
+            "last_activity_at": ts(self.last_activity_at),
+            "snoozed_until": self.snoozed_until,
+        });
+        if available {
+            let obj = out.as_object_mut().expect("object");
+            obj.insert("push_message_title".into(), json!(""));
+            obj.insert("push_message_body".into(), json!(""));
+            obj.insert("primary_actor".into(), json!({ "id": self.primary_actor_id }));
+            obj.insert("secondary_actor".into(), Value::Null);
+            obj.insert("user".into(), json!({ "id": user.id, "name": user.name, "type": "user" }));
+            obj.insert("meta".into(), self.meta.clone().unwrap_or(json!({})));
+        }
+        out
     }
+}
+
+async fn accessible_conversation_ids(
+    db: &sqlx::PgPool,
+    au: &AccountUser,
+    conv_ids: &[i64],
+) -> Result<HashSet<i64>, ApiError> {
+    if conv_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = if au.is_admin() {
+        sqlx::query_scalar(
+            "SELECT id::bigint FROM conversations WHERE account_id = $1 AND id = ANY($2)",
+        )
+        .bind(au.account_id)
+        .bind(conv_ids)
+        .fetch_all(db)
+        .await?
+    } else {
+        let sql = format!(
+            "SELECT c.id::bigint FROM conversations c
+             WHERE c.account_id = $1 AND c.id = ANY($2)
+               AND (c.inbox_id IN (SELECT inbox_id FROM inbox_members WHERE user_id = $3)
+                    OR c.team_id IN (SELECT team_id FROM team_members WHERE user_id = $3))
+               AND {}",
+            au.custom_scope_sql("$3")
+        );
+        sqlx::query_scalar(&sql)
+            .bind(au.account_id)
+            .bind(conv_ids)
+            .bind(au.user_id)
+            .fetch_all(db)
+            .await?
+    };
+    Ok(rows.into_iter().collect())
+}
+
+async fn ensure_notif_accessible(
+    db: &sqlx::PgPool,
+    au: &AccountUser,
+    n: &Notif,
+) -> Result<(), ApiError> {
+    if n.primary_actor_type != "Conversation" {
+        return Ok(());
+    }
+    let allowed = accessible_conversation_ids(db, au, &[n.primary_actor_id]).await?;
+    if !allowed.contains(&n.primary_actor_id) {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
 }
 
 async fn unread(st: &AppState, account_id: i64, user_id: i64) -> Result<i64, ApiError> {
@@ -900,7 +962,7 @@ async fn notif_index(
     Path(account_id): Path<i64>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = q
         .get("page")
         .and_then(|p| p.parse::<i64>().ok())
@@ -915,6 +977,12 @@ async fn notif_index(
     .bind((page - 1) * 15)
     .fetch_all(&st.db)
     .await?;
+    let conv_ids: Vec<i64> = rows
+        .iter()
+        .filter(|n| n.primary_actor_type == "Conversation")
+        .map(|n| n.primary_actor_id)
+        .collect();
+    let accessible = accessible_conversation_ids(&st.db, &au, &conv_ids).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM notifications WHERE account_id = $1 AND user_id = $2",
     )
@@ -924,7 +992,10 @@ async fn notif_index(
     .await?;
     Ok(Json(json!({ "data": {
         "meta": { "unread_count": unread(&st, account_id, user.id).await?, "count": count, "current_page": page },
-        "payload": rows.iter().map(|n| n.json(&user)).collect::<Vec<_>>(),
+        "payload": rows.iter().map(|n| {
+            let available = n.primary_actor_type != "Conversation" || accessible.contains(&n.primary_actor_id);
+            n.json(&user, available)
+        }).collect::<Vec<_>>(),
     } })))
 }
 
@@ -941,8 +1012,36 @@ async fn notif_read_all(
     State(st): State<AppState>,
     user: CurrentUser,
     Path(account_id): Path<i64>,
+    body: Bytes,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
+    let parsed: Option<Value> = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        Some(serde_json::from_slice(&body).map_err(|_| ApiError::bad("invalid json"))?)
+    };
+    if let Some(ref b) = parsed
+        && b.get("primary_actor_type").and_then(Value::as_str) == Some("Conversation")
+        && let Some(actor_id) = b
+            .get("primary_actor_id")
+            .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+    {
+        let accessible = accessible_conversation_ids(&st.db, &au, &[actor_id]).await?;
+        if !accessible.contains(&actor_id) {
+            return Err(ApiError::not_found());
+        }
+        sqlx::query(
+            "UPDATE notifications SET read_at = now()
+             WHERE account_id = $1 AND user_id = $2
+               AND primary_actor_type = 'Conversation' AND primary_actor_id = $3 AND read_at IS NULL",
+        )
+        .bind(account_id)
+        .bind(user.id)
+        .bind(actor_id)
+        .execute(&st.db)
+        .await?;
+        return Ok(Json(json!({})));
+    }
     sqlx::query("UPDATE notifications SET read_at = now() WHERE account_id = $1 AND user_id = $2 AND read_at IS NULL")
         .bind(account_id)
         .bind(user.id)
@@ -956,16 +1055,15 @@ async fn notif_read(
     user: CurrentUser,
     Path((account_id, id)): Path<(i64, i64)>,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id).await?;
-    let n = sqlx::query("UPDATE notifications SET read_at = now() WHERE id = $1 AND account_id = $2 AND user_id = $3")
+    let au = require_account(&st.db, &user, account_id).await?;
+    let n = notif_one(&st, &user, account_id, id).await?;
+    ensure_notif_accessible(&st.db, &au, &n).await?;
+    sqlx::query("UPDATE notifications SET read_at = now() WHERE id = $1 AND account_id = $2 AND user_id = $3")
         .bind(id)
         .bind(account_id)
         .bind(user.id)
         .execute(&st.db)
         .await?;
-    if n.rows_affected() == 0 {
-        return Err(ApiError::not_found());
-    }
     Ok(Json(json!({})))
 }
 
@@ -1027,8 +1125,9 @@ async fn notif_snooze(
     Path((account_id, id)): Path<(i64, i64)>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let n = notif_one(&st, &user, account_id, id).await?;
+    ensure_notif_accessible(&st.db, &au, &n).await?;
     let until = match &body["snoozed_until"] {
         Value::Null => None,
         v => {
@@ -1058,7 +1157,7 @@ async fn notif_snooze(
             .await?;
     }
     let n = notif_one(&st, &user, account_id, id).await?;
-    Ok(Json(n.json(&user)))
+    Ok(Json(n.json(&user, true)))
 }
 
 /// Mirrors NotificationsController#unread: clears read_at and returns the notification.
@@ -1067,7 +1166,9 @@ async fn notif_unread_one(
     user: CurrentUser,
     Path((account_id, id)): Path<(i64, i64)>,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
+    let n = notif_one(&st, &user, account_id, id).await?;
+    ensure_notif_accessible(&st.db, &au, &n).await?;
     sqlx::query("UPDATE notifications SET read_at = NULL, updated_at = now() WHERE id = $1 AND account_id = $2 AND user_id = $3")
         .bind(id)
         .bind(account_id)
@@ -1075,7 +1176,7 @@ async fn notif_unread_one(
         .execute(&st.db)
         .await?;
     let n = notif_one(&st, &user, account_id, id).await?;
-    Ok(Json(n.json(&user)))
+    Ok(Json(n.json(&user, true)))
 }
 
 // ---------- notification settings (bit flags, bit i <-> NOTIFICATION_TYPES[i]) ----------
@@ -1199,15 +1300,18 @@ async fn search_all(
     .bind(&pat)
     .fetch_all(&st.db)
     .await?;
-    // Chatwoot #11885: search must honor the custom role scope too, not only inbox membership.
+    // Chatwoot #11885/#15895: search must honor the custom role scope, email subject, and transcribed audio text.
     let visible = format!(
-        "($3 OR m.inbox_id IN (SELECT inbox_id FROM inbox_members WHERE user_id = $4)) AND {}",
+        "($3 OR c.inbox_id IN (SELECT inbox_id FROM inbox_members WHERE user_id = $4)) AND {}",
         au.custom_scope_sql("$4")
     );
+    let msg_match = "(m.content ILIKE $2
+        OR COALESCE(m.content_attributes::jsonb->'email'->>'subject', '') ILIKE $2
+        OR EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND COALESCE(a.meta->>'transcribed_text', '') ILIKE $2))";
     let messages: Vec<(i64, Option<String>, i32, i64, i32, NaiveDateTime, bool, Option<String>, Option<i64>)> = sqlx::query_as(&format!(
         "SELECT m.id::bigint, m.content, m.message_type, c.display_id::bigint, m.inbox_id, m.created_at, m.private, m.sender_type, m.sender_id
          FROM messages m JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.account_id = $1 AND m.message_type IN (0, 1) AND m.content ILIKE $2 AND {visible}
+         WHERE m.account_id = $1 AND m.message_type IN (0, 1) AND {msg_match} AND {visible}
          ORDER BY m.created_at DESC LIMIT 15"
     ))
     .bind(account_id)
@@ -1218,10 +1322,12 @@ async fn search_all(
     .await?;
     let convs: Vec<(i64, NaiveDateTime, i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(&format!(
         "SELECT DISTINCT ON (c.id) c.display_id::bigint, c.created_at, c.inbox_id::bigint, ct.name, ct.email, i.name
-         FROM conversations c JOIN messages m ON m.conversation_id = c.id
+         FROM conversations c
+         LEFT JOIN messages m ON m.conversation_id = c.id AND m.account_id = $1 AND m.message_type IN (0, 1)
          LEFT JOIN contacts ct ON ct.id = c.contact_id LEFT JOIN inboxes i ON i.id = c.inbox_id
-         WHERE c.account_id = $1 AND m.account_id = $1 AND m.message_type IN (0, 1)
-           AND (m.content ILIKE $2 OR ct.name ILIKE $2 OR ct.email ILIKE $2) AND {visible}
+         WHERE c.account_id = $1
+           AND ((m.id IS NOT NULL AND {msg_match}) OR ct.name ILIKE $2 OR ct.email ILIKE $2 OR COALESCE(c.additional_attributes->>'mail_subject', '') ILIKE $2)
+           AND {visible}
          ORDER BY c.id DESC LIMIT 15"
     ))
     .bind(account_id)

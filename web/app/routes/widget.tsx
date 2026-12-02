@@ -49,7 +49,12 @@ type PreChatField = {
   enabled?: boolean;
 };
 
-type PortalSummary = { slug: string; name: string; default_locale?: string };
+type PortalSummary = {
+  slug: string;
+  name?: string;
+  default_locale?: string;
+  config?: { allowed_locales?: string[] };
+};
 type PortalArticle = { id: number; title: string; slug: string; description?: string | null; content?: string | null };
 type CampaignSummary = { id: number; title?: string; message?: string; trigger_rules?: { url?: string; time_on_page?: number } };
 
@@ -219,7 +224,7 @@ export default function Widget() {
       }
       const portal = c.website_channel_config.portal;
       if (portal?.slug) {
-        const loc = portal.default_locale || "en";
+        const loc = portal.config?.allowed_locales?.[0] || portal.default_locale || "en";
         fetch(`/hc/${encodeURIComponent(portal.slug)}/${encodeURIComponent(loc)}/articles.json`)
           .then((r) => (r.ok ? r.json() : null))
           .then((body) => {
@@ -561,7 +566,7 @@ export default function Widget() {
             <div className="rounded-xl border border-n-weak bg-white p-4 shadow-xs dark:bg-n-solid-2">
               <div className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-n-slate-12">
                 <BookOpen className="size-3.5 text-n-brand" />
-                <span>{ch.portal.name}</span>
+                <span>{ch.portal.name || "Help Center"}</span>
               </div>
               <div className="relative mb-2.5">
                 <Search className="pointer-events-none absolute left-2.5 top-2.5 size-3.5 text-n-slate-10" />

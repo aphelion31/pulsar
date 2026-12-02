@@ -189,13 +189,15 @@ pub(crate) struct Conv {
     pub(crate) cached_label_list: Option<String>,
     pub(crate) sla_policy_id: Option<i64>,
     pub(crate) last_message_at: Option<NaiveDateTime>,
+    pub(crate) assignee_agent_bot_id: Option<i64>,
 }
 
 pub(crate) const CONV_COLS: &str = "c.id::bigint AS id, c.account_id::bigint AS account_id, c.inbox_id::bigint AS inbox_id, c.status,
   c.assignee_id::bigint AS assignee_id, c.created_at, c.updated_at, c.contact_id, c.display_id::bigint AS display_id,
   c.contact_last_seen_at, c.agent_last_seen_at, c.additional_attributes, c.contact_inbox_id, c.uuid::text AS uuid,
   c.last_activity_at, c.team_id, c.snoozed_until, c.custom_attributes, c.assignee_last_seen_at, c.first_reply_created_at,
-  c.priority, c.waiting_since, c.cached_label_list, c.sla_policy_id::bigint AS sla_policy_id, c.last_message_at";
+  c.priority, c.waiting_since, c.cached_label_list, c.sla_policy_id::bigint AS sla_policy_id, c.last_message_at,
+  c.assignee_agent_bot_id::bigint AS assignee_agent_bot_id";
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct Msg {
@@ -794,15 +796,19 @@ pub(crate) async fn emit_changed(
     data: Value,
     changed: Option<Value>,
 ) {
-    crate::events::publish(event, c.account_id, data.clone(), changed);
+    crate::events::publish(event, c.account_id, data.clone(), changed.clone());
     st.hub
-        .to_inbox(
+        .to_conversation(
             &st.db,
             c.account_id,
+            c.id,
             c.inbox_id,
             c.contact_inbox_id,
+            c.assignee_id,
+            c.assignee_agent_bot_id,
             event,
             data,
+            changed.as_ref(),
         )
         .await;
 }
@@ -2469,8 +2475,31 @@ async fn messages_create(
     let au = require_account(&st.db, &user, account_id).await?;
     let c = load(&st.db, &au, id).await?;
     let content = b["content"].as_str().unwrap_or_default();
-    if content.trim().is_empty() {
+    let att_ids: Vec<&str> = b
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if content.trim().is_empty() && att_ids.is_empty() {
         return Err(ApiError::bad("Message content can't be blank"));
+    }
+    let mut validated_blobs: Vec<(i64, String, String)> = Vec::with_capacity(att_ids.len());
+    for signed in att_ids {
+        let blob = crate::storage::find_account_blob(&st.db, account_id, signed)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Attachment blob is invalid".into(),
+                )
+            })?;
+        validated_blobs.push(blob);
     }
     let message_type = parse_message_type(b.get("message_type"))?;
     if message_type == 0 {
@@ -2508,7 +2537,7 @@ async fn messages_create(
     } else {
         Some(("User", user.id))
     };
-    let data = insert_message(
+    let mut data = insert_message(
         &st,
         &c,
         sender,
@@ -2520,6 +2549,22 @@ async fn messages_create(
         b["echo_id"].as_str(),
     )
     .await?;
+    if !validated_blobs.is_empty()
+        && let Some(msg_id) = data["id"].as_i64()
+    {
+        for (blob_id, fname, ct) in &validated_blobs {
+            crate::storage::attach_existing_blob_to_message(
+                &st.db,
+                account_id,
+                msg_id,
+                *blob_id,
+                fname,
+                ct,
+            )
+            .await?;
+        }
+        data["attachments"] = json!(crate::storage::attachments_json(&st.db, msg_id).await);
+    }
     Ok(Json(data))
 }
 

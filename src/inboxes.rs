@@ -332,6 +332,23 @@ fn parse_inbox_ids(raw: Option<String>) -> Vec<i64> {
 
 // ---------- inboxes ----------
 
+async fn validate_portal_id(db: &PgPool, account_id: i64, portal_id: i64) -> Result<(), ApiError> {
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM portals WHERE id = $1::bigint AND account_id = $2::bigint)",
+    )
+    .bind(portal_id)
+    .bind(account_id)
+    .fetch_one(db)
+    .await?;
+    if !ok {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Portal is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn update_email_channel(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     account_id: i64,
@@ -344,6 +361,36 @@ async fn update_email_channel(
             .is_some_and(|v| v.parse::<lettre::Address>().is_ok())
         {
             return Err(ApiError::bad("Email is invalid"));
+        }
+    }
+    if std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1") {
+        if ch["imap_enabled"].as_bool() == Some(true)
+            && let Some(addr) = ch["imap_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let port = ch["imap_port"]
+                .as_i64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(993);
+            if crate::email_inbound::resolve_mail_host(addr, port)
+                .await
+                .is_err()
+            {
+                return Err(ApiError::bad("Invalid IMAP server address"));
+            }
+        }
+        if ch["smtp_enabled"].as_bool() == Some(true)
+            && let Some(addr) = ch["smtp_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let port = ch["smtp_port"]
+                .as_i64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(587);
+            if crate::email_inbound::resolve_mail_host(addr, port)
+                .await
+                .is_err()
+            {
+                return Err(ApiError::bad("Invalid SMTP server address"));
+            }
         }
     }
     let keys = [
@@ -402,7 +449,8 @@ pub(crate) async fn inbox_json(
         "SELECT channel_id::bigint AS channel_id, name, channel_type, greeting_enabled, greeting_message,
                 working_hours_enabled, enable_email_collect, csat_survey_enabled, csat_config,
                 enable_auto_assignment, auto_assignment_config, out_of_office_message, timezone,
-                allow_messages_after_resolved, lock_to_single_conversation, sender_name_type, business_name
+                allow_messages_after_resolved, lock_to_single_conversation, sender_name_type, business_name,
+                portal_id::bigint AS portal_id
          FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
     )
     .bind(inbox_id)
@@ -488,6 +536,7 @@ pub(crate) async fn inbox_json(
         "lock_to_single_conversation": r.try_get::<bool, _>("lock_to_single_conversation")?,
         "sender_name_type": sender_name,
         "business_name": r.try_get::<Option<String>, _>("business_name")?,
+        "portal_id": r.try_get::<Option<i64>, _>("portal_id")?,
     });
     if admin && let Some(layout) = branded_email_layout {
         out["branded_email_layout"] = json!(layout);
@@ -990,6 +1039,19 @@ async fn inbox_create(
         Some(raw) => Some(validate_and_normalize_csat_config(raw)?),
         None => None,
     };
+    let portal_id: Option<i64> = match b.get("portal_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let pid = v
+                .as_i64()
+                .or_else(|| v.as_str()?.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Portal is invalid".into())
+                })?;
+            validate_portal_id(&st.db, account_id, pid).await?;
+            Some(pid)
+        }
+    };
 
     let mut tx = st.db.begin().await?;
     let (channel_id, channel_type): (i64, &str) = match ch["type"].as_str() {
@@ -1054,14 +1116,15 @@ async fn inbox_create(
     };
 
     let inbox_id: i64 = sqlx::query_scalar(
-        "INSERT INTO inboxes (channel_id, account_id, name, channel_type, csat_config, created_at, updated_at)
-         VALUES ($1::bigint, $2::bigint, $3, $4, COALESCE($5::jsonb, '{}'::jsonb), now(), now()) RETURNING id::bigint",
+        "INSERT INTO inboxes (channel_id, account_id, name, channel_type, csat_config, portal_id, created_at, updated_at)
+         VALUES ($1::bigint, $2::bigint, $3, $4, COALESCE($5::jsonb, '{}'::jsonb), $6::bigint, now(), now()) RETURNING id::bigint",
     )
     .bind(channel_id)
     .bind(account_id)
     .bind(&name)
     .bind(channel_type)
     .bind(&csat_config)
+    .bind(portal_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -1118,6 +1181,29 @@ async fn inbox_update(
         Some(raw) => Some(validate_and_normalize_csat_config(raw)?),
         None => None,
     };
+    let (set_portal, new_portal_id): (bool, Option<i64>) = match b.get("portal_id") {
+        None => (false, None),
+        Some(Value::Null) => (true, None),
+        Some(v) => {
+            let pid = v
+                .as_i64()
+                .or_else(|| v.as_str()?.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Portal is invalid".into())
+                })?;
+            let current_portal_id: Option<i64> = sqlx::query_scalar(
+                "SELECT portal_id::bigint FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
+            )
+            .bind(id)
+            .bind(account_id)
+            .fetch_one(&st.db)
+            .await?;
+            if current_portal_id != Some(pid) {
+                validate_portal_id(&st.db, account_id, pid).await?;
+            }
+            (true, Some(pid))
+        }
+    };
 
     let mut tx = st.db.begin().await?;
     sqlx::query(
@@ -1135,6 +1221,7 @@ async fn inbox_update(
             lock_to_single_conversation = COALESCE($13, lock_to_single_conversation),
             business_name = COALESCE($14, business_name),
             csat_config = COALESCE($15::jsonb, csat_config),
+            portal_id = CASE WHEN $16 THEN $17::bigint ELSE portal_id END,
             updated_at = now()
          WHERE id::bigint = $1 AND account_id::bigint = $2",
     )
@@ -1153,6 +1240,8 @@ async fn inbox_update(
     .bind(obool(b, "lock_to_single_conversation"))
     .bind(ostr(b, "business_name"))
     .bind(&csat_config)
+    .bind(set_portal)
+    .bind(new_portal_id)
     .execute(&mut *tx)
     .await?;
 
@@ -1554,6 +1643,7 @@ async fn agent_create(
     };
 
     let mut tx = st.db.begin().await?;
+    validate_saml_invitation(&mut tx, account_id, user.id, &email).await?;
     let (uid, invite_tok) = find_or_create_user(&mut tx, &email, &name).await?;
     if account_user_exists(&mut tx, account_id, uid).await? {
         return Err(ApiError::bad("Agent already exists in this account"));
@@ -1608,6 +1698,7 @@ async fn agents_bulk_create(
     }
     let mut invites = Vec::new();
     for email in emails.iter().filter(|e| e.contains('@')) {
+        validate_saml_invitation(&mut tx, account_id, user.id, email).await?;
         let name = email.split('@').next().unwrap_or("agent");
         let (uid, invite_tok) = find_or_create_user(&mut tx, email, name).await?;
         if !account_user_exists(&mut tx, account_id, uid).await? {
@@ -1644,17 +1735,97 @@ fn spawn_agent_invite(frontend_url: &str, email: String, token: String) {
     });
 }
 
+/// Blocks inviting a multi-account SAML user (or inviting into a SAML account) unless the target account
+/// uses SAML, the inviter administers every existing account of that user, and all IdP settings match (#16880).
+async fn validate_saml_invitation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    inviter_id: i64,
+    email: &str,
+) -> Result<(), ApiError> {
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id::bigint, COALESCE(provider, 'email') FROM users WHERE lower(email) = $1 LIMIT 1",
+    )
+    .bind(email)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((uid, provider)) = existing else {
+        return Ok(());
+    };
+    let target_saml: Option<(Option<String>, String, String)> = sqlx::query_as(
+        "SELECT idp_entity_id, sso_url, certificate
+         FROM account_saml_settings
+         WHERE account_id = $1 AND COALESCE(sso_url, '') <> '' AND COALESCE(certificate, '') <> ''
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if target_saml.is_none() && provider != "saml" {
+        return Ok(());
+    }
+    let other_accounts: Vec<i64> = sqlx::query_scalar(
+        "SELECT account_id::bigint FROM account_users WHERE user_id = $1 AND account_id <> $2",
+    )
+    .bind(uid)
+    .bind(account_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if other_accounts.is_empty() {
+        return Ok(());
+    }
+    let Some((t_idp, t_sso, t_cert)) = target_saml else {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Users signing in with SAML for another account cannot be added to a non-SAML account"
+                .into(),
+        ));
+    };
+    let admin_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT account_id) FROM account_users
+         WHERE user_id = $1 AND role = 1 AND account_id = ANY($2)",
+    )
+    .bind(inviter_id)
+    .bind(&other_accounts)
+    .fetch_one(&mut **tx)
+    .await?;
+    if admin_count as usize != other_accounts.len() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Multi-account SAML invitations require administrator access in all user accounts"
+                .into(),
+        ));
+    }
+    let matching_saml_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT account_id) FROM account_saml_settings
+         WHERE account_id = ANY($1)
+           AND sso_url = $2 AND certificate = $3 AND idp_entity_id IS NOT DISTINCT FROM $4",
+    )
+    .bind(&other_accounts)
+    .bind(&t_sso)
+    .bind(&t_cert)
+    .bind(&t_idp)
+    .fetch_one(&mut **tx)
+    .await?;
+    if matching_saml_count as usize != other_accounts.len() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "SAML identity provider must match all existing accounts for this user".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn find_or_create_user(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     email: &str,
     name: &str,
 ) -> Result<(i64, Option<String>), ApiError> {
-    let existing: Option<i64> = sqlx::query_scalar(
-        "SELECT id::bigint FROM users WHERE lower(email) = $1 AND provider = 'email'",
-    )
-    .bind(email)
-    .fetch_optional(&mut **tx)
-    .await?;
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id::bigint FROM users WHERE lower(email) = $1 LIMIT 1")
+            .bind(email)
+            .fetch_optional(&mut **tx)
+            .await?;
     if let Some(u) = existing {
         return Ok((u, None));
     }

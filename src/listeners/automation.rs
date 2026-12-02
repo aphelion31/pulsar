@@ -1342,6 +1342,7 @@ mod tests {
             cached_label_list: Some("support, billing".into()),
             sla_policy_id: None,
             last_message_at: None,
+            assignee_agent_bot_id: None,
         }
     }
 

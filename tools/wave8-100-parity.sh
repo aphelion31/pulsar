@@ -102,7 +102,7 @@ aid = created["account"]["id"]
 uid = created["user"]["id"]
 sa_hdr = {"access-token": hdrs["access-token"], "client": hdrs["client"], "uid": hdrs["uid"]}
 
-ep = "https://push.example.test/sub-wave8"
+ep = "https://fcm.googleapis.com/fcm/send/sub-wave8"
 st, _, _ = req("POST", "/api/v1/notification_subscriptions", {
     "notification_subscription": {
         "subscription_type": "browser_push",
