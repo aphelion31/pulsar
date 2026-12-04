@@ -1760,6 +1760,12 @@ async fn document_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, A
         _ => None,
     };
 
+    let metadata: Value = r.try_get("metadata")?;
+    let error_code = metadata
+        .get("error_code")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
     Ok(json!({
         "id": r.try_get::<i64, _>("id")?,
         "name": r.try_get::<Option<String>, _>("name")?,
@@ -1770,7 +1776,8 @@ async fn document_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, A
         "account_id": r.try_get::<i64, _>("account_id")?,
         "status": status_str,
         "sync_status": sync_str,
-        "metadata": r.try_get::<Value, _>("metadata")?,
+        "error_code": error_code,
+        "metadata": metadata,
         "responses_count": r.try_get::<i64, _>("responses_count")?,
         "last_synced_at": r.try_get::<Option<i64>, _>("last_synced_at")?,
         "created_at": r.try_get::<i64, _>("created_at")?,

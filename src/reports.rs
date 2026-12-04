@@ -130,6 +130,24 @@ fn group_by_trunc(group_by: Option<&str>) -> &'static str {
     }
 }
 
+fn parse_tz_offset_secs(val: Option<&Value>) -> f64 {
+    let hours = match val {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    match hours {
+        Some(h) if h.is_finite() && (-14.0..=14.0).contains(&h) => (h * 3600.0).round(),
+        _ => 0.0,
+    }
+}
+
+fn tz_bucket_expr(trunc: &str, col: &str, tz_param: &str) -> String {
+    format!(
+        "EXTRACT(EPOCH FROM (date_trunc('{trunc}', {col} + make_interval(secs => {tz_param}::double precision)) - make_interval(secs => {tz_param}::double precision)))::bigint"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // GET /reports?metric=...&type=account|agent|inbox|label|team&id=...
 // ---------------------------------------------------------------------------
@@ -146,43 +164,58 @@ async fn reports_index(
     let dim_type = params.r#type.as_deref().unwrap_or("account");
     let dim_id = parse_num_param(params.id.as_deref());
     let trunc = group_by_trunc(params.group_by.as_deref());
+    let tz_secs = parse_tz_offset_secs(params.timezone_offset.as_ref());
 
     let series = match metric {
         "conversations_count" => {
             query_conversations_timeseries(
-                &st.db, account_id, dim_type, dim_id, since, until, trunc,
+                &st.db, account_id, dim_type, dim_id, since, until, trunc, tz_secs,
             )
             .await?
         }
         "incoming_messages_count" => {
-            query_messages_timeseries(&st.db, account_id, 0, dim_type, dim_id, since, until, trunc)
-                .await?
+            query_messages_timeseries(
+                &st.db, account_id, 0, dim_type, dim_id, since, until, trunc, tz_secs,
+            )
+            .await?
         }
         "outgoing_messages_count" => {
-            query_messages_timeseries(&st.db, account_id, 1, dim_type, dim_id, since, until, trunc)
-                .await?
+            query_messages_timeseries(
+                &st.db, account_id, 1, dim_type, dim_id, since, until, trunc, tz_secs,
+            )
+            .await?
         }
         "avg_first_response_time" => {
             query_avg_first_response_timeseries(
-                &st.db, account_id, dim_type, dim_id, since, until, trunc,
+                &st.db, account_id, dim_type, dim_id, since, until, trunc, tz_secs,
             )
             .await?
         }
         "avg_resolution_time" => {
             query_avg_resolution_timeseries(
-                &st.db, account_id, dim_type, dim_id, since, until, trunc,
+                &st.db, account_id, dim_type, dim_id, since, until, trunc, tz_secs,
             )
             .await?
         }
         "resolutions_count" => {
-            query_resolutions_count_timeseries(
-                &st.db, account_id, dim_type, dim_id, since, until, trunc,
+            query_reporting_events_timeseries(
+                &st.db,
+                account_id,
+                "conversation_resolved",
+                dim_type,
+                dim_id,
+                since,
+                until,
+                trunc,
+                tz_secs,
             )
             .await?
         }
         "reply_time" => {
-            query_reply_time_timeseries(&st.db, account_id, dim_type, dim_id, since, until, trunc)
-                .await?
+            query_reply_time_timeseries(
+                &st.db, account_id, dim_type, dim_id, since, until, trunc, tz_secs,
+            )
+            .await?
         }
         "bot_resolutions_count" => {
             query_reporting_events_timeseries(
@@ -194,6 +227,7 @@ async fn reports_index(
                 since,
                 until,
                 trunc,
+                tz_secs,
             )
             .await?
         }
@@ -207,6 +241,7 @@ async fn reports_index(
                 since,
                 until,
                 trunc,
+                tz_secs,
             )
             .await?
         }
@@ -216,6 +251,7 @@ async fn reports_index(
     Ok(Json(Value::Array(series)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_conversations_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -224,11 +260,13 @@ async fn query_conversations_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
+    let ts_expr = tz_bucket_expr(trunc, "c.created_at", "$6");
     let sql = format!(
         r#"
         SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', c.created_at))::bigint AS ts,
+            {ts_expr} AS ts,
             COUNT(c.id)::bigint AS count
         FROM conversations c
         WHERE c.account_id = $1
@@ -261,6 +299,7 @@ async fn query_conversations_timeseries(
         .bind(until)
         .bind(dim_type)
         .bind(dim_id)
+        .bind(tz_secs)
         .fetch_all(db)
         .await?;
 
@@ -274,6 +313,7 @@ async fn query_conversations_timeseries(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_messages_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -283,11 +323,13 @@ async fn query_messages_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
+    let ts_expr = tz_bucket_expr(trunc, "m.created_at", "$7");
     let sql = format!(
         r#"
         SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', m.created_at))::bigint AS ts,
+            {ts_expr} AS ts,
             COUNT(m.id)::bigint AS count
         FROM messages m
         JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id
@@ -323,6 +365,7 @@ async fn query_messages_timeseries(
         .bind(until)
         .bind(dim_type)
         .bind(dim_id)
+        .bind(tz_secs)
         .fetch_all(db)
         .await?;
 
@@ -336,6 +379,7 @@ async fn query_messages_timeseries(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_avg_first_response_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -344,11 +388,13 @@ async fn query_avg_first_response_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
+    let ts_expr = tz_bucket_expr(trunc, "c.created_at", "$6");
     let sql = format!(
         r#"
         SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', c.created_at))::bigint AS ts,
+            {ts_expr} AS ts,
             COALESCE(AVG(EXTRACT(EPOCH FROM (c.first_reply_created_at - c.created_at))), 0)::double precision AS avg_sec,
             COUNT(c.id)::bigint AS count
         FROM conversations c
@@ -384,6 +430,7 @@ async fn query_avg_first_response_timeseries(
         .bind(until)
         .bind(dim_type)
         .bind(dim_id)
+        .bind(tz_secs)
         .fetch_all(db)
         .await?;
 
@@ -398,6 +445,7 @@ async fn query_avg_first_response_timeseries(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_avg_resolution_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -406,11 +454,13 @@ async fn query_avg_resolution_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
+    let ts_expr = tz_bucket_expr(trunc, "c.status_changed_at", "$6");
     let sql = format!(
         r#"
         SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', c.status_changed_at))::bigint AS ts,
+            {ts_expr} AS ts,
             COALESCE(AVG(EXTRACT(EPOCH FROM (c.status_changed_at - c.created_at))), 0)::double precision AS avg_sec,
             COUNT(c.id)::bigint AS count
         FROM conversations c
@@ -447,6 +497,7 @@ async fn query_avg_resolution_timeseries(
         .bind(until)
         .bind(dim_type)
         .bind(dim_id)
+        .bind(tz_secs)
         .fetch_all(db)
         .await?;
 
@@ -461,66 +512,7 @@ async fn query_avg_resolution_timeseries(
         .collect())
 }
 
-async fn query_resolutions_count_timeseries(
-    db: &PgPool,
-    account_id: i64,
-    dim_type: &str,
-    dim_id: Option<i64>,
-    since: Option<NaiveDateTime>,
-    until: Option<NaiveDateTime>,
-    trunc: &str,
-) -> Result<Vec<Value>, ApiError> {
-    let sql = format!(
-        r#"
-        SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', c.status_changed_at))::bigint AS ts,
-            COUNT(c.id)::bigint AS count
-        FROM conversations c
-        WHERE c.account_id = $1
-          AND c.status = 1
-          AND c.status_changed_at IS NOT NULL
-          AND ($2::timestamp IS NULL OR c.status_changed_at >= $2)
-          AND ($3::timestamp IS NULL OR c.status_changed_at <= $3)
-          AND (
-            CASE $4
-                WHEN 'agent' THEN c.assignee_id = $5
-                WHEN 'inbox' THEN c.inbox_id = $5
-                WHEN 'team'  THEN c.team_id = $5
-                WHEN 'label' THEN EXISTS (
-                    SELECT 1 FROM taggings tg
-                    JOIN tags t ON t.id = tg.tag_id
-                    JOIN labels l ON l.title = t.name AND l.account_id = c.account_id
-                    WHERE tg.taggable_type = 'Conversation'
-                      AND tg.taggable_id = c.id
-                      AND tg.context = 'labels'
-                      AND l.id = $5
-                )
-                ELSE TRUE
-            END
-          )
-        GROUP BY 1
-        ORDER BY 1 ASC
-        "#
-    );
-    let rows = sqlx::query(&sql)
-        .bind(account_id)
-        .bind(since)
-        .bind(until)
-        .bind(dim_type)
-        .bind(dim_id)
-        .fetch_all(db)
-        .await?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let ts: i64 = r.get("ts");
-            let count: i64 = r.get("count");
-            json!({ "value": count, "timestamp": ts })
-        })
-        .collect())
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn query_reply_time_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -529,9 +521,13 @@ async fn query_reply_time_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
     // reply_time = first response time as per Chatwoot fallback when reporting_events absent
-    query_avg_first_response_timeseries(db, account_id, dim_type, dim_id, since, until, trunc).await
+    query_avg_first_response_timeseries(
+        db, account_id, dim_type, dim_id, since, until, trunc, tz_secs,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,6 +1352,7 @@ async fn summary_reports_label(
     reports_labels(State(st), user, Path(account_id), Query(params)).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_reporting_events_timeseries(
     db: &PgPool,
     account_id: i64,
@@ -1365,12 +1362,19 @@ async fn query_reporting_events_timeseries(
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
     trunc: &str,
+    tz_secs: f64,
 ) -> Result<Vec<Value>, ApiError> {
+    let ts_expr = tz_bucket_expr(trunc, "r.created_at", "$7");
+    let count_expr = if event_name == "conversation_resolved" {
+        "COUNT(r.id)"
+    } else {
+        "COUNT(DISTINCT r.conversation_id)"
+    };
     let sql = format!(
         r#"
         SELECT
-            EXTRACT(EPOCH FROM date_trunc('{trunc}', r.created_at))::bigint AS ts,
-            COUNT(DISTINCT r.conversation_id)::bigint AS count
+            {ts_expr} AS ts,
+            {count_expr}::bigint AS count
         FROM reporting_events r
         LEFT JOIN conversations c ON c.id = r.conversation_id AND c.account_id = r.account_id
         WHERE r.account_id = $1
@@ -1405,6 +1409,7 @@ async fn query_reporting_events_timeseries(
         .bind(until)
         .bind(dim_type)
         .bind(dim_id)
+        .bind(tz_secs)
         .fetch_all(db)
         .await?;
 
@@ -1575,14 +1580,14 @@ fn conv_status_label(status: i32) -> &'static str {
     }
 }
 
-fn drilldown_bounds(params: &ReportParams) -> (Option<NaiveDateTime>, Option<NaiveDateTime>) {
+fn drilldown_bounds(params: &ReportParams) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, bool) {
     let since = parse_ts(params.since.as_deref());
     let until = parse_ts(params.r#until.as_deref());
     let Some(bts) = parse_num_param(params.bucket_timestamp.as_deref()) else {
-        return (since, until);
+        return (since, until, false);
     };
     let Some(b_start) = DateTime::from_timestamp(bts, 0) else {
-        return (since, until);
+        return (since, until, false);
     };
     let b_end = match params.group_by.as_deref().unwrap_or("day") {
         "hour" => b_start + chrono::Duration::hours(1),
@@ -1599,11 +1604,13 @@ fn drilldown_bounds(params: &ReportParams) -> (Option<NaiveDateTime>, Option<Nai
         Some(s) => s.max(b_start.naive_utc()),
         None => b_start.naive_utc(),
     };
-    let end = match until {
-        Some(u) => u.min(b_end.naive_utc()),
-        None => b_end.naive_utc(),
+    let b_end_naive = b_end.naive_utc();
+    // Bucket drilldowns cover [bucket_start, bucket_end) so the next hour/day is excluded.
+    let (end, exclusive_end) = match until {
+        Some(u) if u < b_end_naive => (Some(u), false),
+        _ => (Some(b_end_naive), true),
     };
-    (Some(start), Some(end))
+    (Some(start), end, exclusive_end)
 }
 
 fn dim_predicate_conv(dim_type_idx: &str, id_idx: &str) -> String {
@@ -1618,6 +1625,26 @@ fn dim_predicate_conv(dim_type_idx: &str, id_idx: &str) -> String {
                 JOIN labels l ON l.title = t.name AND l.account_id = c.account_id
                 WHERE tg.taggable_type = 'Conversation'
                   AND tg.taggable_id = c.id
+                  AND tg.context = 'labels'
+                  AND l.id = {id_idx}
+            )
+            ELSE TRUE
+         END"
+    )
+}
+
+fn dim_predicate_reporting_event(dim_type_idx: &str, id_idx: &str) -> String {
+    format!(
+        "CASE {dim_type_idx}
+            WHEN 'agent' THEN COALESCE(re.user_id, c.assignee_id) = {id_idx}
+            WHEN 'inbox' THEN COALESCE(re.inbox_id, c.inbox_id) = {id_idx}
+            WHEN 'team' THEN c.team_id = {id_idx}
+            WHEN 'label' THEN EXISTS (
+                SELECT 1 FROM taggings tg
+                JOIN tags t ON t.id = tg.tag_id
+                JOIN labels l ON l.title = t.name AND l.account_id = re.account_id
+                WHERE tg.taggable_type = 'Conversation'
+                  AND tg.taggable_id = re.conversation_id
                   AND tg.context = 'labels'
                   AND l.id = {id_idx}
             )
@@ -1666,7 +1693,8 @@ async fn reports_drilldown(
         .metric
         .clone()
         .unwrap_or_else(|| "conversations_count".into());
-    let (since, until) = drilldown_bounds(&params);
+    let (since, until, exclusive_end) = drilldown_bounds(&params);
+    let end_op = if exclusive_end { "<" } else { "<=" };
     let dim_type = params.r#type.as_deref().unwrap_or("account");
     let dim_id = parse_num_param(params.id.as_deref());
     let page = parse_num_param(params.page.as_deref()).unwrap_or(1).max(1);
@@ -1675,6 +1703,7 @@ async fn reports_drilldown(
         .clamp(1, 100);
     let offset = (page - 1) * per_page;
     let dim_sql = dim_predicate_conv("$4", "$5");
+    let re_dim_sql = dim_predicate_reporting_event("$4", "$5");
 
     let (record_type, total_count, conversation_count, payload): (&str, i64, i64, Vec<Value>) =
         match metric.as_str() {
@@ -1684,7 +1713,7 @@ async fn reports_drilldown(
                      FROM conversations c
                      WHERE c.account_id = $1
                        AND ($2::timestamp IS NULL OR c.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR c.created_at <= $3)
+                       AND ($3::timestamp IS NULL OR c.created_at {end_op} $3)
                        AND ({dim_sql})"
                 ))
                 .bind(account_id)
@@ -1707,7 +1736,7 @@ async fn reports_drilldown(
                      LEFT JOIN users u ON u.id = c.assignee_id
                      WHERE c.account_id = $1
                        AND ($2::timestamp IS NULL OR c.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR c.created_at <= $3)
+                       AND ($3::timestamp IS NULL OR c.created_at {end_op} $3)
                        AND ({dim_sql})
                      ORDER BY c.created_at DESC, c.id DESC
                      LIMIT $6 OFFSET $7"
@@ -1751,7 +1780,7 @@ async fn reports_drilldown(
                      WHERE m.account_id = $1
                        AND m.message_type = $6
                        AND ($2::timestamp IS NULL OR m.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR m.created_at <= $3)
+                       AND ($3::timestamp IS NULL OR m.created_at {end_op} $3)
                        AND ({dim_sql})"
                 ))
                 .bind(account_id)
@@ -1781,7 +1810,7 @@ async fn reports_drilldown(
                      WHERE m.account_id = $1
                        AND m.message_type = $6
                        AND ($2::timestamp IS NULL OR m.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR m.created_at <= $3)
+                       AND ($3::timestamp IS NULL OR m.created_at {end_op} $3)
                        AND ({dim_sql})
                      ORDER BY m.created_at DESC, m.id DESC
                      LIMIT $7 OFFSET $8"
@@ -1839,8 +1868,8 @@ async fn reports_drilldown(
                      WHERE re.account_id = $1
                        AND re.name = $6
                        AND ($2::timestamp IS NULL OR re.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR re.created_at <= $3)
-                       AND ({dim_sql})"
+                       AND ($3::timestamp IS NULL OR re.created_at {end_op} $3)
+                       AND ({re_dim_sql})"
                 ))
                 .bind(account_id)
                 .bind(since)
@@ -1874,8 +1903,8 @@ async fn reports_drilldown(
                      WHERE re.account_id = $1
                        AND re.name = $6
                        AND ($2::timestamp IS NULL OR re.created_at >= $2)
-                       AND ($3::timestamp IS NULL OR re.created_at <= $3)
-                       AND ({dim_sql})
+                       AND ($3::timestamp IS NULL OR re.created_at {end_op} $3)
+                       AND ({re_dim_sql})
                      ORDER BY re.created_at DESC, re.id DESC
                      LIMIT $7 OFFSET $8"
                 ))
@@ -2293,4 +2322,60 @@ async fn year_in_review_show(
         .execute(&st.db)
         .await?;
     Ok(Json(data))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tz_offset_secs_accepts_numbers_and_strings_within_valid_range() {
+        assert_eq!(parse_tz_offset_secs(Some(&json!(5.5))), 19800.0);
+        assert_eq!(parse_tz_offset_secs(Some(&json!("-4"))), -14400.0);
+        assert_eq!(parse_tz_offset_secs(Some(&json!(0))), 0.0);
+        assert_eq!(parse_tz_offset_secs(Some(&json!(25))), 0.0);
+        assert_eq!(parse_tz_offset_secs(Some(&json!("invalid"))), 0.0);
+        assert_eq!(parse_tz_offset_secs(None), 0.0);
+    }
+
+    #[test]
+    fn drilldown_bounds_uses_half_open_end_for_buckets() {
+        let bucket_start = 1_779_251_400i64; // 2026-05-20 04:30:00 UTC
+        let params = ReportParams {
+            group_by: Some("hour".into()),
+            bucket_timestamp: Some(bucket_start.to_string()),
+            since: Some((bucket_start - 3600).to_string()),
+            r#until: Some((bucket_start + 7200).to_string()),
+            ..Default::default()
+        };
+        let (since, until, exclusive_end) = drilldown_bounds(&params);
+        assert!(exclusive_end);
+        assert_eq!(
+            since.expect("since").and_utc().timestamp(),
+            bucket_start
+        );
+        assert_eq!(
+            until.expect("until").and_utc().timestamp(),
+            bucket_start + 3600
+        );
+
+        let tight_until = ReportParams {
+            r#until: Some((bucket_start + 1800).to_string()),
+            ..params
+        };
+        let (_, tight_end, tight_exclusive) = drilldown_bounds(&tight_until);
+        assert!(!tight_exclusive);
+        assert_eq!(
+            tight_end.expect("until").and_utc().timestamp(),
+            bucket_start + 1800
+        );
+
+        let no_bucket = ReportParams {
+            since: Some((bucket_start - 600).to_string()),
+            r#until: Some((bucket_start + 600).to_string()),
+            ..Default::default()
+        };
+        let (_, _, no_bucket_exclusive) = drilldown_bounds(&no_bucket);
+        assert!(!no_bucket_exclusive);
+    }
 }
