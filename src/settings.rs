@@ -407,19 +407,132 @@ async fn labels_destroy(
 
 // ---------- canned responses ----------
 
+const MAX_CANNED_FILES: usize = 15;
+
 #[derive(sqlx::FromRow)]
 struct Canned {
     id: i64,
     account_id: i64,
     short_code: Option<String>,
     content: Option<String>,
+    created_at: NaiveDateTime,
+    updated_at: NaiveDateTime,
 }
 impl Canned {
-    fn json(&self) -> Value {
-        json!({ "id": self.id, "account_id": self.account_id, "short_code": self.short_code, "content": self.content })
+    fn json_with_files(&self, files: Vec<Value>) -> Value {
+        json!({
+            "id": self.id,
+            "account_id": self.account_id,
+            "short_code": self.short_code,
+            "content": self.content,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "files": files,
+        })
     }
 }
-const CANNED_COLS: &str = "id::bigint AS id, account_id::bigint AS account_id, short_code, content";
+const CANNED_COLS: &str =
+    "id::bigint AS id, account_id::bigint AS account_id, short_code, content, created_at, updated_at";
+
+async fn canned_files_batch(
+    db: &sqlx::PgPool,
+    ids: &[i64],
+) -> HashMap<i64, Vec<Value>> {
+    let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
+    if ids.is_empty() {
+        return out;
+    }
+    let rows: Vec<(i64, i64, String, Option<String>, i64)> = sqlx::query_as(
+        "SELECT asa.record_id::bigint, b.id::bigint, b.filename, b.content_type, b.byte_size
+         FROM active_storage_attachments asa
+         JOIN active_storage_blobs b ON b.id = asa.blob_id
+         WHERE asa.record_type = 'CannedResponse' AND asa.name = 'files' AND asa.record_id = ANY($1)
+         ORDER BY asa.record_id, asa.id",
+    )
+    .bind(ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("canned files batch: {e}");
+        vec![]
+    });
+    for (record_id, blob_id, filename, content_type, byte_size) in rows {
+        out.entry(record_id).or_default().push(json!({
+            "signed_id": crate::storage::signed_id(blob_id),
+            "filename": filename,
+            "content_type": content_type,
+            "byte_size": byte_size,
+            "file_url": crate::storage::blob_url(blob_id, &filename),
+        }));
+    }
+    out
+}
+
+/// Parses and validates `files` signed IDs (#16840): absent -> `Ok(None)` (leave unchanged on update).
+async fn parse_canned_files(
+    db: &sqlx::PgPool,
+    account_id: i64,
+    body: &Value,
+) -> Result<Option<Vec<i64>>, ApiError> {
+    let raw = body
+        .get("files")
+        .or_else(|| body.get("canned_response").and_then(|v| v.get("files")));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let Some(arr) = val.as_array() else {
+        return Err(ApiError::bad("Attachment is invalid"));
+    };
+    let mut seen = HashSet::new();
+    let mut signed_ids = Vec::new();
+    for item in arr {
+        let Some(sid) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ApiError::bad("Attachment is invalid"));
+        };
+        if seen.insert(sid.to_string()) {
+            signed_ids.push(sid.to_string());
+        }
+    }
+    let mut blob_ids = Vec::with_capacity(signed_ids.len());
+    for sid in signed_ids.iter().take(MAX_CANNED_FILES + 1) {
+        let Some((blob_id, _, _)) =
+            crate::storage::find_account_blob(db, account_id, sid).await?
+        else {
+            return Err(ApiError::bad("Attachment is invalid"));
+        };
+        blob_ids.push(blob_id);
+    }
+    if blob_ids.len() > MAX_CANNED_FILES {
+        return Err(ApiError::bad("You can attach up to 15 files"));
+    }
+    Ok(Some(blob_ids))
+}
+
+async fn sync_canned_files(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    canned_id: i64,
+    blob_ids: &[i64],
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "DELETE FROM active_storage_attachments
+         WHERE record_type = 'CannedResponse' AND record_id = $1 AND name = 'files'",
+    )
+    .bind(canned_id)
+    .execute(&mut **tx)
+    .await?;
+    for blob_id in blob_ids {
+        sqlx::query(
+            "INSERT INTO active_storage_attachments (name, record_type, record_id, blob_id, created_at)
+             VALUES ('files', 'CannedResponse', $1, $2, now())
+             ON CONFLICT (record_type, record_id, name, blob_id) DO NOTHING",
+        )
+        .bind(canned_id)
+        .bind(*blob_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
 
 async fn canned_index(
     State(st): State<AppState>,
@@ -441,8 +554,12 @@ async fn canned_index(
     .bind(pat)
     .fetch_all(&st.db)
     .await?;
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut files_map = canned_files_batch(&st.db, &ids).await;
     Ok(Json(json!(
-        rows.iter().map(Canned::json).collect::<Vec<_>>()
+        rows.iter()
+            .map(|r| r.json_with_files(files_map.remove(&r.id).unwrap_or_default()))
+            .collect::<Vec<_>>()
     )))
 }
 
@@ -469,6 +586,7 @@ async fn canned_create(
     ) else {
         return Err(ApiError::bad("Short code and content can't be blank"));
     };
+    let blob_ids = parse_canned_files(&st.db, account_id, &b).await?;
     let taken: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM canned_responses WHERE account_id = $1 AND short_code = $2",
     )
@@ -479,15 +597,24 @@ async fn canned_create(
     if taken.is_some() {
         return Err(ApiError::bad("Short code has already been taken"));
     }
+    let mut tx = st.db.begin().await?;
     let c: Canned = sqlx::query_as(&format!(
         "INSERT INTO canned_responses (account_id, short_code, content, created_at, updated_at) VALUES ($1, $2, $3, now(), now()) RETURNING {CANNED_COLS}"
     ))
     .bind(account_id as i32)
     .bind(code)
     .bind(content)
-    .fetch_one(&st.db)
+    .fetch_one(&mut *tx)
     .await?;
-    Ok(Json(c.json()))
+    if let Some(ref bids) = blob_ids {
+        sync_canned_files(&mut tx, c.id, bids).await?;
+    }
+    tx.commit().await?;
+    let files = canned_files_batch(&st.db, &[c.id])
+        .await
+        .remove(&c.id)
+        .unwrap_or_default();
+    Ok(Json(c.json_with_files(files)))
 }
 
 async fn canned_update(
@@ -498,6 +625,21 @@ async fn canned_update(
 ) -> ApiResult {
     require_account(&st.db, &user, account_id).await?;
     let (code, content) = canned_fields(&b);
+    let blob_ids = parse_canned_files(&st.db, account_id, &b).await?;
+    if let Some(ref c_code) = code {
+        let taken: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM canned_responses WHERE account_id = $1 AND short_code = $2 AND id <> $3",
+        )
+        .bind(account_id as i32)
+        .bind(c_code)
+        .bind(id as i32)
+        .fetch_optional(&st.db)
+        .await?;
+        if taken.is_some() {
+            return Err(ApiError::bad("Short code has already been taken"));
+        }
+    }
+    let mut tx = st.db.begin().await?;
     let c: Canned = sqlx::query_as(&format!(
         "UPDATE canned_responses SET short_code = COALESCE($1, short_code), content = COALESCE($2, content), updated_at = now()
          WHERE id = $3 AND account_id = $4 RETURNING {CANNED_COLS}"
@@ -506,9 +648,18 @@ async fn canned_update(
     .bind(content)
     .bind(id as i32)
     .bind(account_id as i32)
-    .fetch_one(&st.db)
-    .await?;
-    Ok(Json(c.json()))
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if let Some(ref bids) = blob_ids {
+        sync_canned_files(&mut tx, c.id, bids).await?;
+    }
+    tx.commit().await?;
+    let files = canned_files_batch(&st.db, &[c.id])
+        .await
+        .remove(&c.id)
+        .unwrap_or_default();
+    Ok(Json(c.json_with_files(files)))
 }
 
 async fn canned_destroy(
@@ -519,14 +670,23 @@ async fn canned_destroy(
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
+    let mut tx = st.db.begin().await?;
     let n = sqlx::query("DELETE FROM canned_responses WHERE id = $1 AND account_id = $2")
         .bind(id as i32)
         .bind(account_id as i32)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?;
     if n.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
+    sqlx::query(
+        "DELETE FROM active_storage_attachments
+         WHERE record_type = 'CannedResponse' AND record_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(Json(json!({})))
 }
 

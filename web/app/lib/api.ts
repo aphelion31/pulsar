@@ -180,6 +180,13 @@ export type Inbox = {
 };
 export type Label = { id: number; title: string; description: string | null; color: string; show_on_sidebar: boolean | null };
 export type Team = { id: number; name: string; description: string | null };
-export type Canned = { id: number; short_code: string; content: string };
+export type CannedFile = {
+  signed_id: string;
+  filename: string;
+  content_type: string | null;
+  byte_size: number;
+  file_url: string;
+};
+export type Canned = { id: number; short_code: string; content: string; files?: CannedFile[] };
 
 export const acct = (id: string | number) => `/api/v1/accounts/${id}`;

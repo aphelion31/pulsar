@@ -501,6 +501,117 @@ async fn source_id(db: &PgPool, c: &Conv) -> (Option<String>, Option<bool>) {
         .unwrap_or((None, None))
 }
 
+/// Batch-preloaded payloads for a conversation message page (#16914, #16915).
+#[derive(Default)]
+pub(crate) struct PreloadedMessages {
+    pub messages: Vec<Value>,
+    pub contacts: HashMap<i64, Value>,
+    pub users: HashMap<i64, Value>,
+}
+
+/// Preloads attachments, errors, and unique senders once for a slice of messages (`Message.preload_payload`).
+pub(crate) async fn preload_message_payloads(
+    db: &PgPool,
+    c: &Conv,
+    rows: &[Msg],
+    include_account_users: bool,
+) -> PreloadedMessages {
+    if rows.is_empty() {
+        return PreloadedMessages::default();
+    }
+    let mut msg_ids: Vec<i64> = Vec::with_capacity(rows.len());
+    let mut contact_ids: Vec<i64> = Vec::new();
+    let mut user_ids: Vec<i64> = Vec::new();
+    for m in rows {
+        msg_ids.push(m.id);
+        match (m.sender_type.as_deref(), m.sender_id) {
+            (Some("Contact"), Some(id)) => contact_ids.push(id),
+            (Some("User"), Some(id)) => user_ids.push(id),
+            _ => {}
+        }
+    }
+    contact_ids.sort_unstable();
+    contact_ids.dedup();
+    user_ids.sort_unstable();
+    user_ids.dedup();
+
+    let (sid, _) = source_id(db, c).await;
+    let unread = unread_count(db, c).await;
+    let atts_map = crate::storage::attachments_json_batch(db, &msg_ids).await;
+    let errors_map: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
+        "SELECT message_id::bigint, external_error FROM pulsar_message_errors WHERE message_id = ANY($1)",
+    )
+    .bind(&msg_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect();
+
+    let contacts: HashMap<i64, Value> = if contact_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let thumbs = crate::storage::avatar_urls_batch(db, "Contact", &contact_ids).await;
+        sqlx::query_as::<_, ContactRow>(
+            "SELECT id::bigint, name, email, phone_number, identifier, additional_attributes, custom_attributes, blocked, contact_type,
+                    last_activity_at, created_at FROM contacts WHERE id = ANY($1)",
+        )
+        .bind(&contact_ids)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            let thumb = thumbs.get(&r.0).cloned().unwrap_or_default();
+            (r.0, contact_value(&r, thumb))
+        })
+        .collect()
+    };
+
+    let users: HashMap<i64, Value> = if user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let sql = if include_account_users {
+            "SELECT u.id::bigint, u.name, u.display_name, u.email, au.availability, au.auto_offline, au.role, u.confirmed_at
+             FROM users u LEFT JOIN account_users au ON au.user_id = u.id AND au.account_id = $2 WHERE u.id = ANY($1)"
+        } else {
+            "SELECT u.id::bigint, u.name, u.display_name, u.email, NULL::int AS availability, NULL::boolean AS auto_offline, NULL::int AS role, u.confirmed_at
+             FROM users u WHERE u.id = ANY($1) AND $2 = $2"
+        };
+        sqlx::query_as::<_, UserRow>(sql)
+            .bind(&user_ids)
+            .bind(c.account_id)
+            .fetch_all(db)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.0, user_value(&r, c.account_id)))
+            .collect()
+    };
+
+    let messages = rows
+        .iter()
+        .map(|m| {
+            let sender = match (m.sender_type.as_deref(), m.sender_id) {
+                (Some("User"), Some(uid)) => users.get(&uid).cloned().unwrap_or(Value::Null),
+                (Some("Contact"), Some(cid)) => {
+                    contacts.get(&cid).cloned().unwrap_or_else(|| json!({}))
+                }
+                _ => Value::Null,
+            };
+            let atts = atts_map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+            let err = errors_map.get(&m.id).map(String::as_str);
+            build_msg_value(m, c, sender, sid.as_deref(), unread, atts.to_vec(), err)
+        })
+        .collect();
+
+    PreloadedMessages {
+        messages,
+        contacts,
+        users,
+    }
+}
+
 /// Message#push_event_data (also used for the REST message payload, superset of _message.json.jbuilder).
 pub(crate) async fn msg_json(db: &PgPool, m: &Msg, c: &Conv) -> Value {
     let sender = match (m.sender_type.as_deref(), m.sender_id) {
@@ -910,6 +1021,7 @@ pub(crate) async fn insert_message(
         extra_add_attrs.insert("echo_id".into(), json!(e));
     }
     let add_attrs = Value::Object(extra_add_attrs);
+    resolve_in_reply_to(&st.db, c.id, message_type, &mut content_attributes).await?;
     // chatwoot#15743: a client retrying a send with the same echo_id gets the original message back
     // instead of a duplicate. The echo_id is kept in additional_attributes; the advisory lock makes
     // concurrent retries safe without a schema change.
@@ -2376,29 +2488,74 @@ async fn messages_index(
     Path((account_id, id)): Path<(i64, i64)>,
     Query(p): Query<HashMap<String, String>>,
 ) -> ApiResult {
+    const MESSAGE_ID_MAX: i64 = i32::MAX as i64;
     let au = require_account(&st.db, &user, account_id).await?;
     let c = load(&st.db, &au, id).await?;
-    let before = p.get("before").and_then(|v| v.parse::<i64>().ok());
+    let before = p
+        .get("before")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|b| *b <= MESSAGE_ID_MAX);
     let after = p.get("after").and_then(|v| v.parse::<i64>().ok());
-    let (cond, order, limit, cursor) = match (before, after) {
-        (Some(b), _) => ("AND m.id < $3", "DESC", 20, b),
-        (None, Some(a)) => ("AND m.id > $3", "ASC", 100, a),
-        _ => ("AND $3 = $3", "DESC", 20, 0),
+
+    let (mut rows, reversed): (Vec<Msg>, bool) = match (before, after) {
+        (Some(b), Some(a)) => (
+            sqlx::query_as(&format!(
+                "SELECT {MSG_COLS} FROM messages m
+                 WHERE m.conversation_id = $1 AND m.id > $2 AND m.id < $3
+                 ORDER BY m.created_at ASC, m.id ASC LIMIT 100"
+            ))
+            .bind(c.id)
+            .bind(a)
+            .bind(b)
+            .fetch_all(&st.db)
+            .await?,
+            false,
+        ),
+        (Some(b), None) => (
+            sqlx::query_as(&format!(
+                "SELECT {MSG_COLS} FROM messages m
+                 WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.id < $3
+                 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
+            ))
+            .bind(c.id)
+            .bind(c.account_id)
+            .bind(b)
+            .fetch_all(&st.db)
+            .await?,
+            true,
+        ),
+        (None, Some(a)) => (
+            sqlx::query_as(&format!(
+                "SELECT {MSG_COLS} FROM messages m
+                 WHERE m.conversation_id = $1 AND m.id > $2
+                 ORDER BY m.created_at ASC, m.id ASC LIMIT 100"
+            ))
+            .bind(c.id)
+            .bind(a)
+            .fetch_all(&st.db)
+            .await?,
+            false,
+        ),
+        (None, None) => (
+            sqlx::query_as(&format!(
+                "SELECT {MSG_COLS} FROM messages m
+                 WHERE m.conversation_id = $1 AND m.account_id = $2
+                 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
+            ))
+            .bind(c.id)
+            .bind(c.account_id)
+            .fetch_all(&st.db)
+            .await?,
+            true,
+        ),
     };
-    let mut rows: Vec<Msg> = sqlx::query_as(&format!(
-        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 {cond} ORDER BY m.id {order} LIMIT {limit}"
-    ))
-    .bind(c.id)
-    .bind(c.account_id)
-    .bind(cursor)
-    .fetch_all(&st.db)
-    .await?;
-    if order == "DESC" {
+    if reversed {
         rows.reverse();
     }
-    let mut payload = Vec::with_capacity(rows.len());
-    for m in &rows {
-        let mut j = msg_json(&st.db, m, &c).await;
+
+    let preloaded = preload_message_payloads(&st.db, &c, &rows, true).await;
+    let mut payload = Vec::with_capacity(preloaded.messages.len());
+    for mut j in preloaded.messages {
         // msg_json is the push_event_data superset (cable events need it). messages/index.json.jbuilder
         // omits these, and they roughly doubled the body; drop them to match Chatwoot 4.19.1.
         if let Some(o) = j.as_object_mut() {
@@ -2420,13 +2577,26 @@ async fn messages_index(
         }
         payload.push(j);
     }
+
+    let contact = match c.contact_id {
+        Some(cid) => match preloaded.contacts.get(&cid) {
+            Some(cached) => cached.clone(),
+            None => contact_json(&st.db, Some(cid)).await,
+        },
+        None => json!({}),
+    };
     let mut meta = json!({
-        "labels": c.labels(), "additional_attributes": c.additional_attributes.clone().unwrap_or(json!({})),
-        "contact": contact_json(&st.db, c.contact_id).await,
-        "agent_last_seen_at": c.agent_last_seen_at, "assignee_last_seen_at": c.assignee_last_seen_at,
+        "labels": c.labels(),
+        "additional_attributes": c.additional_attributes.clone().unwrap_or(json!({})),
+        "contact": contact,
+        "agent_last_seen_at": c.agent_last_seen_at,
+        "assignee_last_seen_at": c.assignee_last_seen_at,
     });
     if let Some(a) = c.assignee_id {
-        meta["assignee"] = user_json(&st.db, account_id, a).await;
+        meta["assignee"] = match preloaded.users.get(&a) {
+            Some(cached) => cached.clone(),
+            None => user_json(&st.db, account_id, a).await,
+        };
     }
     Ok(Json(json!({ "meta": meta, "payload": payload })))
 }
@@ -2523,7 +2693,6 @@ async fn messages_create(
         .filter(|v| v.is_object())
         .cloned()
         .unwrap_or(json!({}));
-    resolve_in_reply_to(&st.db, c.id, &mut attrs).await?;
     // API channels pass the external id so later replies can reference it (Chatwoot permits source_id here).
     // Client-sent carrier keys are dropped first, so only the top-level source_id is honored.
     if let Some(o) = attrs.as_object_mut() {
@@ -2568,31 +2737,61 @@ async fn messages_create(
     Ok(Json(data))
 }
 
-/// Chatwoot #10859 (Messages::InReplyToMessageBuilder): `in_reply_to` (message id) or
-/// `in_reply_to_external_id` (source_id) is looked up in the same conversation and both keys are set from
-/// the found message, or cleared when nothing matches.
-async fn resolve_in_reply_to(db: &PgPool, conv_id: i64, attrs: &mut Value) -> Result<(), ApiError> {
+fn resolved_in_reply_to(
+    is_incoming: bool,
+    found: Option<(i64, Option<String>)>,
+    incoming_ext: Option<String>,
+) -> (Option<i64>, Option<String>) {
+    let reply_id = found.as_ref().map(|(id, _)| *id);
+    // Chatwoot #16851: incoming messages keep the provider's external id when the quoted message
+    // lives in another conversation; outgoing messages drop it so senders do not forward stale context.
+    let reply_ext = if is_incoming {
+        found.and_then(|(_, sid)| sid).or(incoming_ext)
+    } else {
+        found.and_then(|(_, sid)| sid)
+    };
+    (reply_id, reply_ext)
+}
+
+/// Chatwoot #10859 & #16851 (Messages::InReplyToMessageBuilder): `in_reply_to` (message id) or
+/// `in_reply_to_external_id` (source_id) is looked up in the same conversation and resolved per direction.
+pub(crate) async fn resolve_in_reply_to(
+    db: &PgPool,
+    conv_id: i64,
+    message_type: i32,
+    attrs: &mut Value,
+) -> Result<(), ApiError> {
     let id = attrs
         .get("in_reply_to")
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
     let ext = attrs
         .get("in_reply_to_external_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_string)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .filter(|s| !s.is_empty());
     if id.is_none() && ext.is_none() {
         return Ok(());
     }
     let found: Option<(i64, Option<String>)> = match id {
-        Some(id) => sqlx::query_as("SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND id = $2").bind(conv_id).bind(id),
-        None => sqlx::query_as("SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND source_id = $2 ORDER BY id LIMIT 1")
-            .bind(conv_id)
-            .bind(ext.clone().unwrap_or_default()),
+        Some(id) => sqlx::query_as(
+            "SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND id = $2",
+        )
+        .bind(conv_id)
+        .bind(id),
+        None => sqlx::query_as(
+            "SELECT id::bigint, source_id FROM messages WHERE conversation_id = $1 AND source_id = $2 ORDER BY id LIMIT 1",
+        )
+        .bind(conv_id)
+        .bind(ext.clone().unwrap_or_default()),
     }
     .fetch_optional(db)
     .await?;
-    attrs["in_reply_to"] = json!(found.as_ref().map(|f| f.0));
-    attrs["in_reply_to_external_id"] = json!(found.and_then(|f| f.1));
+    let (reply_id, reply_ext) = resolved_in_reply_to(message_type == 0, found, ext);
+    attrs["in_reply_to"] = json!(reply_id);
+    attrs["in_reply_to_external_id"] = json!(reply_ext);
     Ok(())
 }
 
@@ -3499,6 +3698,26 @@ mod tests {
         assert!(parse_message_type(Some(&json!(1))).is_err());
         assert!(parse_message_type(Some(&json!("unknown"))).is_err());
         assert!(parse_message_type(Some(&json!(true))).is_err());
+    }
+
+    #[test]
+    fn in_reply_to_external_id_incoming_vs_outgoing() {
+        assert_eq!(
+            resolved_in_reply_to(true, None, Some("wamid.OLD".into())),
+            (None, Some("wamid.OLD".into()))
+        );
+        assert_eq!(
+            resolved_in_reply_to(false, None, Some("wamid.OLD".into())),
+            (None, None)
+        );
+        assert_eq!(
+            resolved_in_reply_to(true, Some((42, Some("wamid.SAME".into()))), Some("wamid.SAME".into())),
+            (Some(42), Some("wamid.SAME".into()))
+        );
+        assert_eq!(
+            resolved_in_reply_to(false, Some((42, Some("wamid.SAME".into()))), None),
+            (Some(42), Some("wamid.SAME".into()))
+        );
     }
 }
 

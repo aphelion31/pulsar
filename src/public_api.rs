@@ -169,12 +169,21 @@ async fn message_index(
         .get("before")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(i64::MAX);
-    let rows: Vec<Msg> = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.id < $3 ORDER BY m.id DESC LIMIT 20"))
-        .bind(c.id as i32).bind(c.account_id as i32).bind(before).fetch_all(&st.db).await?;
-    let mut result = Vec::new();
-    for m in rows.iter().rev() {
-        result.push(public_message(&st, &c, m).await);
-    }
+    let mut rows: Vec<Msg> = sqlx::query_as(&format!(
+        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.id < $3 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
+    ))
+    .bind(c.id as i32)
+    .bind(c.account_id as i32)
+    .bind(before)
+    .fetch_all(&st.db)
+    .await?;
+    rows.reverse();
+    let preloaded = crate::conversations::preload_message_payloads(&st.db, &c, &rows, false).await;
+    let result: Vec<Value> = preloaded
+        .messages
+        .into_iter()
+        .map(|v| shape_public_message(&v))
+        .collect();
     Ok(Json(json!(result)))
 }
 async fn message_create(
@@ -246,8 +255,7 @@ async fn scoped_conv(
         .bind(inbox_id as i32).bind(account_id as i32).bind(ci).bind(display_id as i32).fetch_one(&st.db).await?)
 }
 
-async fn public_message(st: &AppState, c: &Conv, m: &Msg) -> Value {
-    let v = msg_json(&st.db, m, c).await;
+fn shape_public_message(v: &Value) -> Value {
     let mut out = json!({"id":v["id"],"content":v["content"],"message_type":v["message_type"],"content_type":v["content_type"],"content_attributes":v["content_attributes"],"created_at":v["created_at"],"conversation_id":v["conversation_id"]});
     for key in ["sender", "attachments"] {
         if let Some(value) = v.get(key) {
@@ -255,6 +263,11 @@ async fn public_message(st: &AppState, c: &Conv, m: &Msg) -> Value {
         }
     }
     out
+}
+
+async fn public_message(st: &AppState, c: &Conv, m: &Msg) -> Value {
+    let v = msg_json(&st.db, m, c).await;
+    shape_public_message(&v)
 }
 
 async fn public_conv(st: &AppState, c: &Conv) -> Result<Value, ApiError> {
