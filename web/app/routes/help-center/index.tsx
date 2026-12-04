@@ -12,6 +12,9 @@ type LocaleInfo = {
   draft?: boolean;
 };
 
+type FooterLink = { label: string; url: string };
+type FooterColumn = { name?: string | null; links: FooterLink[] };
+
 type Portal = {
   id: number;
   name: string;
@@ -28,6 +31,8 @@ type Portal = {
     layout?: string;
     disable_search_indexing?: boolean;
     social_profiles?: Record<string, string>;
+    footer_text?: string | null;
+    footer_columns?: FooterColumn[];
   };
   meta?: {
     all_articles_count?: number;
@@ -103,6 +108,8 @@ export default function HelpCenterDashboard() {
   const [editColor, setEditColor] = useState("#3B7AF5");
   const [editLayout, setEditLayout] = useState("documentation");
   const [editNoIndex, setEditNoIndex] = useState(false);
+  const [editFooterText, setEditFooterText] = useState("");
+  const [editFooterColumns, setEditFooterColumns] = useState<FooterColumn[]>([]);
   const [dnsEmail, setDnsEmail] = useState("");
   const [sslStatus, setSslStatus] = useState<{ status?: string | null } | null>(null);
 
@@ -147,6 +154,8 @@ export default function HelpCenterDashboard() {
       setEditColor(p.color || "#3B7AF5");
       setEditLayout(p.config?.layout || "documentation");
       setEditNoIndex(Boolean(p.config?.disable_search_indexing));
+      setEditFooterText(p.config?.footer_text || "");
+      setEditFooterColumns(Array.isArray(p.config?.footer_columns) ? p.config.footer_columns : []);
 
       const catRes = await api<{ payload: Category[] }>(
         `${base}/portals/${slug}/categories?locale=${encodeURIComponent(loc)}`
@@ -246,6 +255,15 @@ export default function HelpCenterDashboard() {
               default_locale: portal?.config?.default_locale || "en",
               layout: editLayout,
               disable_search_indexing: editNoIndex,
+              footer_text: editFooterText.trim() || null,
+              footer_columns: editFooterColumns
+                .map((col) => ({
+                  name: col.name?.trim() || null,
+                  links: col.links
+                    .map((l) => ({ label: l.label.trim(), url: l.url.trim() }))
+                    .filter((l) => l.label || l.url),
+                }))
+                .filter((col) => col.name || col.links.length > 0),
             },
           },
         },
@@ -720,6 +738,113 @@ export default function HelpCenterDashboard() {
               <input type="checkbox" checked={editNoIndex} onChange={(e) => setEditNoIndex(e.target.checked)} />
               <span>Disable search engine indexing (exclude from sitemap.xml)</span>
             </label>
+            <div className="space-y-3 border-t border-n-weak pt-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-medium">Custom Footer</h3>
+                  <p className="text-xs text-n-slate-11">Add footer text and up to 4 link columns (max 8 links each).</p>
+                </div>
+                {editFooterColumns.length < 4 && (
+                  <Button
+                    outline
+                    slate
+                    sm
+                    type="button"
+                    onClick={() =>
+                      setEditFooterColumns([...editFooterColumns, { name: "", links: [{ label: "", url: "" }] }])
+                    }
+                    label="Add column"
+                  />
+                )}
+              </div>
+              <label className="flex flex-col gap-1 text-sm">
+                <span>Footer Text</span>
+                <input
+                  value={editFooterText}
+                  onChange={(e) => setEditFooterText(e.target.value)}
+                  placeholder="Short note shown in your help center footer"
+                  className="h-10 rounded-lg border border-n-weak bg-n-background px-3"
+                />
+              </label>
+              {editFooterColumns.map((col, colIdx) => (
+                <div key={colIdx} className="space-y-2 rounded-lg border border-n-weak bg-n-background p-3">
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={col.name || ""}
+                      onChange={(e) => {
+                        const next = [...editFooterColumns];
+                        next[colIdx] = { ...col, name: e.target.value };
+                        setEditFooterColumns(next);
+                      }}
+                      placeholder={`Column ${colIdx + 1} heading (optional)`}
+                      className="h-9 flex-1 rounded-lg border border-n-weak bg-n-solid-1 px-3 text-sm"
+                    />
+                    <Button
+                      ghost
+                      slate
+                      sm
+                      type="button"
+                      onClick={() => setEditFooterColumns(editFooterColumns.filter((_, i) => i !== colIdx))}
+                      label="Remove"
+                    />
+                  </div>
+                  {col.links.map((link, linkIdx) => (
+                    <div key={linkIdx} className="flex items-center gap-2">
+                      <input
+                        value={link.label}
+                        onChange={(e) => {
+                          const next = [...editFooterColumns];
+                          const links = [...col.links];
+                          links[linkIdx] = { ...link, label: e.target.value };
+                          next[colIdx] = { ...col, links };
+                          setEditFooterColumns(next);
+                        }}
+                        placeholder="Link label"
+                        className="h-8 flex-1 rounded-lg border border-n-weak bg-n-solid-1 px-2.5 text-xs"
+                      />
+                      <input
+                        value={link.url}
+                        onChange={(e) => {
+                          const next = [...editFooterColumns];
+                          const links = [...col.links];
+                          links[linkIdx] = { ...link, url: e.target.value };
+                          next[colIdx] = { ...col, links };
+                          setEditFooterColumns(next);
+                        }}
+                        placeholder="https://example.com"
+                        className="h-8 flex-1 rounded-lg border border-n-weak bg-n-solid-1 px-2.5 text-xs"
+                      />
+                      <button
+                        type="button"
+                        aria-label="Remove link"
+                        onClick={() => {
+                          const next = [...editFooterColumns];
+                          next[colIdx] = { ...col, links: col.links.filter((_, j) => j !== linkIdx) };
+                          setEditFooterColumns(next);
+                        }}
+                        className="px-1.5 text-xs text-n-slate-10 hover:text-n-ruby-11"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  ))}
+                  {col.links.length < 8 && (
+                    <Button
+                      ghost
+                      slate
+                      sm
+                      type="button"
+                      onClick={() => {
+                        const next = [...editFooterColumns];
+                        next[colIdx] = { ...col, links: [...col.links, { label: "", url: "" }] };
+                        setEditFooterColumns(next);
+                      }}
+                      label="+ Add link"
+                    />
+                  )}
+                </div>
+              ))}
+            </div>
             <div className="flex justify-end">
               <Button solid blue type="submit" isLoading={busy} label="Save Settings" />
             </div>

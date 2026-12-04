@@ -215,7 +215,7 @@ async fn portal_json(
     .await?;
     let logo = logo_row.map(|(bid, fname)| json!({ "url": crate::storage::blob_url(bid, &fname) }));
     Ok(
-        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
+        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"footer_text":config.get("footer_text").cloned().unwrap_or(Value::Null),"footer_columns":config.get("footer_columns").and_then(Value::as_array).cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
     )
 }
 async fn category_json(
@@ -304,8 +304,9 @@ async fn public_portal_json(db: &PgPool, p: &Value) -> Result<Value, ApiError> {
             .bind(id(p))
             .fetch_one(db)
             .await?;
+    let config = &p["config"];
     Ok(
-        json!({"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"categories":if categories.is_empty(){Value::Null}else{json!(categories)},"meta":{"articles_count":count,"categories_count":rows.len(),"default_locale":default_locale(p)}}),
+        json!({"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"config":{"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"footer_text":config.get("footer_text").cloned().unwrap_or(Value::Null),"footer_columns":config.get("footer_columns").and_then(Value::as_array).cloned().unwrap_or_default()},"categories":if categories.is_empty(){Value::Null}else{json!(categories)},"meta":{"articles_count":count,"categories_count":rows.len(),"default_locale":default_locale(p)}}),
     )
 }
 
@@ -365,6 +366,7 @@ async fn portal_create(
     {
         obj.insert("layout".into(), json!("documentation"));
     }
+    validate_portal_footer_config(&cfg)?;
     let p:Value=sqlx::query_scalar("INSERT INTO portals (account_id,name,slug,color,custom_domain,homepage_link,page_title,header_text,config,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(portals.*)").bind(account).bind(name).bind(slug).bind(text(b,"color")).bind(text(b,"custom_domain")).bind(text(b,"homepage_link")).bind(text(b,"page_title")).bind(text(b,"header_text")).bind(cfg).fetch_one(&st.db).await?;
     if let Some(signed) = b
         .get("blob_id")
@@ -487,6 +489,7 @@ async fn portal_update(
                 new.entry(k.clone()).or_insert(v.clone());
             }
         }
+        validate_portal_footer_config(cfg)?;
     }
     let p = update(&st.db, "portals", account, id(&p), &b, PORTAL_FIELDS, true).await?;
     if let Some(signed) = b
@@ -2073,4 +2076,139 @@ async fn public_category_show(
     let mut resp = Json(cat).into_response();
     attach_canonical_header(&mut resp, canonical.as_deref());
     Ok(resp)
+}
+
+const FOOTER_COLUMN_LIMIT: usize = 4;
+const FOOTER_LINK_LIMIT: usize = 8;
+
+/// Mirrors Chatwoot `PortalConfigSchema::FOOTER_LINK_SCHEMA` URL rule (`^https?://[^\s/?#]\S*$`).
+fn is_valid_footer_url(url: &str) -> bool {
+    let has_http_scheme = url.starts_with("http://") || url.starts_with("https://");
+    if !has_http_scheme || url.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let after_scheme = if let Some(rest) = url.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        rest
+    } else {
+        return false;
+    };
+    let Some(first) = after_scheme.chars().next() else {
+        return false;
+    };
+    if matches!(first, '/' | '?' | '#') {
+        return false;
+    }
+    url::Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
+        })
+}
+
+/// Validates custom footer fields in `portal.config` per Chatwoot `#16918`.
+fn validate_portal_footer_config(cfg: &Value) -> Result<(), ApiError> {
+    if let Some(ft) = cfg.get("footer_text")
+        && !ft.is_null()
+        && !ft.is_string()
+    {
+        return Err(ApiError::bad("Footer text must be a string"));
+    }
+    let Some(cols_val) = cfg.get("footer_columns") else {
+        return Ok(());
+    };
+    if cols_val.is_null() {
+        return Ok(());
+    }
+    let Some(cols) = cols_val.as_array() else {
+        return Err(ApiError::bad("Footer columns must be an array"));
+    };
+    if cols.len() > FOOTER_COLUMN_LIMIT {
+        return Err(ApiError::bad("Footer can have at most 4 columns"));
+    }
+    for col in cols {
+        let Some(col_obj) = col.as_object() else {
+            return Err(ApiError::bad("Invalid footer column"));
+        };
+        if col_obj.keys().any(|k| k != "name" && k != "links") {
+            return Err(ApiError::bad("Unknown key in footer column"));
+        }
+        if let Some(name) = col_obj.get("name")
+            && !name.is_null()
+            && !name.is_string()
+        {
+            return Err(ApiError::bad("Footer column name must be a string"));
+        }
+        let Some(links) = col_obj.get("links").and_then(Value::as_array) else {
+            return Err(ApiError::bad("Footer column links are required"));
+        };
+        if links.len() > FOOTER_LINK_LIMIT {
+            return Err(ApiError::bad("Footer column can have at most 8 links"));
+        }
+        for link in links {
+            let Some(link_obj) = link.as_object() else {
+                return Err(ApiError::bad("Invalid footer link"));
+            };
+            if link_obj.len() != 2
+                || !link_obj.contains_key("label")
+                || !link_obj.contains_key("url")
+            {
+                return Err(ApiError::bad("Footer link requires only label and url"));
+            }
+            let Some(label) = link_obj.get("label").and_then(Value::as_str) else {
+                return Err(ApiError::bad("Footer link label must be a string"));
+            };
+            if label.trim().is_empty() {
+                return Err(ApiError::bad("Footer link label can't be blank"));
+            }
+            let Some(url) = link_obj.get("url").and_then(Value::as_str) else {
+                return Err(ApiError::bad("Footer link url must be a string"));
+            };
+            if !is_valid_footer_url(url) {
+                return Err(ApiError::bad("Footer link url must be a valid http(s) URL"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portal_footer_validation() {
+        assert!(is_valid_footer_url("https://docs.example.com/guide"));
+        assert!(is_valid_footer_url("http://example.com"));
+        assert!(!is_valid_footer_url("javascript:alert(1)"));
+        assert!(!is_valid_footer_url("https:///bad"));
+        assert!(!is_valid_footer_url("https://example.com/with space"));
+
+        let valid = json!({
+            "footer_text": "Support hours 9-5",
+            "footer_columns": [
+                { "name": "Resources", "links": [{ "label": "Docs", "url": "https://docs.example.com" }] }
+            ]
+        });
+        assert!(validate_portal_footer_config(&valid).is_ok());
+
+        let too_many_cols = json!({
+            "footer_columns": [
+                { "links": [] }, { "links": [] }, { "links": [] }, { "links": [] }, { "links": [] }
+            ]
+        });
+        assert!(validate_portal_footer_config(&too_many_cols).is_err());
+
+        let bad_link = json!({
+            "footer_columns": [{ "links": [{ "label": "XSS", "url": "javascript:alert(1)" }] }]
+        });
+        assert!(validate_portal_footer_config(&bad_link).is_err());
+
+        let blank_label = json!({
+            "footer_columns": [{ "links": [{ "label": "   ", "url": "https://example.com" }] }]
+        });
+        assert!(validate_portal_footer_config(&blank_label).is_err());
+    }
 }

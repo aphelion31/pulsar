@@ -1446,6 +1446,10 @@ async fn inbox_destroy(
     .fetch_one(&mut *tx)
     .await?;
 
+    sqlx::query("DELETE FROM contact_identity_signing_keys WHERE inbox_id::bigint = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM contact_inboxes WHERE inbox_id::bigint = $1")
         .bind(id)
         .execute(&mut *tx)

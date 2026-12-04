@@ -267,7 +267,7 @@ fn sig_for(blob_id: i64) -> String {
         .to_string()
 }
 
-fn signed_id(blob_id: i64) -> String {
+pub(crate) fn signed_id(blob_id: i64) -> String {
     format!("{blob_id}--{}", sig_for(blob_id))
 }
 
@@ -415,6 +415,7 @@ pub(crate) fn record_table_for_blob(record_type: &str) -> Option<&'static str> {
         "Inbox" => Some("inboxes"),
         "Contact" => Some("contacts"),
         "AutomationRule" => Some("automation_rules"),
+        "CannedResponse" => Some("canned_responses"),
         "Macro" => Some("macros"),
         "Campaign" => Some("campaigns"),
         "DataImport" => Some("data_imports"),
@@ -704,6 +705,7 @@ pub(crate) async fn create_with_attachments(
     if content.is_none() && files.is_empty() && signed_blobs.is_empty() {
         return Err(ApiError::bad("Content or attachments required"));
     }
+    crate::conversations::resolve_in_reply_to(&st.db, conv.id, 1, &mut content_attributes).await?;
 
     // 1. blobs on disk first (orphans are harmless, purge later)
     let mut blobs: Vec<(i64, String, String)> =
@@ -885,6 +887,10 @@ mod tests {
     fn account_blob_record_type_allowlist() {
         assert_eq!(record_table_for_blob("Attachment"), Some("attachments"));
         assert_eq!(record_table_for_blob("Portal"), Some("portals"));
+        assert_eq!(
+            record_table_for_blob("CannedResponse"),
+            Some("canned_responses")
+        );
         assert_eq!(
             record_table_for_blob("Captain::Document"),
             Some("captain_documents")

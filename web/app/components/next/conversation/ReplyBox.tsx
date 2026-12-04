@@ -15,7 +15,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import Avatar from "~/components/next/Avatar";
 import { RichTextEditor } from "~/components/next/RichTextEditor";
-import { acct, api, type Agent, type Canned, type Message } from "~/lib/api";
+import { acct, api, type Agent, type Canned, type CannedFile, type Message } from "~/lib/api";
 import { bytes } from "~/lib/format";
 
 const EMOJI_GROUPS: Array<{ name: string; emojis: string[] }> = [
@@ -49,6 +49,7 @@ export function ReplyBox({
   const [note, setNote] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
+  const [signedAttachments, setSignedAttachments] = useState<CannedFile[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -186,6 +187,19 @@ export function ReplyBox({
     const before = text.slice(0, pos).replace(/(?:^|\s)\/[a-zA-Z0-9_-]*$/, (m) => (m.startsWith(" ") ? " " : ""));
     const after = text.slice(pos);
     setText(before + c.content + after);
+    if (c.files?.length) {
+      setSignedAttachments((prev) => {
+        const seen = new Set(prev.map((x) => x.signed_id));
+        const next = [...prev];
+        for (const f of c.files!) {
+          if (!seen.has(f.signed_id) && files.length + next.length < 15) {
+            seen.add(f.signed_id);
+            next.push(f);
+          }
+        }
+        return next;
+      });
+    }
     setCannedOpen(false);
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
@@ -234,7 +248,7 @@ export function ReplyBox({
 
   async function send() {
     const content = text;
-    if (!content.trim() && files.length === 0) return;
+    if (!content.trim() && files.length === 0 && signedAttachments.length === 0) return;
     setBusy(true);
     setError("");
     setText("");
@@ -248,6 +262,7 @@ export function ReplyBox({
         fd.append("echo_id", echo_id);
         if (inReplyTo?.id) fd.append("content_attributes[in_reply_to]", String(inReplyTo.id));
         files.forEach((f) => fd.append("attachments[]", f));
+        signedAttachments.forEach((f) => fd.append("attachments[]", f.signed_id));
         m = await api<Message>(`${base}/messages`, { method: "POST", body: fd });
       } else {
         m = await api<Message>(`${base}/messages`, {
@@ -256,12 +271,14 @@ export function ReplyBox({
             content,
             private: note,
             echo_id,
+            ...(signedAttachments.length ? { attachments: signedAttachments.map((f) => f.signed_id) } : {}),
             ...(inReplyTo?.id ? { content_attributes: { in_reply_to: inReplyTo.id } } : {}),
           },
         });
       }
       onSent(m);
       setFiles([]);
+      setSignedAttachments([]);
       onClearReplyTo?.();
     } catch (e) {
       setText(content);
@@ -326,7 +343,15 @@ export function ReplyBox({
                 onClick={() => pickCanned(c)}
                 className="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-n-alpha-2"
               >
-                <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
+                  {(c.files?.length ?? 0) > 0 && (
+                    <span className="inline-flex items-center gap-0.5 text-[11px] text-n-slate-10">
+                      <Paperclip className="size-3" />
+                      {c.files!.length}
+                    </span>
+                  )}
+                </div>
                 <span className="truncate text-xs text-n-slate-11">{c.content}</span>
               </button>
             ))}
@@ -550,7 +575,7 @@ export function ReplyBox({
             }}
           />
 
-          {files.length > 0 && (
+          {(files.length > 0 || signedAttachments.length > 0) && (
             <ul className="mb-2 flex flex-wrap gap-2">
               {files.map((f, i) => (
                 <li
@@ -565,6 +590,26 @@ export function ReplyBox({
                     aria-label={`Remove ${f.name}`}
                     className="text-n-slate-10 hover:text-n-slate-12"
                     onClick={() => setFiles(files.filter((_, j) => j !== i))}
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </li>
+              ))}
+              {signedAttachments.map((f) => (
+                <li
+                  key={f.signed_id}
+                  className="flex items-center gap-2 rounded-lg border border-n-weak bg-n-solid-2 px-2.5 py-1 text-xs text-n-slate-12"
+                >
+                  <Paperclip className="size-3 text-n-slate-10" />
+                  <span className="max-w-44 truncate">{f.filename}</span>
+                  <span className="font-mono text-n-slate-10">{bytes(f.byte_size)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${f.filename}`}
+                    className="text-n-slate-10 hover:text-n-slate-12"
+                    onClick={() =>
+                      setSignedAttachments(signedAttachments.filter((x) => x.signed_id !== f.signed_id))
+                    }
                   >
                     <X className="size-3.5" />
                   </button>
@@ -646,7 +691,7 @@ export function ReplyBox({
           <button
             type="button"
             onClick={() => void send()}
-            disabled={busy || (!text.trim() && files.length === 0)}
+            disabled={busy || (!text.trim() && files.length === 0 && signedAttachments.length === 0)}
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white shadow-xs transition disabled:opacity-40 ${
               note
                 ? "bg-n-amber-9 hover:bg-n-amber-10"
