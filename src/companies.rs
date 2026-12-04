@@ -465,6 +465,9 @@ async fn companies_create(
         .filter(|s| !s.is_empty());
 
     if let Some(ref d) = domain {
+        if !is_valid_company_domain(d) {
+            return Err(ApiError::bad("Domain is invalid"));
+        }
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM companies WHERE account_id = $1 AND domain = $2")
                 .bind(account_id)
@@ -536,6 +539,9 @@ async fn companies_update(
         if trimmed.is_empty() {
             None
         } else {
+            if !is_valid_company_domain(&trimmed) {
+                return Err(ApiError::bad("Domain is invalid"));
+            }
             let exists: Option<(i64,)> = sqlx::query_as(
                 "SELECT id FROM companies WHERE account_id = $1 AND domain = $2 AND id <> $3",
             )
@@ -1575,4 +1581,207 @@ async fn company_enrichment(
     .await?;
 
     Ok(Json(company_to_json(&updated)))
+}
+
+const COMPANY_NAME_LENGTH_LIMIT: usize = 255;
+
+/// Matches Chatwoot `Company` domain validation (`\A[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?)+\z`).
+pub(crate) fn is_valid_company_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let mut labels = domain.split('.');
+    let Some(first) = labels.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = labels.collect();
+    if rest.is_empty() {
+        return false;
+    }
+    std::iter::once(first).chain(rest).all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+            && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+/// Extracts hostname from HTTP/HTTPS URLs and lowercases the result (#16747).
+pub(crate) fn extract_company_domain(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let has_http_scheme = (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"));
+    let host = if has_http_scheme {
+        url::Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| trimmed.to_string())
+    } else {
+        trimmed.to_string()
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Mirrors `Contacts::CompanyAssociationService#company_name_from_domain`.
+pub(crate) fn company_name_from_domain(domain: &str) -> String {
+    let prefix = domain.split('.').next().unwrap_or(domain);
+    prefix
+        .split(|c: char| c == '-' || c == '_' || c.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                None => String::new(),
+                Some(first) => {
+                    let mut out: String = first.to_uppercase().collect();
+                    out.push_str(&chars.as_str().to_lowercase());
+                    out
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Matches an existing company in `account_id` by lowercase domain (when supplied) or case-insensitive
+/// name, creating one if missing (#16747).
+pub(crate) async fn find_or_create_by_name_or_domain(
+    conn: &mut sqlx::PgConnection,
+    account_id: i64,
+    name: Option<&str>,
+    raw_domain: Option<&str>,
+) -> Result<Option<(i64, String)>, ApiError> {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    if name.is_some_and(|n| n.chars().count() > COMPANY_NAME_LENGTH_LIMIT) {
+        return Err(ApiError::bad("Company name is too long"));
+    }
+    let raw_domain = raw_domain.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(raw_d) = raw_domain {
+        let domain = extract_company_domain(raw_d);
+        if !is_valid_company_domain(&domain) {
+            return Err(ApiError::bad("Domain is invalid"));
+        }
+        if let Some(existing) = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id::bigint, name FROM companies WHERE account_id = $1 AND domain = $2 LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(&domain)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(Some(existing));
+        }
+
+        let company_name = name
+            .map(str::to_string)
+            .unwrap_or_else(|| company_name_from_domain(&domain));
+        if company_name.is_empty() || company_name.chars().count() > COMPANY_NAME_LENGTH_LIMIT {
+            return Err(ApiError::bad("Company name is invalid"));
+        }
+        if let Some(inserted) = sqlx::query_as::<_, (i64, String)>(
+            "INSERT INTO companies (account_id, name, domain, contacts_count, additional_attributes, custom_attributes, created_at, updated_at)
+             VALUES ($1, $2, $3, 0, '{}', '{}', now(), now())
+             ON CONFLICT (account_id, domain) WHERE domain IS NOT NULL DO NOTHING
+             RETURNING id::bigint, name",
+        )
+        .bind(account_id)
+        .bind(&company_name)
+        .bind(&domain)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(Some(inserted));
+        }
+        let existing = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id::bigint, name FROM companies WHERE account_id = $1 AND domain = $2 LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(&domain)
+        .fetch_optional(&mut *conn)
+        .await?;
+        return Ok(existing);
+    }
+
+    if let Some(n) = name {
+        if let Some(existing) = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id::bigint, name FROM companies WHERE account_id = $1 AND LOWER(name) = LOWER($2) ORDER BY id LIMIT 1",
+        )
+        .bind(account_id)
+        .bind(n)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(Some(existing));
+        }
+        let inserted = sqlx::query_as::<_, (i64, String)>(
+            "INSERT INTO companies (account_id, name, contacts_count, additional_attributes, custom_attributes, created_at, updated_at)
+             VALUES ($1, $2, 0, '{}', '{}', now(), now())
+             RETURNING id::bigint, name",
+        )
+        .bind(account_id)
+        .bind(n)
+        .fetch_one(&mut *conn)
+        .await?;
+        return Ok(Some(inserted));
+    }
+
+    Ok(None)
+}
+
+/// Updates `contacts_count` atomically when a contact moves between companies during CSV import (#16747).
+pub(crate) async fn update_company_counts(
+    conn: &mut sqlx::PgConnection,
+    account_id: i64,
+    previous_company_id: Option<i64>,
+    new_company_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    if previous_company_id == new_company_id {
+        return Ok(());
+    }
+    if let Some(new_id) = new_company_id {
+        sqlx::query(
+            "UPDATE companies SET contacts_count = COALESCE(contacts_count, 0) + 1, updated_at = now()
+             WHERE id = $1 AND account_id = $2",
+        )
+        .bind(new_id)
+        .bind(account_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if let Some(old_id) = previous_company_id {
+        sqlx::query(
+            "UPDATE companies SET contacts_count = GREATEST(COALESCE(contacts_count, 0) - 1, 0), updated_at = now()
+             WHERE id = $1 AND account_id = $2",
+        )
+        .bind(old_id)
+        .bind(account_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn company_domain_validation_and_extraction() {
+        assert_eq!(
+            extract_company_domain("  HTTPS://North-Star.Example/about?a=1 "),
+            "north-star.example"
+        );
+        assert_eq!(extract_company_domain("Acme.IO"), "acme.io");
+        assert!(is_valid_company_domain("north-star.example"));
+        assert!(is_valid_company_domain("a.b"));
+        assert!(!is_valid_company_domain("localhost"));
+        assert!(!is_valid_company_domain("-bad.example"));
+        assert!(!is_valid_company_domain("bad-.example"));
+        assert!(!is_valid_company_domain("not a domain"));
+        assert_eq!(company_name_from_domain("north-star.example"), "North Star");
+        assert_eq!(company_name_from_domain("acme_corp.io"), "Acme Corp");
+    }
 }

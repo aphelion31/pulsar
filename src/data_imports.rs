@@ -647,6 +647,26 @@ async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
         .ok_or_else(|| ApiError::bad("CSV header required"))?;
     let total = data.len() as i32;
     let (mut imported, mut skipped, mut failed) = (0, 0, 0);
+    let mut rejected_rows_data: Vec<(Vec<String>, String)> = Vec::new();
+    let (ff, ff1): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(feature_flags, 0)::bigint, COALESCE(feature_flags_ext_1, 0)::bigint
+         FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or((0, 0));
+    let companies_enabled = crate::auth::enabled_features(ff, ff1).contains_key("companies");
+    let preserve_company_domain = !companies_enabled
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM custom_attribute_definitions
+                WHERE account_id = $1 AND attribute_model = 1 AND attribute_key = 'company_domain'
+             )",
+        )
+        .bind(account_id)
+        .fetch_one(db)
+        .await?;
 
     for (index, row) in data.iter().enumerate() {
         // Line number in the file: header is line 1.
@@ -657,10 +677,19 @@ async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
                 format!("Expected {} columns, found {}", headers.len(), row.len()),
             )
         } else {
-            match upsert_contact(db, account_id, headers, row).await {
+            match upsert_contact(
+                db,
+                account_id,
+                headers,
+                row,
+                companies_enabled,
+                preserve_company_domain,
+            )
+            .await
+            {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    tracing::warn!(import_id = id, line = %line, error = %e, "contact row failed");
+                    tracing::warn!(import_id = id, line = %line, error = ?e, "contact row failed");
                     Outcome::Failed("contact_save_failed", "Contact could not be saved".into())
                 }
             }
@@ -673,6 +702,7 @@ async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
             }
             Outcome::Failed(code, message) => {
                 failed += 1;
+                rejected_rows_data.push((row.clone(), message.clone()));
                 log_row(db, id, &line, "failed", code, &message).await?;
             }
         }
@@ -690,6 +720,18 @@ async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
         if progress == 0 {
             return Ok(());
         }
+    }
+
+    if !rejected_rows_data.is_empty() {
+        let csv_body = build_rejected_csv(headers, &rejected_rows_data);
+        let (blob_id, _) = crate::storage::save_blob(
+            db,
+            csv_body.as_bytes(),
+            &format!("data-import-{id}-rejected-rows.csv"),
+            "text/csv",
+        )
+        .await?;
+        crate::storage::attach(db, "DataImport", id, "failed_records", blob_id).await?;
     }
 
     let status = if failed > 0 {
@@ -722,6 +764,49 @@ async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn build_rejected_csv(headers: &[String], rows: &[(Vec<String>, String)]) -> String {
+    let has_errors_col = headers.iter().any(|h| h == "errors");
+    let mut out = String::new();
+    let mut hdrs: Vec<&str> = headers.iter().map(String::as_str).collect();
+    if !has_errors_col {
+        hdrs.push("errors");
+    }
+    out.push_str(
+        &hdrs
+            .iter()
+            .map(|h| csv_field(h))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    out.push_str("\r\n");
+
+    let err_idx = headers.iter().position(|h| h == "errors");
+    for (row, err_msg) in rows {
+        let mut cells: Vec<String> = row.clone();
+        if let Some(idx) = err_idx {
+            if idx < cells.len() {
+                cells[idx] = err_msg.clone();
+            } else {
+                while cells.len() < idx {
+                    cells.push(String::new());
+                }
+                cells.push(err_msg.clone());
+            }
+        } else {
+            cells.push(err_msg.clone());
+        }
+        out.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_field(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push_str("\r\n");
+    }
+    out
+}
+
 async fn log_row(
     db: &PgPool,
     id: i64,
@@ -745,28 +830,35 @@ async fn log_row(
     Ok(())
 }
 
-/// One CSV row. Same matching and attribute rules as `import_contacts` in contacts.rs, per row instead of all-or-nothing.
+/// One CSV row. Same matching, normalization, and company linking rules as Chatwoot `DataImports::Csv::ContactWriter` (#16747).
 async fn upsert_contact(
     db: &PgPool,
     account_id: i64,
     headers: &[String],
     row: &[String],
-) -> Result<Outcome, sqlx::Error> {
+    companies_enabled: bool,
+    preserve_company_domain: bool,
+) -> Result<Outcome, ApiError> {
     let mut attrs = Map::new();
     for (key, value) in headers.iter().zip(row) {
-        if !value.trim().is_empty() {
-            attrs.insert(key.clone(), json!(value.trim()));
+        if key == "errors" {
+            continue;
+        }
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            attrs.insert(key.clone(), json!(trimmed));
         }
     }
     let get = |k: &str| attrs.get(k).and_then(Value::as_str).map(str::to_string);
     let name = get("name");
-    let email = get("email");
+    let email = get("email").map(|e| e.to_ascii_lowercase());
     let identifier = get("identifier");
     let phone = get("phone_number").map(|p| {
-        if p.starts_with('+') {
-            p
+        let stripped = p.trim_start_matches('\'');
+        if stripped.starts_with('+') {
+            stripped.to_string()
         } else {
-            format!("+{p}")
+            format!("+{stripped}")
         }
     });
     if name.is_none() && email.is_none() && identifier.is_none() && phone.is_none() {
@@ -776,33 +868,118 @@ async fn upsert_contact(
         ));
     }
 
-    let existing: Option<i32> = sqlx::query_scalar(
-        "SELECT id FROM contacts WHERE account_id=$1 AND (($2::text IS NOT NULL AND identifier=$2) OR ($3::text IS NOT NULL AND lower(email)=lower($3)) OR ($4::text IS NOT NULL AND phone_number=$4))
+    let mut tx = db.begin().await?;
+    let existing: Option<(i32, Option<i64>)> = sqlx::query_as(
+        "SELECT id, company_id::bigint FROM contacts WHERE account_id=$1 AND (($2::text IS NOT NULL AND identifier=$2) OR ($3::text IS NOT NULL AND lower(email)=lower($3)) OR ($4::text IS NOT NULL AND phone_number=$4))
          ORDER BY CASE WHEN identifier=$2 THEN 0 WHEN lower(email)=lower($3) THEN 1 ELSE 2 END LIMIT 1",
     )
     .bind(account_id)
     .bind(&identifier)
     .bind(&email)
     .bind(&phone)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?;
 
+    let company_name = get("company_name");
+    let company_domain = get("company_domain");
+
     let mut additional = Map::new();
-    for key in ["company_name", "city", "country", "country_code"] {
+    for key in ["city", "country", "country_code"] {
         if let Some(v) = attrs.get(key) {
             additional.insert(key.into(), v.clone());
         }
     }
-    for key in ["name", "email", "identifier", "phone_number", "labels"] {
+    for key in [
+        "name",
+        "email",
+        "identifier",
+        "phone_number",
+        "labels",
+        "company_name",
+        "company_domain",
+        "errors",
+    ] {
         attrs.remove(key);
     }
-
-    if let Some(id) = existing {
-        sqlx::query("UPDATE contacts SET name=COALESCE($1,name),email=COALESCE($2,email),phone_number=COALESCE($3,phone_number),identifier=COALESCE($4,identifier),additional_attributes=COALESCE(additional_attributes,'{}'::jsonb)||$5,custom_attributes=COALESCE(custom_attributes,'{}'::jsonb)||$6,updated_at=$7 WHERE account_id=$8 AND id=$9")
-            .bind(name).bind(email).bind(phone).bind(identifier).bind(json!(additional)).bind(json!(attrs)).bind(now()).bind(account_id).bind(id).execute(db).await?;
-    } else {
-        sqlx::query("INSERT INTO contacts (name,email,phone_number,identifier,account_id,additional_attributes,custom_attributes,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)")
-            .bind(name.unwrap_or_default()).bind(email).bind(phone).bind(identifier).bind(account_id).bind(json!(additional)).bind(json!(attrs)).bind(now()).execute(db).await?;
+    if preserve_company_domain
+        && let Some(ref raw_cd) = company_domain
+    {
+        attrs.insert("company_domain".into(), json!(raw_cd));
     }
+
+    let mut new_company_id: Option<i64> = None;
+    if company_name.is_some() || company_domain.is_some() {
+        if companies_enabled {
+            match crate::companies::find_or_create_by_name_or_domain(
+                &mut tx,
+                account_id,
+                company_name.as_deref(),
+                company_domain.as_deref(),
+            )
+            .await
+            {
+                Ok(Some((cid, cname))) => {
+                    new_company_id = Some(cid);
+                    additional.insert("company_name".into(), json!(cname));
+                }
+                Ok(None) => {}
+                Err(ApiError(_, msg)) => {
+                    return Ok(Outcome::Failed("invalid_company", msg));
+                }
+            }
+        } else {
+            if let Some(ref cn) = company_name {
+                additional.insert("company_name".into(), json!(cn));
+            }
+            if let Some(ref cd) = company_domain {
+                additional.insert("company_domain".into(), json!(cd));
+            }
+        }
+    }
+
+    let prev_company_id = existing.as_ref().and_then(|(_, cid)| *cid);
+    if let Some((id, _)) = existing {
+        sqlx::query(
+            "UPDATE contacts SET name=COALESCE($1,name), email=COALESCE($2,email), phone_number=COALESCE($3,phone_number),
+                identifier=COALESCE($4,identifier), company_id=COALESCE($5,company_id),
+                additional_attributes=COALESCE(additional_attributes,'{}'::jsonb)||$6,
+                custom_attributes=COALESCE(custom_attributes,'{}'::jsonb)||$7, updated_at=$8
+             WHERE account_id=$9 AND id=$10",
+        )
+        .bind(name)
+        .bind(email)
+        .bind(phone)
+        .bind(identifier)
+        .bind(new_company_id)
+        .bind(json!(additional))
+        .bind(json!(attrs))
+        .bind(now())
+        .bind(account_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO contacts (name,email,phone_number,identifier,account_id,company_id,additional_attributes,custom_attributes,created_at,updated_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9)",
+        )
+        .bind(name.unwrap_or_default())
+        .bind(email)
+        .bind(phone)
+        .bind(identifier)
+        .bind(account_id)
+        .bind(new_company_id)
+        .bind(json!(additional))
+        .bind(json!(attrs))
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if let Some(cid) = new_company_id {
+        crate::companies::update_company_counts(&mut tx, account_id, prev_company_id, Some(cid))
+            .await?;
+    }
+    tx.commit().await?;
     Ok(Outcome::Imported)
 }
