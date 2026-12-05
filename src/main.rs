@@ -10,6 +10,7 @@ mod captain;
 mod channels;
 mod common;
 mod companies;
+mod contact_identity;
 mod contacts;
 mod conversations;
 mod custom_domains;
