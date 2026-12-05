@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router";
 import { Button, Empty } from "~/components/ui";
 import { acct, api } from "~/lib/api";
+import { getCaptainSyncStatus } from "~/lib/captainSyncStatus";
 import type { ShellCtx } from "../shell";
 import { CaptainNav } from "./nav";
 
@@ -14,6 +15,9 @@ type Doc = {
   assistant?: { id: number; name: string };
   status: string;
   sync_status: string | null;
+  error_code?: string | null;
+  metadata?: { error_code?: string | null } | null;
+  last_synced_at?: number | null;
 };
 
 export default function CaptainDocumentsRoute() {
@@ -145,24 +149,34 @@ export default function CaptainDocumentsRoute() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-line">
-                {docs.map((d) => (
-                  <tr key={d.id}>
-                    <td className="px-4 py-3">
-                      <div className="font-medium text-ink">{d.name || d.external_link}</div>
-                      <div className="text-xs text-ink-3">{d.external_link}</div>
-                    </td>
-                    <td className="px-4 py-3 text-ink-2">{d.assistant?.name || "—"}</td>
-                    <td className="px-4 py-3 capitalize text-ink-2">{d.sync_status || d.status}</td>
-                    <td className="px-4 py-3 text-right space-x-3">
-                      <button onClick={() => void syncDoc(d.id)} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
-                        <RefreshCw size={12} /> Sync
-                      </button>
-                      <button onClick={() => void deleteDoc(d.id)} className="inline-flex items-center gap-1 text-xs text-bad hover:underline">
-                        <Trash2 size={12} /> Delete
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {docs.map((d) => {
+                  const syncInfo = getCaptainSyncStatus(d);
+                  return (
+                    <tr key={d.id}>
+                      <td className="px-4 py-3">
+                        <div className="font-medium text-ink">{d.name || d.external_link}</div>
+                        <div className="text-xs text-ink-3">{d.external_link}</div>
+                      </td>
+                      <td className="px-4 py-3 text-ink-2">{d.assistant?.name || "—"}</td>
+                      <td className="px-4 py-3">
+                        <span
+                          title={syncInfo.tooltip}
+                          className={syncInfo.isFailed ? "text-bad" : "capitalize text-ink-2"}
+                        >
+                          {syncInfo.label}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-3">
+                        <button onClick={() => void syncDoc(d.id)} className="inline-flex items-center gap-1 text-xs text-accent hover:underline">
+                          <RefreshCw size={12} /> Sync
+                        </button>
+                        <button onClick={() => void deleteDoc(d.id)} className="inline-flex items-center gap-1 text-xs text-bad hover:underline">
+                          <Trash2 size={12} /> Delete
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

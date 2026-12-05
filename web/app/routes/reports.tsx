@@ -52,10 +52,13 @@ function dateInput(date: Date) {
 }
 
 export default function Reports() {
-  const { accountId } = useOutletContext<ShellCtx>();
+  const { me, accountId } = useOutletContext<ShellCtx>();
   const { pathname } = useLocation();
   const { id } = useParams();
-  if (pathname.endsWith("/overview")) return <Live accountId={accountId} />;
+  const isAdmin =
+    me.role === "administrator" ||
+    Boolean(me.accounts?.some((a) => a.id === accountId && a.role === "administrator"));
+  if (pathname.endsWith("/overview")) return <Live accountId={accountId} isAdmin={isAdmin} />;
   const section = pathname.split("/reports/")[1]?.split("/")[0] ?? "";
   if (section === "csat") return <Csat accountId={accountId} />;
   if (section === "bot") return <Bot accountId={accountId} />;
