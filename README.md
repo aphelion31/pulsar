@@ -156,7 +156,7 @@ Measured directly on the checked-out upstream Chatwoot tree vs Pulsar (`src/`, `
     <td align="center"><a href="docs/screenshots/conversations-dark.png"><img src="docs/screenshots/conversations-dark.png" alt="Pulsar Conversations Dark" width="440" /></a><br>Conversations Inbox (Dark · Obsidian)</td>
   </tr>
   <tr>
-    <td align="center"><a href="docs/screenshots/reports-overview.png"><img src="docs/screenshots/reports-overview.png" alt="Pulsar Reports Overview" width="440" /></a><br>Live Reports Overview</td>
+    <td align="center"><a href="docs/screenshots/reports-overview.png"><img src="docs/screenshots/reports-overview.png" alt="Pulsar Reports Overview" width="440" /></a><br>Live Reports Overview &amp; Traffic Heatmaps</td>
     <td align="center"><a href="docs/screenshots/reports-conversations.png"><img src="docs/screenshots/reports-conversations.png" alt="Pulsar Reports Conversations" width="440" /></a><br>Conversations Analytics</td>
   </tr>
   <tr>
