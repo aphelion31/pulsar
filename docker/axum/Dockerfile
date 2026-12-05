@@ -9,12 +9,16 @@ FROM rust:1.98-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends cmake make g++ pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+ARG CARGO_BUILD_JOBS
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -rf src
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
+    sh -c 'if [ -n "$CARGO_BUILD_JOBS" ]; then CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" cargo build --release --locked; else cargo build --release --locked; fi' && \
+    rm -rf src
 COPY features.json installation_defaults.json ./
 COPY migrations ./migrations
 COPY src ./src
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/main.rs && \
+    sh -c 'if [ -n "$CARGO_BUILD_JOBS" ]; then CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" cargo build --release --locked; else cargo build --release --locked; fi'
 
 FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
