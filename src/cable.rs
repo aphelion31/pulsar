@@ -309,8 +309,7 @@ impl Hub {
                     assignee_bot_id,
                     true,
                 );
-            if (allowed_now || revoked_access || joins_via_mention) && !agent_tokens.contains(tok)
-            {
+            if (allowed_now || revoked_access || joins_via_mention) && !agent_tokens.contains(tok) {
                 agent_tokens.push(tok.clone());
             }
         }
@@ -434,7 +433,9 @@ pub fn spawn_pg_fanout(hub: Hub, db: PgPool) {
 static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub async fn ws_handler(State(st): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    ws.protocols(["actioncable-v1-json", "actioncable-unsupported"])
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .protocols(["actioncable-v1-json", "actioncable-unsupported"])
         .on_upgrade(move |socket| conn(st, socket))
 }
 
@@ -474,7 +475,11 @@ async fn conn(st: AppState, socket: WebSocket) {
 
     let mut subs: HashMap<String, Who> = HashMap::new();
     while let Some(Ok(msg)) = stream.next().await {
-        let Message::Text(text) = msg else { continue };
+        let text = match msg {
+            Message::Text(text) => text,
+            Message::Close(_) => break,
+            _ => continue,
+        };
         let Ok(v) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
@@ -666,7 +671,10 @@ pub(crate) fn contact_event_payload(event: &str, data: &Value) -> Option<Value> 
             ],
         ));
     }
-    if matches!(event, "conversation.updated" | "assignee.changed" | "team.changed") {
+    if matches!(
+        event,
+        "conversation.updated" | "assignee.changed" | "team.changed"
+    ) {
         return None;
     }
     if event.starts_with("conversation.") {

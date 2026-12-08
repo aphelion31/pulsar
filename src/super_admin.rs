@@ -1500,8 +1500,43 @@ async fn access_tokens_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> A
 // Installation Configs & App Config
 // ============================================================================
 
-fn unwrap_serialized_value(v: &Value) -> Value {
+pub(crate) fn unwrap_serialized_value(v: &Value) -> Value {
     v.get("value").cloned().unwrap_or_else(|| v.clone())
+}
+
+fn validate_installation_config_value(name: &str, val: &Value) -> Result<(), ApiError> {
+    if name != "BILLING_HELP" {
+        return Ok(());
+    }
+    match val {
+        Value::Null => Ok(()),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                return Ok(());
+            }
+            let parsed: Value = serde_json::from_str(s).map_err(|_| {
+                ApiError::bad(
+                    r#"Billing Help must be a JSON object of markdown by locale, e.g. {"en": "..."}."#,
+                )
+            })?;
+            let Some(obj) = parsed.as_object() else {
+                return Err(ApiError::bad(
+                    r#"Billing Help must be a JSON object of markdown by locale, e.g. {"en": "..."}."#,
+                ));
+            };
+            if obj.values().all(Value::is_string) {
+                Ok(())
+            } else {
+                Err(ApiError::bad(
+                    r#"Billing Help must be a JSON object of markdown by locale, e.g. {"en": "..."}."#,
+                ))
+            }
+        }
+        Value::Object(obj) if obj.values().all(Value::is_string) => Ok(()),
+        _ => Err(ApiError::bad(
+            r#"Billing Help must be a JSON object of markdown by locale, e.g. {"en": "..."}."#,
+        )),
+    }
 }
 
 async fn installation_configs_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
@@ -1564,6 +1599,7 @@ async fn installation_configs_create(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad("name is required"))?;
     let val = b.get("value").cloned().unwrap_or(Value::Null);
+    validate_installation_config_value(name, &val)?;
     let locked = b["locked"].as_bool().unwrap_or(false);
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO installation_configs (name, serialized_value, locked, created_at, updated_at)
@@ -1591,17 +1627,22 @@ async fn installation_configs_update(
         &body
     };
     let val = b.get("value").cloned().unwrap_or(Value::Null);
-    let n = sqlx::query(
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM installation_configs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&db)
+            .await?;
+    let Some(cfg_name) = name else {
+        return Err(ApiError::not_found());
+    };
+    validate_installation_config_value(&cfg_name, &val)?;
+    sqlx::query(
         "UPDATE installation_configs SET serialized_value = $1, locked = false, updated_at = now() WHERE id = $2",
     )
     .bind(json!({ "value": val }))
     .bind(id)
     .execute(&db)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
+    .await?;
     installation_configs_show(State(db), _sa, Path(id)).await
 }
 
@@ -1660,6 +1701,7 @@ fn allowed_app_config_keys(category: &str) -> &'static [&'static str] {
             "CAPTAIN_OPEN_AI_ENDPOINT",
             "CAPTAIN_TOOLS_MANIFEST_ENABLED",
         ],
+        "internal" => &["CHATWOOT_DPA_SIGNING_URL", "BILLING_HELP"],
         _ => &[
             "ENABLE_ACCOUNT_SIGNUP",
             "FIREBASE_PROJECT_ID",
@@ -1725,6 +1767,12 @@ async fn app_config_update(
         .or_else(|| body.as_object())
         .ok_or_else(|| ApiError::bad("app_config object required"))?;
 
+    for (k, v) in src {
+        if !allowed.contains(&k.as_str()) {
+            continue;
+        }
+        validate_installation_config_value(k, v)?;
+    }
     for (k, v) in src {
         if !allowed.contains(&k.as_str()) {
             continue;

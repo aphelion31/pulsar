@@ -248,12 +248,68 @@ async fn enterprise_topup_options(
     })))
 }
 
+async fn resolve_billing_help(
+    db: &sqlx::PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, common::ApiError> {
+    let enabled: Option<bool> = sqlx::query_scalar(
+        "SELECT (custom_attributes->'billing_help_enabled' = 'true'::jsonb) FROM accounts WHERE id = $1::bigint",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    if enabled != Some(true) {
+        return Ok(None);
+    }
+    let raw: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT serialized_value FROM installation_configs WHERE name = 'BILLING_HELP' ORDER BY created_at DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some(unwrapped) = raw.map(|v| super_admin::unwrap_serialized_value(&v)) else {
+        return Ok(None);
+    };
+    let parsed_map = match unwrapped {
+        serde_json::Value::Object(m) => m,
+        serde_json::Value::String(s) if !s.trim().is_empty() => {
+            let Ok(serde_json::Value::Object(m)) = serde_json::from_str(&s) else {
+                return Ok(None);
+            };
+            m
+        }
+        _ => return Ok(None),
+    };
+    let user_locale: Option<String> = sqlx::query_scalar(
+        "SELECT NULLIF(btrim(ui_settings->>'locale'), '') FROM users WHERE id = $1::bigint",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+
+    let pick = |loc: &str| -> Option<String> {
+        parsed_map
+            .get(loc)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    Ok(user_locale.as_deref().and_then(pick).or_else(|| pick("en")))
+}
+
 async fn enterprise_legal_compliance(
     axum::extract::State(st): axum::extract::State<AppState>,
     user: common::CurrentUser,
     axum::extract::Path(account_id): axum::extract::Path<i64>,
 ) -> common::ApiResult {
-    common::require_account(&st.db, &user, account_id).await?;
+    let au = common::require_account(&st.db, &user, account_id).await?;
+    if !au.is_admin() {
+        return Err(common::ApiError::unauthorized());
+    }
     let val: Option<serde_json::Value> = sqlx::query_scalar(
         "SELECT serialized_value FROM installation_configs WHERE name = 'CHATWOOT_DPA_SIGNING_URL' ORDER BY created_at DESC LIMIT 1",
     )
@@ -261,16 +317,17 @@ async fn enterprise_legal_compliance(
     .await
     .ok()
     .flatten();
-    let dpa_url = val.and_then(|v| {
-        v.get("value")
-            .and_then(|x| x.as_str())
-            .or_else(|| v.as_str())
-            .filter(|s| !s.is_empty() && *s != "null")
-            .map(str::to_string)
-    });
-    Ok(axum::Json(
-        serde_json::json!({ "dpa_signing_url": dpa_url }),
-    ))
+    let dpa_url = val
+        .map(|v| super_admin::unwrap_serialized_value(&v))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) if !s.is_empty() && s != "null" => Some(s),
+            _ => None,
+        });
+    let billing_help = resolve_billing_help(&st.db, account_id, user.id).await?;
+    Ok(axum::Json(serde_json::json!({
+        "dpa_signing_url": dpa_url,
+        "billing_help": billing_help,
+    })))
 }
 
 async fn enterprise_checkout_stub(
@@ -544,7 +601,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261125100456";
+    const SCHEMA: &str = "20261202172547";
     let db_schema: Option<String> =
         sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
             .fetch_one(&db)
@@ -606,6 +663,12 @@ async fn main() -> anyhow::Result<()> {
         .execute(&db)
         .await
         .map_err(|e| anyhow::anyhow!("applying chatwoot 4.20.3 schema delta: {e}"))?;
+    sqlx::raw_sql(include_str!(
+        "../migrations/0010_chatwoot_exports_shopify.sql"
+    ))
+    .execute(&db)
+    .await
+    .map_err(|e| anyhow::anyhow!("applying chatwoot exports and shopify schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
@@ -636,7 +699,10 @@ async fn main() -> anyhow::Result<()> {
                 "reporting_events",
                 events::listener(listeners::reporting_events::handle),
             ),
-            ("agent_bots", events::listener(listeners::agent_bots::handle)),
+            (
+                "agent_bots",
+                events::listener(listeners::agent_bots::handle),
+            ),
             ("captain", events::listener(listeners::captain::handle)),
             (
                 "email_outbound",

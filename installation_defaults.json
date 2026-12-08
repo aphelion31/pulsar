@@ -130,5 +130,7 @@
   "APNS_VOIP_KEY_ID": null,
   "APNS_VOIP_TEAM_ID": null,
   "APNS_VOIP_BUNDLE_ID": "com.chatwoot.app",
-  "APNS_VOIP_ENVIRONMENT": "production"
+  "APNS_VOIP_ENVIRONMENT": "production",
+  "CHATWOOT_DPA_SIGNING_URL": null,
+  "BILLING_HELP": null
 }

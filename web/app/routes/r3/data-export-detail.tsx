@@ -7,7 +7,6 @@ import { formatDate, formatStatus, statusDot } from "./data-import-utils";
 
 type ExportDetail = {
   id: number;
-  account_id: number;
   name: string;
   data_type: string;
   status: string;
@@ -15,8 +14,12 @@ type ExportDetail = {
   processed_records: number;
   total_records: number | null;
   error_message: string | null;
-  initiated_by: { id: number; name: string } | null;
-  file_url: string | null;
+  initiated_by: { id: number; name: string; email?: string | null } | null;
+  file_format: "csv" | "zip";
+  downloadable: boolean;
+  can_retry: boolean;
+  can_rerun: boolean;
+  expires_at: string | null;
   started_at: string | number | null;
   completed_at: string | number | null;
   created_at: string | number;
@@ -47,6 +50,30 @@ export default function DataExportDetail() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base]);
 
+  useEffect(() => {
+    if (!item || (item.status !== "pending" && item.status !== "processing")) return;
+    const timer = setInterval(() => {
+      void load();
+    }, 2000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item?.status, base]);
+
+  async function handleRetry() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const next = await api<ExportDetail>(`${base}/retry`, { method: "POST" });
+      setItem(next);
+      setNotice("Export retry queued.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to retry export");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleRerun() {
     setBusy(true);
     setError("");
@@ -63,25 +90,15 @@ export default function DataExportDetail() {
   }
 
   async function handleDownload() {
-    const sess = getSession();
-    const headers: Record<string, string> = {};
-    if (sess) {
-      headers["access-token"] = sess["access-token"];
-      headers["client"] = sess.client;
-      headers["uid"] = sess.uid;
+    setError("");
+    try {
+      const data = await api<{ download_url: string }>(`${base}/download`);
+      if (data.download_url) {
+        window.open(data.download_url, "_blank", "noopener,noreferrer");
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Download failed");
     }
-    const res = await fetch(`${base}/download`, { headers });
-    if (!res.ok) {
-      setError(`Download failed (${res.status})`);
-      return;
-    }
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `export-${dataExportId}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
   }
 
   function formatTs(v: string | number | null | undefined): string {
@@ -102,21 +119,21 @@ export default function DataExportDetail() {
         </div>
         {item && (
           <div className="flex items-center gap-2">
-            {item.file_url ? (
-              <a
-                href={item.file_url}
-                className="inline-flex h-8 items-center rounded-lg border border-line bg-surface px-3 text-[13px] font-medium text-accent hover:bg-bg"
-              >
-                Download CSV
-              </a>
-            ) : (
+            {item.downloadable && (
               <Button variant="quiet" onClick={() => void handleDownload()}>
-                Download CSV
+                Download {item.file_format?.toUpperCase() || "CSV"}
               </Button>
             )}
-            <Button onClick={() => void handleRerun()} disabled={busy}>
-              {busy ? "Running..." : "Rerun export"}
-            </Button>
+            {item.can_retry && (
+              <Button onClick={() => void handleRetry()} disabled={busy}>
+                {busy ? "Retrying..." : "Retry export"}
+              </Button>
+            )}
+            {item.can_rerun && (
+              <Button variant="quiet" onClick={() => void handleRerun()} disabled={busy}>
+                {busy ? "Running..." : "Rerun export"}
+              </Button>
+            )}
           </div>
         )}
       </div>

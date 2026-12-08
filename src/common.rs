@@ -180,6 +180,13 @@ impl AccountUser {
     pub fn is_admin(&self) -> bool {
         self.role == 1
     }
+    pub fn can_export_contacts(&self) -> bool {
+        self.is_admin()
+            || self
+                .custom_perms
+                .as_ref()
+                .is_some_and(|p| p.iter().any(|x| x == "contact_manage"))
+    }
     pub fn require_admin(&self) -> Result<(), ApiError> {
         if self.is_admin() {
             Ok(())
@@ -210,7 +217,10 @@ impl AccountUser {
         if clauses.is_empty() {
             "FALSE".into()
         } else {
-            format!("((c.assignee_id = {uid_param}) OR {})", clauses.join(" OR "))
+            format!(
+                "((c.assignee_id = {uid_param}) OR {})",
+                clauses.join(" OR ")
+            )
         }
     }
 }
@@ -237,6 +247,21 @@ pub async fn require_account(
         role,
         custom_perms,
     })
+}
+
+pub async fn account_feature_enabled(
+    db: &PgPool,
+    account_id: i64,
+    feature: &str,
+) -> Result<bool, ApiError> {
+    let flags: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT COALESCE(feature_flags, 0)::bigint, COALESCE(feature_flags_ext_1, 0)::bigint
+         FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(flags.is_some_and(|(ff, ext)| crate::auth::enabled_features(ff, ext).contains_key(feature)))
 }
 
 /// Rails-style `to_i` for optional timestamps (nil -> 0).

@@ -5,7 +5,7 @@ use std::path::{Path as FsPath, PathBuf};
 
 use axum::{
     Json, Router,
-    extract::{Multipart, Path, State, multipart::Field, multipart::MultipartError},
+    extract::{Multipart, Path, Query, State, multipart::Field, multipart::MultipartError},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -125,6 +125,15 @@ fn clean_ct(raw: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn is_private_storage() -> bool {
+    !std::env::var("ACTIVE_STORAGE_PUBLIC")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+pub(crate) fn generate_blob_key() -> String {
+    new_key()
+}
+
 /// Insert file on disk plus `active_storage_blobs` row. Returns (blob_id, key).
 pub(crate) async fn save_blob(
     db: &PgPool,
@@ -155,6 +164,236 @@ pub(crate) async fn save_blob(
             let _ = tokio::fs::remove_file(&path).await;
             Err(e.into())
         }
+    }
+}
+
+/// Persist a pre-generated key from a local file into ActiveStorage blobs without buffering into RAM.
+pub(crate) async fn save_blob_from_file(
+    db: &PgPool,
+    key: &str,
+    src_path: &FsPath,
+    filename: &str,
+    content_type: &str,
+) -> Result<i64, ApiError> {
+    use tokio::io::AsyncReadExt;
+
+    if !valid_key(key) {
+        return Err(ApiError::bad("Invalid storage key"));
+    }
+    let dst_path = blob_path(key);
+    if let Some(p) = dst_path.parent() {
+        tokio::fs::create_dir_all(p).await.map_err(io_err)?;
+    }
+    tokio::fs::copy(src_path, &dst_path).await.map_err(io_err)?;
+
+    let mut file = tokio::fs::File::open(&dst_path).await.map_err(io_err)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut byte_size: i64 = 0;
+    loop {
+        let n = file.read(&mut buf).await.map_err(io_err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        byte_size += n as i64;
+    }
+    let checksum = B64.encode(&hasher.finalize()[..16]);
+    let res: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "INSERT INTO active_storage_blobs (key, filename, content_type, metadata, byte_size, checksum, created_at, service_name)
+         VALUES ($1, $2, $3, '{\"identified\":true}', $4, $5, $6, 'local') RETURNING id::bigint",
+    )
+    .bind(key)
+    .bind(filename)
+    .bind(content_type)
+    .bind(byte_size)
+    .bind(&checksum)
+    .bind(now())
+    .fetch_one(db)
+    .await;
+    match res {
+        Ok(id) => Ok(id),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&dst_path).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// Remove a disk file and unattached `active_storage_blobs` row by key (no-op if attached).
+pub(crate) async fn purge_unattached_blob_by_key(db: &PgPool, key: &str) -> Result<(), ApiError> {
+    if !valid_key(key) {
+        return Ok(());
+    }
+    let unattached: Option<i64> = sqlx::query_scalar(
+        "SELECT b.id::bigint FROM active_storage_blobs b
+         WHERE b.key = $1 AND NOT EXISTS (SELECT 1 FROM active_storage_attachments a WHERE a.blob_id = b.id)",
+    )
+    .bind(key)
+    .fetch_optional(db)
+    .await?;
+    let Some(blob_id) = unattached else {
+        return Ok(());
+    };
+    let path = blob_path(key);
+    if let Err(e) = tokio::fs::remove_file(&path).await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(io_err(e));
+    }
+    sqlx::query(
+        "DELETE FROM active_storage_blobs b WHERE b.id = $1
+         AND NOT EXISTS (SELECT 1 FROM active_storage_attachments a WHERE a.blob_id = b.id)",
+    )
+    .bind(blob_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Look up an attachment's blob `(blob_id, key, filename, service_name)`.
+pub(crate) async fn find_attachment_blob(
+    db: &PgPool,
+    record_type: &str,
+    record_id: i64,
+    name: &str,
+) -> Result<Option<(i64, String, String, String)>, ApiError> {
+    let row = sqlx::query_as(
+        "SELECT b.id::bigint, b.key, b.filename, COALESCE(b.service_name, 'local')
+         FROM active_storage_attachments a
+         JOIN active_storage_blobs b ON b.id = a.blob_id
+         WHERE a.record_type = $1 AND a.record_id = $2 AND a.name = $3
+         ORDER BY a.id LIMIT 1",
+    )
+    .bind(record_type)
+    .bind(record_id)
+    .bind(name)
+    .fetch_optional(db)
+    .await?;
+    Ok(row)
+}
+
+/// Detach an attachment, deleting the underlying disk file & blob row only when no other attachment shares it.
+pub(crate) async fn detach_and_purge_exclusive(
+    db: &PgPool,
+    record_type: &str,
+    record_id: i64,
+    name: &str,
+) -> Result<(), ApiError> {
+    let Some((blob_id, key, _, _)) = find_attachment_blob(db, record_type, record_id, name).await?
+    else {
+        return Ok(());
+    };
+    let mut tx = db.begin().await?;
+    let locked_key: Option<String> =
+        sqlx::query_scalar("SELECT key FROM active_storage_blobs WHERE id = $1 FOR UPDATE")
+            .bind(blob_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let other_refs: i64 = sqlx::query_scalar(
+        "SELECT count(*)::bigint FROM active_storage_attachments
+         WHERE blob_id = $1 AND NOT (record_type = $2 AND record_id = $3 AND name = $4)",
+    )
+    .bind(blob_id)
+    .bind(record_type)
+    .bind(record_id)
+    .bind(name)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM active_storage_attachments WHERE record_type = $1 AND record_id = $2 AND name = $3",
+    )
+    .bind(record_type)
+    .bind(record_id)
+    .bind(name)
+    .execute(&mut *tx)
+    .await?;
+    if other_refs == 0
+        && let Some(k) = locked_key
+            .filter(|k| valid_key(k))
+            .or_else(|| valid_key(&key).then_some(key))
+    {
+        let path = blob_path(&k);
+        if let Err(e) = tokio::fs::remove_file(&path).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(io_err(e));
+        }
+        sqlx::query("DELETE FROM active_storage_blobs WHERE id = $1")
+            .bind(blob_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------- staging helpers for chunked conversation exports ----------
+
+fn valid_staging_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 80
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn staging_root() -> PathBuf {
+    storage_root().join("data-export-staging")
+}
+
+fn resolve_staging_dir(prefix: &str) -> Result<PathBuf, ApiError> {
+    let trimmed = prefix.trim_matches('/');
+    let mut dir = storage_root();
+    let mut parts = trimmed.split('/');
+    if parts.next() != Some("data-export-staging") {
+        return Err(ApiError::bad("Invalid staging prefix"));
+    }
+    dir = dir.join("data-export-staging");
+    for seg in parts {
+        if !valid_staging_segment(seg) {
+            return Err(ApiError::bad("Invalid staging prefix"));
+        }
+        dir = dir.join(seg);
+    }
+    Ok(dir)
+}
+
+pub(crate) fn staging_file_path(prefix: &str, filename: &str) -> Result<PathBuf, ApiError> {
+    if !matches!(filename, "conversations.csv" | "messages.jsonl") {
+        return Err(ApiError::bad("Invalid staging filename"));
+    }
+    Ok(resolve_staging_dir(prefix)?.join(filename))
+}
+
+pub(crate) async fn staging_write_file(
+    prefix: &str,
+    filename: &str,
+    src_path: &FsPath,
+) -> Result<(), ApiError> {
+    let dst = staging_file_path(prefix, filename)?;
+    if let Some(p) = dst.parent() {
+        tokio::fs::create_dir_all(p).await.map_err(io_err)?;
+    }
+    tokio::fs::copy(src_path, &dst).await.map_err(io_err)?;
+    Ok(())
+}
+
+pub(crate) async fn staging_delete_prefix(prefix: &str) -> Result<(), ApiError> {
+    let dir = resolve_staging_dir(prefix)?;
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+pub(crate) async fn staging_delete_export(export_id: i64) -> Result<(), ApiError> {
+    let dir = staging_root().join(export_id.to_string());
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(e)),
     }
 }
 
@@ -310,6 +549,32 @@ pub(crate) fn blob_url(blob_id: i64, filename: &str) -> String {
     )
 }
 
+fn dl_sig(blob_id: i64, exp: i64, disp: &str) -> String {
+    hex::encode(hmac_sha256(
+        secret().as_bytes(),
+        format!("dl:{blob_id}:{exp}:{disp}").as_bytes(),
+    ))[..32]
+        .to_string()
+}
+
+pub(crate) fn blob_download_url(blob_id: i64, filename: &str, expires_in_secs: i64) -> String {
+    let exp = chrono::Utc::now().timestamp() + expires_in_secs.max(1);
+    let disp = "attachment";
+    let sig = dl_sig(blob_id, exp, disp);
+    format!(
+        "/rails/active_storage/blobs/redirect/{}/{}?exp={exp}&disp={disp}&sig={sig}",
+        signed_id(blob_id),
+        pct(filename)
+    )
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ServeQuery {
+    exp: Option<i64>,
+    disp: Option<String>,
+    sig: Option<String>,
+}
+
 // ---------- serving ----------
 
 fn inline_ok(ct: &str) -> bool {
@@ -320,11 +585,38 @@ fn inline_ok(ct: &str) -> bool {
         || ct == "text/plain"
 }
 
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes()
+        .zip(b.bytes())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 async fn serve(
     State(st): State<AppState>,
     Path((signed, _filename)): Path<(String, String)>,
+    Query(q): Query<ServeQuery>,
 ) -> ApiResult<Response> {
     let blob_id = verify_signed_id(&signed).ok_or_else(ApiError::not_found)?;
+    let force_attachment = if q.exp.is_some() || q.disp.is_some() || q.sig.is_some() {
+        let (Some(exp), Some(disp), Some(sig)) = (q.exp, q.disp.as_deref(), q.sig.as_deref())
+        else {
+            return Err(ApiError::not_found());
+        };
+        if exp <= chrono::Utc::now().timestamp() {
+            return Err(ApiError::not_found());
+        }
+        let expected = dl_sig(blob_id, exp, disp);
+        if !ct_eq(sig, &expected) {
+            return Err(ApiError::not_found());
+        }
+        disp == "attachment"
+    } else {
+        false
+    };
     let row: Option<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT key, filename, content_type FROM active_storage_blobs WHERE id = $1",
     )
@@ -341,10 +633,10 @@ async fn serve(
     let ct = ct
         .filter(|c| !c.is_empty())
         .unwrap_or_else(|| "application/octet-stream".into());
-    let disp = if inline_ok(&ct) {
-        "inline"
-    } else {
+    let disp = if force_attachment || !inline_ok(&ct) {
         "attachment"
+    } else {
+        "inline"
     };
     let ascii: String = filename
         .chars()

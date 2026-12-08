@@ -23,7 +23,7 @@ trap cleanup EXIT
 
 initdb -D "$work/db" -U fixture -A trust --locale=C --encoding=UTF8 >/dev/null
 pg_ctl -D "$work/db" -l "$work/postgres.log" -o "-h '' -k $work -c timezone=UTC" start >/dev/null
-for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql migrations/0006_data_exports.sql migrations/0007_parity_extras.sql migrations/0008_chatwoot_4_20.sql; do
+for f in migrations/0001_schema.sql migrations/0002_pulsar_indexes.sql migrations/0003_pulsar_widget_token_floor.sql migrations/0004_pulsar_draft_messages.sql migrations/0005_pulsar_events.sql migrations/0006_data_exports.sql migrations/0007_parity_extras.sql migrations/0008_chatwoot_4_20.sql migrations/0009_chatwoot_4_20_3.sql migrations/0010_chatwoot_exports_shopify.sql; do
   psql -h "$work" -U fixture -d postgres -v ON_ERROR_STOP=1 -q -f "$f" >/dev/null
 done
 
@@ -152,13 +152,26 @@ st, mig, _ = req("POST", f"/platform/api/v1/accounts/{aid}/email_channel_migrati
 assert st == 200 and len(mig["results"]) == 2 and mig["results"][0]["status"] == "success" and mig["results"][1]["status"] == "success", (st, mig)
 
 # 5. Final Gap Parity: Data Exports, Billing/Enterprise Webhooks, Firecrawl Webhook, Slack Uploads, WA Call Hours, User Diagnostics
-st, exp, _ = req("POST", f"/api/v1/accounts/{aid}/data_exports", {"data_type": "contacts", "name": "All Contacts"}, sa_hdr)
-assert st == 200 and exp["status"] == "completed", (st, exp)
+st, exp, _ = req("POST", f"/api/v1/accounts/{aid}/data_exports", {"data_type": "contacts"}, sa_hdr)
+assert st == 200 and exp["status"] in ("pending", "processing", "completed"), (st, exp)
 eid = exp["id"]
+import time as _time
+for _ in range(40):
+    st, exp, _ = req("GET", f"/api/v1/accounts/{aid}/data_exports/{eid}", headers=sa_hdr)
+    assert st == 200, (st, exp)
+    if exp["status"] == "completed":
+        break
+    _time.sleep(0.1)
+assert exp["status"] == "completed" and exp["downloadable"] is True, exp
 st, exp_dl, _ = req("GET", f"/api/v1/accounts/{aid}/data_exports/{eid}/download", headers=sa_hdr)
 assert st == 200 and exp_dl["download_url"], (st, exp_dl)
 st, exp_re, _ = req("POST", f"/api/v1/accounts/{aid}/data_exports/{eid}/rerun", headers=sa_hdr)
 assert st == 200 and exp_re["id"] != eid, (st, exp_re)
+for _ in range(40):
+    st, exp_re_cur, _ = req("GET", f"/api/v1/accounts/{aid}/data_exports/{exp_re['id']}", headers=sa_hdr)
+    if exp_re_cur["status"] == "completed":
+        break
+    _time.sleep(0.1)
 
 st, bs, _ = req("GET", f"/enterprise/api/v1/accounts/{aid}/billing_summary", headers=sa_hdr)
 assert st == 200 and bs["plan"] == "Open Source Enterprise", (st, bs)

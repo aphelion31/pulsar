@@ -1,6 +1,8 @@
 // Chatwoot-style ReplyBox: Reply / Private Note tabs, Markdown toolbar, "/" Canned, "@" Mentions, Emoji Picker, KB Article insert, Voice Recorder, Attachments, Captain AI.
 import {
   BookOpen,
+  FileText,
+  Image as ImageIcon,
   Maximize2,
   Mic,
   Minimize2,
@@ -15,8 +17,16 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import Avatar from "~/components/next/Avatar";
 import { RichTextEditor } from "~/components/next/RichTextEditor";
-import { acct, api, type Agent, type Canned, type CannedFile, type Message } from "~/lib/api";
+import { acct, api, type Agent, type Canned, type CannedFile, type Conversation, type Inbox, type Message } from "~/lib/api";
+import {
+  adaptCannedResponse,
+  getCannedAttachments,
+  type AttachmentChannel,
+  type CannedPreviewFile,
+} from "~/lib/cannedResponseHelper";
 import { bytes } from "~/lib/format";
+import { t } from "~/lib/i18n";
+import { renderSafeMarkdown } from "~/lib/markdown";
 
 const EMOJI_GROUPS: Array<{ name: string; emojis: string[] }> = [
   { name: "Smileys", emojis: ["😀", "😄", "😊", "😉", "😍", "🥳", "🤔", "😅", "🙏", "👍", "👏", "❤️", "🎉", "🔥", "✨", "✅"] },
@@ -31,6 +41,8 @@ export function ReplyBox({
   accountId,
   conversationDisplayId,
   inboxId,
+  inbox,
+  conversation,
   inReplyTo,
   onClearReplyTo,
   onSent,
@@ -40,6 +52,8 @@ export function ReplyBox({
   accountId: number;
   conversationDisplayId: number;
   inboxId?: number;
+  inbox?: Inbox;
+  conversation?: Conversation;
   inReplyTo?: Message | null;
   onClearReplyTo?: () => void;
   onSent: (m: Message) => void;
@@ -63,6 +77,7 @@ export function ReplyBox({
   const [cannedList, setCannedList] = useState<Canned[]>([]);
   const [cannedOpen, setCannedOpen] = useState(false);
   const [cannedFilter, setCannedFilter] = useState("");
+  const [hoveredCannedId, setHoveredCannedId] = useState<number | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionFilter, setMentionFilter] = useState("");
@@ -182,16 +197,39 @@ export function ReplyBox({
     setMentionOpen(false);
   }
 
+  const attachmentChannel: AttachmentChannel | null = useMemo(() => {
+    const channelType = inbox?.channel_type;
+    const tiktokCaps = conversation?.additional_attributes?.tiktok_capabilities as
+      | { image_send?: boolean }
+      | undefined;
+    if (!note && channelType === "Channel::Tiktok" && tiktokCaps?.image_send === false) {
+      return null;
+    }
+    if (note) {
+      return { channelType: "Context::PrivateNote", isOnPrivateNote: true };
+    }
+    if (!channelType) {
+      return { channelType: "Channel::WebWidget" };
+    }
+    return {
+      channelType,
+      medium: inbox?.medium,
+      isInstagramChannel: channelType === "Channel::Instagram",
+      isOnPrivateNote: false,
+    };
+  }, [inbox, conversation, note]);
+
   function pickCanned(c: Canned) {
     const pos = textareaRef.current?.selectionStart ?? text.length;
     const before = text.slice(0, pos).replace(/(?:^|\s)\/[a-zA-Z0-9_-]*$/, (m) => (m.startsWith(" ") ? " " : ""));
     const after = text.slice(pos);
-    setText(before + c.content + after);
-    if (c.files?.length) {
+    const adapted = adaptCannedResponse(c, attachmentChannel);
+    setText(before + adapted.content + after);
+    if (attachmentChannel && adapted.attachments.length) {
       setSignedAttachments((prev) => {
         const seen = new Set(prev.map((x) => x.signed_id));
         const next = [...prev];
-        for (const f of c.files!) {
+        for (const f of adapted.attachments) {
           if (!seen.has(f.signed_id) && files.length + next.length < 15) {
             seen.add(f.signed_id);
             next.push(f);
@@ -201,6 +239,7 @@ export function ReplyBox({
       });
     }
     setCannedOpen(false);
+    setHoveredCannedId(null);
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
@@ -288,17 +327,32 @@ export function ReplyBox({
     }
   }
 
-  const filteredCanned = useMemo(
-    () =>
-      cannedList
-        .filter(
-          (c) =>
-            !cannedFilter ||
-            c.short_code.toLowerCase().includes(cannedFilter) ||
-            c.content.toLowerCase().includes(cannedFilter)
-        )
-        .slice(0, 8),
-    [cannedList, cannedFilter]
+  const filteredCanned = useMemo(() => {
+    return cannedList
+      .filter(
+        (c) =>
+          !cannedFilter ||
+          c.short_code.toLowerCase().includes(cannedFilter) ||
+          c.content.toLowerCase().includes(cannedFilter)
+      )
+      .slice(0, 8)
+      .map((c) => {
+        const previewFiles: CannedPreviewFile[] = !attachmentChannel
+          ? []
+          : (() => {
+              const { attachments, blockedFiles } = getCannedAttachments(c, attachmentChannel);
+              return [
+                ...attachments,
+                ...blockedFiles.map((f) => ({ ...f, isBlocked: true })),
+              ];
+            })();
+        return { ...c, previewFiles };
+      });
+  }, [cannedList, cannedFilter, attachmentChannel]);
+
+  const activeCanned = useMemo(
+    () => filteredCanned.find((c) => c.id === hoveredCannedId) ?? filteredCanned[0] ?? null,
+    [filteredCanned, hoveredCannedId]
   );
 
   const filteredAgents = useMemo(
@@ -332,29 +386,68 @@ export function ReplyBox({
       >
         {/* Popovers anchored above composer */}
         {cannedOpen && filteredCanned.length > 0 && (
-          <div className="absolute bottom-full left-3 mb-2 z-40 w-80 max-h-56 overflow-y-auto rounded-xl border border-n-weak bg-n-solid-1 p-1.5 shadow-xl">
-            <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">
-              Canned Responses
+          <div className="absolute bottom-full left-3 mb-2 z-40 flex w-[36rem] max-w-[92vw] overflow-hidden rounded-xl border border-n-weak bg-n-solid-1 shadow-xl">
+            <div className="w-60 shrink-0 max-h-64 overflow-y-auto border-r border-n-weak p-1.5">
+              <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">
+                Canned Responses
+              </div>
+              {filteredCanned.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onMouseEnter={() => setHoveredCannedId(c.id)}
+                  onFocus={() => setHoveredCannedId(c.id)}
+                  onClick={() => pickCanned(c)}
+                  className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left ${
+                    activeCanned?.id === c.id ? "bg-n-alpha-2" : "hover:bg-n-alpha-2"
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
+                    {c.previewFiles.some((file) => !file.isBlocked) && (
+                      <Paperclip className="size-3 shrink-0 text-n-slate-10" />
+                    )}
+                  </div>
+                  <span className="truncate text-xs text-n-slate-11">{c.content}</span>
+                </button>
+              ))}
             </div>
-            {filteredCanned.map((c) => (
-              <button
-                key={c.id}
-                type="button"
-                onClick={() => pickCanned(c)}
-                className="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-n-alpha-2"
-              >
-                <div className="flex w-full items-center justify-between gap-2">
-                  <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
-                  {(c.files?.length ?? 0) > 0 && (
-                    <span className="inline-flex items-center gap-0.5 text-[11px] text-n-slate-10">
-                      <Paperclip className="size-3" />
-                      {c.files!.length}
-                    </span>
-                  )}
-                </div>
-                <span className="truncate text-xs text-n-slate-11">{c.content}</span>
-              </button>
-            ))}
+            {activeCanned && (
+              <div className="flex min-w-0 flex-1 flex-col justify-between max-h-64 overflow-y-auto p-3">
+                <div
+                  className="prose prose-sm max-w-none text-xs text-n-slate-12"
+                  dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(activeCanned.content || "") }}
+                />
+                {activeCanned.previewFiles.length > 0 && (
+                  <ul className="sticky bottom-0 -mx-3 -mb-3 mt-3 flex flex-wrap gap-1.5 border-t border-n-weak bg-n-solid-1 px-3 py-2">
+                    {activeCanned.previewFiles.map((file) => {
+                      const title = file.isBlocked
+                        ? t("CANNED_MGMT.PREVIEW.CHANGES.FILE_BLOCKED", { fileName: file.filename })
+                        : file.filename;
+                      const isImage = file.content_type?.startsWith("image/");
+                      return (
+                        <li
+                          key={file.signed_id}
+                          title={title}
+                          className={`inline-flex max-w-44 items-center gap-1.5 rounded-md border border-n-weak bg-n-solid-2 px-2 py-1 text-[11px] text-n-slate-12 ${
+                            file.isBlocked ? "opacity-50" : ""
+                          }`}
+                        >
+                          {isImage ? (
+                            <ImageIcon className="size-3 shrink-0 text-n-slate-10" />
+                          ) : (
+                            <FileText className="size-3 shrink-0 text-n-slate-10" />
+                          )}
+                          <span className={`truncate max-w-40 ${file.isBlocked ? "line-through" : ""}`}>
+                            {file.filename}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            )}
           </div>
         )}
 
