@@ -32,6 +32,48 @@ pub async fn run_once(st: &AppState) -> anyhow::Result<()> {
     auto_resolve(st).await?;
     dispatch_scheduled_campaigns(st).await?;
     crate::sla::evaluate_open_slas(st).await?;
+    maybe_run_export_housekeeping(st).await?;
+    Ok(())
+}
+
+async fn maybe_run_export_housekeeping(st: &AppState) -> anyhow::Result<()> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+    static LAST_HOURLY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+    static LAST_DAILY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+    let hourly_secs: u64 = std::env::var("PULSAR_EXPORT_RECOVERY_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3600);
+    let daily_secs: u64 = std::env::var("PULSAR_EXPORT_EXPIRE_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(86400);
+
+    let run_hourly = {
+        let mut g = LAST_HOURLY.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        let due = g.is_none_or(|t| t.elapsed() >= Duration::from_secs(hourly_secs));
+        if due {
+            *g = Some(Instant::now());
+        }
+        due
+    };
+    if run_hourly {
+        crate::data_exports::jobs::recover_data_exports(st).await?;
+    }
+
+    let run_daily = {
+        let mut g = LAST_DAILY.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        let due = g.is_none_or(|t| t.elapsed() >= Duration::from_secs(daily_secs));
+        if due {
+            *g = Some(Instant::now());
+        }
+        due
+    };
+    if run_daily {
+        crate::data_exports::jobs::expire_data_exports(st).await?;
+    }
     Ok(())
 }
 

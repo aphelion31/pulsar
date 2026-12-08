@@ -31,6 +31,393 @@ use crate::{
 
 const REQUIRED_SCOPES: &str = "read_customers,read_orders,read_fulfillments";
 const SHOPIFY_API_VERSION: &str = "2025-01";
+const REFRESH_WINDOW_SECS: i64 = 60;
+const TOKEN_REQUEST_TIMEOUT_SECS: u64 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShopifyTokenError {
+    ReauthorizationRequired,
+    UpdateInProgress,
+    RenewalFailed,
+    CredentialsChanged,
+}
+
+impl ShopifyTokenError {
+    pub(crate) fn message(&self) -> &'static str {
+        match self {
+            Self::ReauthorizationRequired => "Reconnect your Shopify store to continue",
+            Self::UpdateInProgress => "Shopify credentials are being updated. Try again shortly.",
+            Self::RenewalFailed => "Shopify could not renew its access token",
+            Self::CredentialsChanged => {
+                "Shopify credentials changed while renewing the access token"
+            }
+        }
+    }
+}
+
+struct ExpiringTokenData {
+    access_token: String,
+    refresh_token: String,
+    scope: String,
+    access_token_expires_at: i64,
+    refresh_token_expires_at: i64,
+}
+
+struct ShopTokenLock {
+    conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+    key: String,
+}
+
+impl ShopTokenLock {
+    async fn try_acquire(db: &PgPool, shop: &str) -> Result<Option<Self>, sqlx::Error> {
+        let mut conn = db.acquire().await?;
+        let key = format!("shopify_offline_token:{shop}");
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1)::bigint)")
+            .bind(&key)
+            .fetch_one(&mut *conn)
+            .await?;
+        if locked {
+            Ok(Some(Self { conn, key }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn release(mut self) {
+        let _ = sqlx::query("SELECT pg_advisory_unlock(hashtext($1)::bigint)")
+            .bind(&self.key)
+            .execute(&mut *self.conn)
+            .await;
+    }
+}
+
+fn shopify_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(TOKEN_REQUEST_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_default()
+}
+
+fn parse_expiring_token_payload(
+    v: &Value,
+    fallback_scope: Option<&str>,
+) -> Option<ExpiringTokenData> {
+    let access_token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let refresh_token = v
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let scope = v
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(fallback_scope)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let expires_in = v
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)?;
+    let refresh_expires_in = v
+        .get("refresh_token_expires_in")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)?;
+    let now_ts = chrono::Utc::now().timestamp();
+    Some(ExpiringTokenData {
+        access_token,
+        refresh_token,
+        scope,
+        access_token_expires_at: now_ts + expires_in,
+        refresh_token_expires_at: now_ts + refresh_expires_in,
+    })
+}
+
+fn is_invalid_grant_response(status: reqwest::StatusCode, body: &Value) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED
+        || body.get("error").and_then(Value::as_str) == Some("invalid_grant")
+}
+
+async fn exchange_expiring_code(
+    shop: &str,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    redirect_uri: &str,
+) -> Result<ExpiringTokenData, ()> {
+    let token_url = format!("{}/admin/oauth/access_token", shopify_api_base(shop));
+    let resp = shopify_http_client()
+        .post(&token_url)
+        .header("Content-Type", "application/json")
+        .body(
+            json!({
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": code,
+                "redirect_uri": redirect_uri,
+                "expiring": 1,
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Shopify callback token exchange error: {e}");
+        })?;
+    if !resp.status().is_success() {
+        tracing::error!(
+            "Shopify callback token exchange failed: HTTP {}",
+            resp.status()
+        );
+        return Err(());
+    }
+    let token_json: Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    parse_expiring_token_payload(&token_json, None).ok_or_else(|| {
+        tracing::error!("Shopify callback error: invalid expiring token response");
+    })
+}
+
+fn access_token_refresh_due(settings: &Value, now_ts: i64) -> bool {
+    let Some(exp) = settings
+        .get("access_token_expires_at")
+        .and_then(Value::as_i64)
+    else {
+        return false;
+    };
+    exp <= now_ts + REFRESH_WINDOW_SECS
+}
+
+async fn resolve_shopify_access_token(
+    db: &PgPool,
+    hook_id: i64,
+) -> Result<String, Result<ShopifyTokenError, ApiError>> {
+    let row: Option<(
+        Option<i32>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    )> = sqlx::query_as(
+        "SELECT status, reference_id, access_token, shopify_refresh_token, settings
+             FROM integrations_hooks WHERE id = $1::bigint",
+    )
+    .bind(hook_id)
+    .fetch_optional(db)
+    .await
+    .map_err(ApiError::from)
+    .map_err(Err)?;
+    let (status, shop_opt, stored_tok, stored_refresh, settings_opt) =
+        row.ok_or(Err(ApiError::not_found()))?;
+    if status != Some(1) {
+        return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+    }
+    let shop = shop_opt
+        .filter(|s| !s.is_empty())
+        .ok_or(Err(ApiError::not_found()))?;
+    let tok_enc = stored_tok
+        .filter(|s| !s.is_empty())
+        .ok_or(Ok(ShopifyTokenError::ReauthorizationRequired))?;
+    let settings = settings_opt.unwrap_or_else(|| json!({}));
+    let now_ts = chrono::Utc::now().timestamp();
+    if !access_token_refresh_due(&settings, now_ts) {
+        let plain = ar_encryption::decrypt_deterministic(&tok_enc).map_err(Err)?;
+        if plain.is_empty() {
+            return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+        }
+        return Ok(plain);
+    }
+
+    // Custom apps use non-expiring tokens unless expires metadata was recorded.
+    if settings.get("custom_app_id").is_some_and(|v| !v.is_null()) {
+        return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+    }
+
+    let lock = match ShopTokenLock::try_acquire(db, &shop)
+        .await
+        .map_err(ApiError::from)
+        .map_err(Err)?
+    {
+        Some(l) => l,
+        None => {
+            // Contention fallback: if a sibling worker just refreshed, return still-valid token.
+            let latest: Option<(Option<i32>, Option<String>, Option<Value>)> = sqlx::query_as(
+                "SELECT status, access_token, settings FROM integrations_hooks WHERE id = $1::bigint",
+            )
+            .bind(hook_id)
+            .fetch_optional(db)
+            .await
+            .map_err(ApiError::from)
+            .map_err(Err)?;
+            if let Some((Some(1), Some(tok), Some(s))) = latest
+                && !tok.is_empty()
+                && s.get("custom_app_id").is_none_or(Value::is_null)
+                && s.get("access_token_expires_at")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|exp| exp > chrono::Utc::now().timestamp())
+            {
+                return ar_encryption::decrypt_deterministic(&tok).map_err(Err);
+            }
+            return Err(Ok(ShopifyTokenError::UpdateInProgress));
+        }
+    };
+
+    let res = refresh_under_lock(db, hook_id, &shop, stored_refresh.as_deref()).await;
+    lock.release().await;
+    res
+}
+
+async fn refresh_under_lock(
+    db: &PgPool,
+    hook_id: i64,
+    shop: &str,
+    _initial_refresh: Option<&str>,
+) -> Result<String, Result<ShopifyTokenError, ApiError>> {
+    let row: Option<(Option<i32>, Option<String>, Option<String>, Option<Value>)> = sqlx::query_as(
+        "SELECT status, access_token, shopify_refresh_token, settings
+             FROM integrations_hooks WHERE id = $1::bigint",
+    )
+    .bind(hook_id)
+    .fetch_optional(db)
+    .await
+    .map_err(ApiError::from)
+    .map_err(Err)?;
+    let (status, tok_opt, refresh_opt, settings_opt) =
+        row.ok_or(Ok(ShopifyTokenError::ReauthorizationRequired))?;
+    let settings = settings_opt.unwrap_or_else(|| json!({}));
+    if status != Some(1)
+        || tok_opt.as_deref().is_none_or(str::is_empty)
+        || settings.get("custom_app_id").is_some_and(|v| !v.is_null())
+    {
+        return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    if !access_token_refresh_due(&settings, now_ts) {
+        return ar_encryption::decrypt_deterministic(tok_opt.as_deref().unwrap_or("")).map_err(Err);
+    }
+
+    let refresh_enc = refresh_opt
+        .filter(|s| !s.is_empty())
+        .ok_or(Ok(ShopifyTokenError::ReauthorizationRequired))?;
+    let refresh_exp = settings
+        .get("refresh_token_expires_at")
+        .and_then(Value::as_i64);
+    if refresh_exp.is_none_or(|exp| exp <= now_ts) {
+        return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+    }
+    let plain_refresh = ar_encryption::decrypt(&refresh_enc);
+    if plain_refresh.is_empty() {
+        return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+    }
+    let installation_id = settings
+        .get("installation_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let prev_scope = settings
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let client_id = config_value(db, "SHOPIFY_CLIENT_ID")
+        .await
+        .unwrap_or_default();
+    let client_secret = config_value(db, "SHOPIFY_CLIENT_SECRET")
+        .await
+        .unwrap_or_default();
+    if client_id.is_empty() || client_secret.is_empty() {
+        return Err(Ok(ShopifyTokenError::RenewalFailed));
+    }
+
+    let token_url = format!("{}/admin/oauth/access_token", shopify_api_base(shop));
+    let resp = shopify_http_client()
+        .post(&token_url)
+        .header("Content-Type", "application/json")
+        .body(
+            json!({
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "refresh_token",
+                "refresh_token": plain_refresh,
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .map_err(|_| Ok(ShopifyTokenError::RenewalFailed))?;
+
+    let status_code = resp.status();
+    let body_json: Value = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or(Value::Null);
+    if !status_code.is_success() {
+        if is_invalid_grant_response(status_code, &body_json) {
+            return Err(Ok(ShopifyTokenError::ReauthorizationRequired));
+        }
+        return Err(Ok(ShopifyTokenError::RenewalFailed));
+    }
+    let Some(new_tokens) = parse_expiring_token_payload(&body_json, prev_scope.as_deref()) else {
+        return Err(Ok(ShopifyTokenError::RenewalFailed));
+    };
+
+    let enc_access = ar_encryption::encrypt_deterministic(&new_tokens.access_token).map_err(Err)?;
+    let enc_refresh = ar_encryption::encrypt(&new_tokens.refresh_token);
+
+    let mut tx = db.begin().await.map_err(ApiError::from).map_err(Err)?;
+    let cur: Option<(Option<i32>, Option<String>, Option<Value>)> = sqlx::query_as(
+        "SELECT status, shopify_refresh_token, settings FROM integrations_hooks WHERE id = $1::bigint FOR UPDATE",
+    )
+    .bind(hook_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(ApiError::from)
+    .map_err(Err)?;
+
+    let Some((Some(1), Some(cur_refresh), Some(mut cur_settings))) = cur else {
+        return Err(Ok(ShopifyTokenError::CredentialsChanged));
+    };
+    let cur_install = cur_settings
+        .get("installation_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if cur_install != installation_id || cur_refresh != refresh_enc {
+        return Err(Ok(ShopifyTokenError::CredentialsChanged));
+    }
+
+    if !cur_settings.is_object() {
+        cur_settings = json!({});
+    }
+    cur_settings["scope"] = json!(new_tokens.scope);
+    cur_settings["access_token_expires_at"] = json!(new_tokens.access_token_expires_at);
+    cur_settings["refresh_token_expires_at"] = json!(new_tokens.refresh_token_expires_at);
+
+    sqlx::query(
+        "UPDATE integrations_hooks
+         SET access_token = $2, shopify_refresh_token = $3, settings = $4, updated_at = now()
+         WHERE id = $1::bigint",
+    )
+    .bind(hook_id)
+    .bind(&enc_access)
+    .bind(&enc_refresh)
+    .bind(&cur_settings)
+    .execute(&mut *tx)
+    .await
+    .map_err(ApiError::from)
+    .map_err(Err)?;
+    tx.commit().await.map_err(ApiError::from).map_err(Err)?;
+
+    Ok(new_tokens.access_token)
+}
 
 pub fn account_routes() -> Router<AppState> {
     Router::new()
@@ -310,8 +697,8 @@ async fn orders(
     }
     require_account(&st.db, &user, account_id).await?;
 
-    let (reference_id, stored_token): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT reference_id, access_token FROM integrations_hooks
+    let (hook_id, shop_opt): (i64, Option<String>) = sqlx::query_as(
+        "SELECT id::bigint, reference_id FROM integrations_hooks
          WHERE account_id = $1::bigint AND app_id = 'shopify' AND status = 1 ORDER BY id LIMIT 1",
     )
     .bind(account_id)
@@ -319,16 +706,20 @@ async fn orders(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let shop = reference_id
+    let shop = shop_opt
         .filter(|s| !s.is_empty())
         .ok_or_else(ApiError::not_found)?;
-    let access_token = match stored_token {
-        Some(t) => ar_encryption::decrypt_deterministic(&t)?,
-        None => String::new(),
+    let access_token = match resolve_shopify_access_token(&st.db, hook_id).await {
+        Ok(t) => t,
+        Err(Ok(tok_err)) => {
+            return Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "error": tok_err.message() })),
+            )
+                .into_response());
+        }
+        Err(Err(api_err)) => return Err(api_err),
     };
-    let access_token = Some(access_token)
-        .filter(|t| !t.is_empty())
-        .ok_or_else(ApiError::not_found)?;
 
     let contact = match q.contact_id {
         Some(cid) => {
@@ -605,63 +996,34 @@ async fn callback(
         return Redirect::to(&error_redirect());
     }
 
-    let token_url = format!("{}/admin/oauth/access_token", shopify_api_base(&norm_shop));
-    let client = reqwest::Client::new();
-    let resp = match client
-        .post(&token_url)
-        .header("Content-Type", "application/json")
-        .body(
-            json!({
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "code": code,
-            })
-            .to_string(),
-        )
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        Ok(r) => {
-            tracing::error!(
-                "Shopify callback token exchange failed: HTTP {}",
-                r.status()
-            );
-            return Redirect::to(&error_redirect());
-        }
-        Err(e) => {
-            tracing::error!("Shopify callback token exchange error: {e}");
+    let redirect_uri = format!("{frontend}/shopify/callback");
+    let lock = match ShopTokenLock::try_acquire(&st.db, &norm_shop).await {
+        Ok(Some(l)) => l,
+        _ => {
+            tracing::error!("Shopify callback lock contention for {norm_shop}");
             return Redirect::to(&error_redirect());
         }
     };
 
-    let token_json: Value = resp
-        .text()
-        .await
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or(Value::Null);
-    let Some(access_token) = token_json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
+    let Ok(tokens) =
+        exchange_expiring_code(&norm_shop, &client_id, &client_secret, code, &redirect_uri).await
     else {
-        tracing::error!("Shopify callback error: access_token missing from response");
+        lock.release().await;
         return Redirect::to(&error_redirect());
     };
-    let scope = token_json
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    // Integrations::Hook encrypts access_token deterministically (only when all 3 keys are set).
-    let Ok(encrypted_token) = ar_encryption::encrypt_deterministic(access_token) else {
+    // Integrations::Hook encrypts access_token deterministically and refresh_token non-deterministically.
+    let Ok(encrypted_token) = ar_encryption::encrypt_deterministic(&tokens.access_token) else {
+        lock.release().await;
         tracing::error!("Shopify callback error: token encryption failed");
         return Redirect::to(&error_redirect());
     };
+    let encrypted_refresh = ar_encryption::encrypt(&tokens.refresh_token);
     let settings = json!({
-        "scope": scope,
+        "scope": tokens.scope,
         "connected_at": chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
         "installation_id": uuid::Uuid::new_v4().to_string(),
+        "access_token_expires_at": tokens.access_token_expires_at,
+        "refresh_token_expires_at": tokens.refresh_token_expires_at,
     });
 
     let existing_id: Option<i64> = sqlx::query_scalar(
@@ -677,11 +1039,12 @@ async fn callback(
         Some(id) => {
             sqlx::query(
                 "UPDATE integrations_hooks
-                 SET access_token = $2, status = 1, reference_id = $3, settings = $4, updated_at = now()
+                 SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now()
                  WHERE id = $1::bigint",
             )
             .bind(id)
             .bind(&encrypted_token)
+            .bind(&encrypted_refresh)
             .bind(&norm_shop)
             .bind(&settings)
             .execute(&st.db)
@@ -689,17 +1052,19 @@ async fn callback(
         }
         None => {
             sqlx::query(
-                "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, settings, created_at, updated_at)
-                 VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, $4, now(), now())",
+                "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, shopify_refresh_token, settings, created_at, updated_at)
+                 VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, $4, $5, now(), now())",
             )
             .bind(aid)
             .bind(&norm_shop)
             .bind(&encrypted_token)
+            .bind(&encrypted_refresh)
             .bind(&settings)
             .execute(&st.db)
             .await
         }
     };
+    lock.release().await;
     if let Err(e) = db_res {
         tracing::error!("Shopify callback DB error: {e}");
         return Redirect::to(&error_redirect());
@@ -985,11 +1350,21 @@ async fn complete_install(
         .ok_or_else(|| ApiError::bad("Missing Shopify access token"))?;
     let enc_token = ar_encryption::encrypt_deterministic(access_token)
         .map_err(|_| ApiError::bad("Token encryption failed"))?;
-    let settings = json!({
+    let enc_refresh = claims["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ar_encryption::encrypt);
+    let mut settings = json!({
         "scope": claims["scope"].as_str().unwrap_or(REQUIRED_SCOPES),
         "connected_at": chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
         "installation_id": uuid::Uuid::new_v4().to_string(),
     });
+    if let Some(exp) = claims["access_token_expires_at"].as_i64() {
+        settings["access_token_expires_at"] = json!(exp);
+    }
+    if let Some(rexp) = claims["refresh_token_expires_at"].as_i64() {
+        settings["refresh_token_expires_at"] = json!(rexp);
+    }
     let existing_id: Option<i64> = sqlx::query_scalar(
         "SELECT id::bigint FROM integrations_hooks WHERE account_id = $1::bigint AND app_id = 'shopify' ORDER BY id LIMIT 1",
     )
@@ -999,10 +1374,11 @@ async fn complete_install(
     match existing_id {
         Some(id) => {
             sqlx::query(
-                "UPDATE integrations_hooks SET access_token = $2, status = 1, reference_id = $3, settings = $4, updated_at = now() WHERE id = $1::bigint",
+                "UPDATE integrations_hooks SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now() WHERE id = $1::bigint",
             )
             .bind(id)
             .bind(&enc_token)
+            .bind(enc_refresh.as_deref())
             .bind(&shop)
             .bind(&settings)
             .execute(&st.db)
@@ -1010,12 +1386,13 @@ async fn complete_install(
         }
         None => {
             sqlx::query(
-                "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, settings, created_at, updated_at)
-                 VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, $4, now(), now())",
+                "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, shopify_refresh_token, settings, created_at, updated_at)
+                 VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, $4, $5, now(), now())",
             )
             .bind(account_id)
             .bind(&shop)
             .bind(&enc_token)
+            .bind(enc_refresh.as_deref())
             .bind(&settings)
             .execute(&st.db)
             .await?;
@@ -1104,8 +1481,8 @@ async fn custom_callback(
     .execute(&st.db)
     .await;
     let _ = sqlx::query(
-        "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, settings, created_at, updated_at)
-         VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, $4, now(), now())",
+        "INSERT INTO integrations_hooks (account_id, app_id, hook_type, status, reference_id, access_token, shopify_refresh_token, settings, created_at, updated_at)
+         VALUES ($1::bigint, 'shopify', 0, 1, $2, $3, NULL, $4, now(), now())",
     )
     .bind(account_id)
     .bind(&shop_domain)
@@ -1152,7 +1529,10 @@ async fn custom_webhook_events(
     Ok(StatusCode::OK)
 }
 
-async fn shopify_public_hook(db: &PgPool, account_id: i64) -> Result<(i64, String, Value), ApiError> {
+async fn shopify_public_hook(
+    db: &PgPool,
+    account_id: i64,
+) -> Result<(i64, String, Value), ApiError> {
     let row: Option<(i64, Option<String>, Option<Value>)> = sqlx::query_as(
         "SELECT id::bigint, reference_id, settings FROM integrations_hooks
          WHERE account_id = $1::bigint AND app_id = 'shopify' AND status = 1
@@ -1173,7 +1553,9 @@ fn shopify_theme_editor_url(shop: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        Some(format!("https://{s}/admin/themes/current/editor?context=apps"))
+        Some(format!(
+            "https://{s}/admin/themes/current/editor?context=apps"
+        ))
     }
 }
 
@@ -1223,7 +1605,12 @@ async fn storefront_widget_update(
     let inbox_id = body["inbox_id"]
         .as_i64()
         .filter(|id| *id > 0)
-        .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "inbox_id is invalid".into()))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "inbox_id is invalid".into(),
+            )
+        })?;
     let website_token: Option<String> = sqlx::query_scalar(
         "SELECT w.website_token FROM inboxes i
          JOIN channel_web_widgets w ON w.id = i.channel_id AND i.channel_type = 'Channel::WebWidget'
@@ -1234,17 +1621,23 @@ async fn storefront_widget_update(
     .bind(inbox_id)
     .fetch_optional(&st.db)
     .await?;
-    let website_token = website_token
-        .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "WebWidget inbox not found".into()))?;
+    let website_token = website_token.ok_or_else(|| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "WebWidget inbox not found".into(),
+        )
+    })?;
     if !settings.is_object() {
         settings = json!({});
     }
     settings["storefront_widget_website_token"] = json!(website_token);
-    sqlx::query("UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint")
-        .bind(hook_id)
-        .bind(settings)
-        .execute(&st.db)
-        .await?;
+    sqlx::query(
+        "UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint",
+    )
+    .bind(hook_id)
+    .bind(settings)
+    .execute(&st.db)
+    .await?;
     Ok(Json(json!({
         "inbox_id": inbox_id,
         "theme_editor_url": shopify_theme_editor_url(&shop),
@@ -1285,6 +1678,51 @@ mod tests {
         assert_eq!(out["total_price"], "49.50");
         assert_eq!(out["financial_status"], "paid");
         assert_eq!(out["fulfillment_status"], "partial");
-        assert_eq!(out["admin_url"], "https://demo.myshopify.com/admin/orders/9001");
+        assert_eq!(
+            out["admin_url"],
+            "https://demo.myshopify.com/admin/orders/9001"
+        );
+    }
+
+    #[test]
+    fn shopify_expiring_token_parsing_and_window() {
+        assert!(parse_expiring_token_payload(&json!({ "access_token": "x" }), None).is_none());
+        let parsed = parse_expiring_token_payload(
+            &json!({
+                "access_token": "shpat_1",
+                "refresh_token": "shprt_1",
+                "scope": "read_orders",
+                "expires_in": 3600,
+                "refresh_token_expires_in": 86400
+            }),
+            None,
+        )
+        .unwrap();
+        assert_eq!(parsed.access_token, "shpat_1");
+        assert_eq!(parsed.refresh_token, "shprt_1");
+        assert_eq!(parsed.scope, "read_orders");
+
+        let now = chrono::Utc::now().timestamp();
+        assert!(!access_token_refresh_due(&json!({}), now));
+        assert!(access_token_refresh_due(
+            &json!({ "access_token_expires_at": now + 60 }),
+            now
+        ));
+        assert!(!access_token_refresh_due(
+            &json!({ "access_token_expires_at": now + 61 }),
+            now
+        ));
+        assert!(is_invalid_grant_response(
+            reqwest::StatusCode::UNAUTHORIZED,
+            &json!({})
+        ));
+        assert!(is_invalid_grant_response(
+            reqwest::StatusCode::BAD_REQUEST,
+            &json!({ "error": "invalid_grant" })
+        ));
+        assert!(!is_invalid_grant_response(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({})
+        ));
     }
 }

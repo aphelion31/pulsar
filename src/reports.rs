@@ -986,7 +986,7 @@ async fn reports_conversations_summary(
             ("content-type", "text/csv"),
             (
                 "content-disposition",
-                "attachment; filename=conversations_summary.csv",
+                "attachment; filename=conversations_summary_report.csv",
             ),
         ],
         csv_content,
@@ -1772,7 +1772,11 @@ async fn reports_drilldown(
                 ("conversation", total, total, items)
             }
             "incoming_messages_count" | "outgoing_messages_count" => {
-                let mtype = if metric == "incoming_messages_count" { 0 } else { 1 };
+                let mtype = if metric == "incoming_messages_count" {
+                    0
+                } else {
+                    1
+                };
                 let (total, conv_cnt): (i64, i64) = sqlx::query_as(&format!(
                     "SELECT COUNT(m.id)::bigint, COUNT(DISTINCT m.conversation_id)::bigint
                      FROM messages m
@@ -2058,7 +2062,8 @@ async fn reports_inbox_label_matrix(
 
     let label_titles: Vec<&str> = labels.iter().map(|(_, t)| t.as_str()).collect();
     let inbox_ids: Vec<i64> = inboxes.iter().map(|(id, _)| *id).collect();
-    let mut counts: std::collections::HashMap<(i64, String), i64> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<(i64, String), i64> =
+        std::collections::HashMap::new();
     if !inbox_ids.is_empty() && !label_titles.is_empty() {
         let rows: Vec<(i64, String, i64)> = sqlx::query_as(
             "SELECT c.inbox_id::bigint, t.name, COUNT(*)::bigint
@@ -2350,10 +2355,7 @@ mod tests {
         };
         let (since, until, exclusive_end) = drilldown_bounds(&params);
         assert!(exclusive_end);
-        assert_eq!(
-            since.expect("since").and_utc().timestamp(),
-            bucket_start
-        );
+        assert_eq!(since.expect("since").and_utc().timestamp(), bucket_start);
         assert_eq!(
             until.expect("until").and_utc().timestamp(),
             bucket_start + 3600

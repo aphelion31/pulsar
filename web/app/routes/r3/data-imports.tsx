@@ -196,13 +196,18 @@ type ExportRecord = {
   data_type: string;
   status: string;
   processed_records: number;
-  file_url: string | null;
+  total_records: number | null;
+  file_format: "csv" | "zip";
+  downloadable: boolean;
+  can_retry: boolean;
+  can_rerun: boolean;
   created_at: string | number;
 };
 
 function DataExportsPanel({ accountId }: { accountId: number }) {
   const [exports, setExports] = useState<ExportRecord[]>([]);
-  const [dataType, setDataType] = useState<"contacts" | "conversations" | "messages">("contacts");
+  const [dataType, setDataType] = useState<"contacts" | "conversations">("contacts");
+  const [includeHistory, setIncludeHistory] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const expBase = `${acct(accountId)}/data_exports`;
@@ -222,11 +227,24 @@ function DataExportsPanel({ accountId }: { accountId: number }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [expBase]);
 
+  useEffect(() => {
+    if (!exports.some((e) => e.status === "pending" || e.status === "processing")) return;
+    const timer = setInterval(() => {
+      void loadExports();
+    }, 2000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exports, expBase]);
+
   async function triggerExport() {
     setBusy(true);
     setErr("");
     try {
-      await api(expBase, { method: "POST", json: { data_type: dataType } });
+      const payload =
+        dataType === "conversations"
+          ? { data_type: "conversations", include_message_history: includeHistory }
+          : { data_type: "contacts" };
+      await api(expBase, { method: "POST", json: payload });
       await loadExports();
     } catch (e) {
       setErr(e instanceof Error ? e.message : "Export failed");
@@ -235,16 +253,40 @@ function DataExportsPanel({ accountId }: { accountId: number }) {
     }
   }
 
+  async function retryExport(id: number) {
+    setErr("");
+    try {
+      await api(`${expBase}/${id}/retry`, { method: "POST" });
+      await loadExports();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Retry failed");
+    }
+  }
+
   async function rerunExport(id: number) {
     setErr("");
-    await api(`${expBase}/${id}/rerun`, { method: "POST" });
-    await loadExports();
+    try {
+      await api(`${expBase}/${id}/rerun`, { method: "POST" });
+      await loadExports();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Rerun failed");
+    }
+  }
+
+  async function downloadExport(ex: ExportRecord) {
+    setErr("");
+    try {
+      const res = await api<{ download_url: string }>(`${expBase}/${ex.id}/download`);
+      if (res.download_url) window.open(res.download_url, "_blank", "noopener,noreferrer");
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Download failed");
+    }
   }
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-surface p-4">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <select
             aria-label="Export Data Type"
             value={dataType}
@@ -252,17 +294,26 @@ function DataExportsPanel({ accountId }: { accountId: number }) {
             className="h-9 rounded-lg border border-line bg-bg px-3 text-sm text-ink"
           >
             <option value="contacts">Contacts CSV</option>
-            <option value="conversations">Conversations CSV</option>
-            <option value="messages">Messages CSV</option>
+            <option value="conversations">Conversations</option>
           </select>
+          {dataType === "conversations" && (
+            <label className="inline-flex items-center gap-2 text-xs text-ink-2">
+              <input
+                type="checkbox"
+                checked={includeHistory}
+                onChange={(e) => setIncludeHistory(e.target.checked)}
+              />
+              Include message history (ZIP)
+            </label>
+          )}
           <Button onClick={() => void triggerExport()} disabled={busy}>
-            {busy ? "Generating..." : "Export CSV"}
+            {busy ? "Scheduling..." : "Start Export"}
           </Button>
         </div>
       </div>
       {err && <p className="text-sm text-red-600">{err}</p>}
       {exports.length === 0 ? (
-        <Card icon="⇪" title={t(`${PREFIX}EXPORT.TITLE`)} body="Generate a CSV export of your contacts, conversations, or messages." />
+        <Card icon="⇪" title={t(`${PREFIX}EXPORT.TITLE`)} body="Generate an export of your contacts or conversations." />
       ) : (
         <ul className="divide-y divide-line border-y border-line">
           {exports.map((ex) => (
@@ -275,18 +326,38 @@ function DataExportsPanel({ accountId }: { accountId: number }) {
                   {ex.name}
                 </Link>
                 <div className="text-[12px] text-ink-3 capitalize">
-                  {ex.data_type} · {ex.status} · {ex.processed_records} records
+                  {ex.data_type} · {ex.file_format?.toUpperCase() || "CSV"} · {ex.status} · {ex.processed_records}
+                  {ex.total_records !== null ? ` / ${ex.total_records}` : ""} records
                 </div>
               </div>
               <div className="flex items-center gap-3 text-[13px]">
-                {ex.file_url && (
-                  <a href={ex.file_url} className="font-medium text-accent hover:underline">
-                    Download CSV
-                  </a>
+                {ex.downloadable && (
+                  <button
+                    type="button"
+                    onClick={() => void downloadExport(ex)}
+                    className="font-medium text-accent hover:underline"
+                  >
+                    Download {ex.file_format?.toUpperCase() || "CSV"}
+                  </button>
                 )}
-                <button onClick={() => void rerunExport(ex.id)} className="text-ink-2 hover:text-ink">
-                  Rerun
-                </button>
+                {ex.can_retry && (
+                  <button
+                    type="button"
+                    onClick={() => void retryExport(ex.id)}
+                    className="text-ink-2 hover:text-ink"
+                  >
+                    Retry
+                  </button>
+                )}
+                {ex.can_rerun && (
+                  <button
+                    type="button"
+                    onClick={() => void rerunExport(ex.id)}
+                    className="text-ink-2 hover:text-ink"
+                  >
+                    Rerun
+                  </button>
+                )}
               </div>
             </li>
           ))}

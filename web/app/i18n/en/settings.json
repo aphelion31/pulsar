@@ -635,6 +635,9 @@
       "BUTTON_TXT": "Chat with us"
     },
     "NO_BILLING_USER": "Your billing account is being configured. Please refresh the page and try again.",
+    "HELP": {
+      "TITLE": "Dedicated Support"
+    },
     "SHOPIFY": {
       "TITLE": "Billing through Shopify",
       "DESCRIPTION": "Your Pulsar subscription is billed and managed securely through Shopify.",

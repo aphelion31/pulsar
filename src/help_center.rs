@@ -372,9 +372,11 @@ async fn portal_create(
         .get("blob_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+        && let Some((blob_id, _, _)) =
+            crate::storage::find_account_blob(&st.db, account, signed).await?
     {
-        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id))
+            .await?;
     }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
@@ -496,9 +498,11 @@ async fn portal_update(
         .get("blob_id")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        && let Some((blob_id, _, _)) = crate::storage::find_account_blob(&st.db, account, signed).await?
+        && let Some((blob_id, _, _)) =
+            crate::storage::find_account_blob(&st.db, account, signed).await?
     {
-        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id)).await?;
+        let _ = crate::storage::swap_attachment(&st.db, "Portal", id(&p), "logo", Some(blob_id))
+            .await?;
     }
     Ok(Json(portal_json(&st.db, &p, u.id, false, None).await?))
 }
@@ -1707,7 +1711,13 @@ fn portal_help_center_url(portal: &Value, frontend_url: &str) -> String {
                 format!("https://{}", s.trim_end_matches('/'))
             }
         })
-        .unwrap_or_else(|| frontend_url.trim_end_matches('/').to_string());
+        .unwrap_or_else(|| {
+            std::env::var("HELPCENTER_URL")
+                .ok()
+                .map(|s| s.trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| frontend_url.trim_end_matches('/').to_string())
+        });
     format!("{base}/hc/{slug}")
 }
 
@@ -1827,7 +1837,15 @@ async fn public_articles_impl(
         Some(cat) => format!("{locale}/categories/{cat}"),
         None => format!("{locale}/articles"),
     };
-    let canonical = canonical_url_for(&p, frontend_url, Some(locale), &suffix, is_plain, false, false);
+    let canonical = canonical_url_for(
+        &p,
+        frontend_url,
+        Some(locale),
+        &suffix,
+        is_plain,
+        false,
+        false,
+    );
     Ok((
         json!({"payload":out,"meta":{"articles_count":count},"canonical_url":canonical}),
         canonical,
@@ -2100,12 +2118,10 @@ fn is_valid_footer_url(url: &str) -> bool {
     if matches!(first, '/' | '?' | '#') {
         return false;
     }
-    url::Url::parse(url)
-        .ok()
-        .is_some_and(|parsed| {
-            matches!(parsed.scheme(), "http" | "https")
-                && parsed.host_str().is_some_and(|h| !h.is_empty())
-        })
+    url::Url::parse(url).ok().is_some_and(|parsed| {
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+    })
 }
 
 /// Validates custom footer fields in `portal.config` per Chatwoot `#16918`.

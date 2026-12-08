@@ -3,7 +3,8 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{Path, Query, RawQuery, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -60,27 +61,61 @@ pub fn routes() -> Router<AppState> {
 
 const RESULTS_PER_PAGE: i64 = 15;
 
-// CSV export is returned directly because the mailer cannot attach files.
+// Delegates contact export creation to DataExports::CreationService (200 empty body, 409 capacity, 422 invalid).
 async fn export_contacts(
     Path(account_id): Path<i64>,
     user: CurrentUser,
     State(st): State<AppState>,
+    RawQuery(raw_q): RawQuery,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
-    require_account(&st.db, &user, account_id).await?;
-    let rows: Vec<(Option<String>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT name, email, phone_number, identifier FROM contacts WHERE account_id = $1 ORDER BY id")
-        .bind(account_id).fetch_all(&st.db).await?;
-    let mut csv = String::from("name,email,phone_number,identifier\r\n");
-    for (name, email, phone, identifier) in rows {
-        let fields = [name, email, phone, identifier]
-            .map(|s| format!("\"{}\"", s.unwrap_or_default().replace('"', "\"\"")));
-        csv.push_str(&fields.join(","));
-        csv.push_str("\r\n");
+    let au = require_account(&st.db, &user, account_id).await?;
+    if !au.can_export_contacts() {
+        return Err(ApiError::unauthorized());
     }
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8")],
-        csv,
-    )
-        .into_response())
+    let mut opts = serde_json::Map::new();
+    if !body.is_empty() {
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|_| ApiError::bad("Invalid JSON body"))?;
+        if let Some(obj) = v.as_object() {
+            for (k, val) in obj {
+                opts.insert(k.clone(), val.clone());
+            }
+        } else if !v.is_null() {
+            return Err(ApiError::bad("Export options must be an object"));
+        }
+    }
+    // GET query overrides POST body (matching Ruby request.POST.merge(request.GET)).
+    if let Some(q_str) = raw_q {
+        let mut q_cols: Option<Vec<Value>> = None;
+        for (k, v) in url::form_urlencoded::parse(q_str.as_bytes()) {
+            if k == "column_names[]" {
+                q_cols
+                    .get_or_insert_with(Vec::new)
+                    .push(Value::String(v.into_owned()));
+            } else if k == "column_names" {
+                q_cols = Some(vec![Value::String(v.into_owned())]);
+            } else if matches!(k.as_ref(), "label" | "scope_name" | "data_type") {
+                opts.insert(k.into_owned(), Value::String(v.into_owned()));
+            } else if k == "payload" {
+                if let Ok(parsed) = serde_json::from_str::<Value>(&v) {
+                    opts.insert("payload".into(), parsed);
+                } else {
+                    opts.insert("payload".into(), Value::String(v.into_owned()));
+                }
+            }
+        }
+        if let Some(cols) = q_cols {
+            opts.insert("column_names".into(), Value::Array(cols));
+        }
+    }
+    if let Some(resp) =
+        crate::data_exports::create_contact_export_from_contacts(&st, &au, Value::Object(opts))
+            .await?
+    {
+        return Ok(resp);
+    }
+    Ok(StatusCode::OK.into_response())
 }
 
 pub(crate) fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, ApiError> {
@@ -235,9 +270,7 @@ async fn import_contacts(
         ] {
             attrs.remove(key);
         }
-        if preserve_company_domain
-            && let Some(ref raw_cd) = company_domain
-        {
+        if preserve_company_domain && let Some(ref raw_cd) = company_domain {
             attrs.insert("company_domain".into(), json!(raw_cd));
         }
         let mut new_company_id: Option<i64> = None;
@@ -688,12 +721,12 @@ async fn active(
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct FilterPayloadItem {
-    attribute_key: String,
-    filter_operator: String,
-    values: Option<Vec<Value>>,
+pub(crate) struct FilterPayloadItem {
+    pub(crate) attribute_key: String,
+    pub(crate) filter_operator: String,
+    pub(crate) values: Option<Vec<Value>>,
     #[serde(default)]
-    query_operator: Option<String>,
+    pub(crate) query_operator: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -742,21 +775,11 @@ async fn filter_contact_inbox(
     Ok(Json(build_contact_json(&st.db, &contact, true).await))
 }
 
-// POST /contacts/filter
-async fn filter(
-    Path(account_id): Path<i64>,
-    user: CurrentUser,
-    State(st): State<AppState>,
-    Query(params): Query<ContactsQuery>,
-    Json(body): Json<FilterBody>,
-) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
-    let page = params.page.unwrap_or(1).max(1);
-    let offset = (page - 1) * RESULTS_PER_PAGE;
-    let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
-    let order_by = parse_sort_clause(params.sort.as_deref());
-
-    let filters = body.payload.unwrap_or_default();
+pub(crate) async fn build_contact_filter_where(
+    db: &PgPool,
+    account_id: i64,
+    filters: &[FilterPayloadItem],
+) -> Result<(String, Vec<String>), ApiError> {
     let mut conditions = Vec::new();
     let mut binds: Vec<String> = Vec::new();
 
@@ -778,7 +801,7 @@ async fn filter(
             }
             _ => {
                 let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM custom_attribute_definitions WHERE account_id = $1 AND attribute_model = 1 AND attribute_key = $2)")
-                    .bind(account_id).bind(&f.attribute_key).fetch_one(&st.db).await?;
+                    .bind(account_id).bind(&f.attribute_key).fetch_one(db).await?;
                 if !exists {
                     return Err(ApiError::bad("Invalid attribute"));
                 }
@@ -882,10 +905,29 @@ async fn filter(
     }
 
     let where_clause = if conditions.is_empty() {
-        "".to_string()
+        String::new()
     } else {
         format!("AND ({})", conditions.join(" "))
     };
+    Ok((where_clause, binds))
+}
+
+// POST /contacts/filter
+async fn filter(
+    Path(account_id): Path<i64>,
+    user: CurrentUser,
+    State(st): State<AppState>,
+    Query(params): Query<ContactsQuery>,
+    Json(body): Json<FilterBody>,
+) -> ApiResult {
+    let _au = require_account(&st.db, &user, account_id).await?;
+    let page = params.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * RESULTS_PER_PAGE;
+    let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
+    let order_by = parse_sort_clause(params.sort.as_deref());
+
+    let filters = body.payload.unwrap_or_default();
+    let (where_clause, binds) = build_contact_filter_where(&st.db, account_id, &filters).await?;
 
     let count_sql = format!("SELECT COUNT(*) FROM contacts WHERE account_id = $1 {where_clause}");
     let mut count_query = sqlx::query_scalar::<_, i64>(&count_sql).bind(account_id);
@@ -1412,12 +1454,13 @@ async fn conversations(
 ) -> ApiResult {
     let au = require_account(&st.db, &user, account_id).await?;
 
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2)")
-            .bind(account_id)
-            .bind(id)
-            .fetch_one(&st.db)
-            .await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2)",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
     if !exists {
         return Err(ApiError::not_found());
     }

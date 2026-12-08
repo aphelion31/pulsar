@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: ./docker/nginx/Dockerfile
-    image: pulsar-nginx:1.7.1
+    image: pulsar-nginx:1.8.0
     pull_policy: build
     ports:
       - "127.0.0.1:${NGINX_PORT:-8080}:80"
@@ -37,7 +37,7 @@ services:
     build:
       context: .
       dockerfile: ./docker/axum/Dockerfile
-    image: pulsar-axum:1.7.1
+    image: pulsar-axum:1.8.0
     pull_policy: build
     env_file:
       - path: .env
