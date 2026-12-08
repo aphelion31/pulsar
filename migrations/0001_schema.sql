@@ -1408,7 +1408,8 @@ CREATE TABLE "integrations_hooks" (
   "access_token" varchar,
   "created_at" timestamp NOT NULL,
   "updated_at" timestamp NOT NULL,
-  "settings" jsonb DEFAULT '{}'
+  "settings" jsonb DEFAULT '{}',
+  "shopify_refresh_token" text
 );
 CREATE TABLE "labels" (
   "id" bigserial PRIMARY KEY,

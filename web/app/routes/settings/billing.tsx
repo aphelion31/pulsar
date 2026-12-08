@@ -2,6 +2,8 @@ import { CreditCard, FileText } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useOutletContext } from "react-router";
 import { acct, api } from "~/lib/api";
+import { t } from "~/lib/i18n";
+import { renderSafeMarkdown } from "~/lib/markdown";
 import type { ShellCtx } from "../shell";
 
 type LimitsRes = {
@@ -28,16 +30,23 @@ export default function BillingSettingsRoute() {
   const [summary, setSummary] = useState<BillingSummary | null>(null);
   const [topups, setTopups] = useState<TopupOptions | null>(null);
   const [dpaUrl, setDpaUrl] = useState<string | null>(null);
+  const [billingHelp, setBillingHelp] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
+    setDpaUrl(null);
+    setBillingHelp(null);
+    setError("");
     const base = `/enterprise/api/v1${acct(accountId).replace("/api/v1", "")}`;
     Promise.all([
-      api<LimitsRes>(`${base}/limits`),
-      api<BillingSummary>(`${base}/billing_summary`),
-      api<TopupOptions>(`${base}/topup_options`),
-      api<{ dpa_signing_url: string | null }>(`${base}/legal_compliance`),
+      api<LimitsRes>(`${base}/limits`, { signal: controller.signal }),
+      api<BillingSummary>(`${base}/billing_summary`, { signal: controller.signal }),
+      api<TopupOptions>(`${base}/topup_options`, { signal: controller.signal }),
+      api<{ dpa_signing_url: string | null; billing_help?: string | null }>(`${base}/legal_compliance`, {
+        signal: controller.signal,
+      }),
     ])
       .then(([lim, sum, top, leg]) => {
         if (!active) return;
@@ -45,12 +54,15 @@ export default function BillingSettingsRoute() {
         setSummary(sum);
         setTopups(top);
         setDpaUrl(leg.dpa_signing_url ?? null);
+        setBillingHelp(leg.billing_help ?? null);
       })
       .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : "Failed to load billing details");
+        if (!active || controller.signal.aborted) return;
+        setError(e instanceof Error ? e.message : "Failed to load billing details");
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [accountId]);
 
@@ -66,6 +78,16 @@ export default function BillingSettingsRoute() {
         </div>
 
         {error && <p className="rounded-lg border border-bad/30 bg-bad/10 px-4 py-2 text-sm text-bad">{error}</p>}
+
+        {billingHelp && (
+          <div className="rounded-xl border border-line bg-surface p-5">
+            <h3 className="mb-2 text-sm font-semibold text-ink">{t("BILLING_SETTINGS.HELP.TITLE")}</h3>
+            <div
+              className="prose prose-sm max-w-none text-sm text-ink-2"
+              dangerouslySetInnerHTML={{ __html: renderSafeMarkdown(billingHelp) }}
+            />
+          </div>
+        )}
 
         {summary && (
           <div className="rounded-xl border border-line bg-surface p-5">

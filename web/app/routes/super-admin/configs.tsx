@@ -17,6 +17,7 @@ const CATEGORIES = [
   "google",
   "microsoft",
   "email",
+  "internal",
 ];
 
 type InstConfig = { id: number; name: string; value: unknown; locked: boolean };
@@ -90,11 +91,21 @@ export default function SuperAdminConfigsRoute() {
         {keys.map((k) => (
           <label key={k} className="flex flex-col gap-1 text-xs font-medium text-ink-2">
             {k}
-            <input
-              value={values[k] ?? ""}
-              onChange={(e) => setValues({ ...values, [k]: e.target.value })}
-              className="h-9 rounded-lg border border-line bg-bg px-3 font-mono text-sm text-ink"
-            />
+            {k === "BILLING_HELP" ? (
+              <textarea
+                rows={4}
+                value={values[k] ?? ""}
+                onChange={(e) => setValues({ ...values, [k]: e.target.value })}
+                placeholder='{"en": "Need help? Contact billing@example.com"}'
+                className="rounded-lg border border-line bg-bg p-3 font-mono text-sm text-ink"
+              />
+            ) : (
+              <input
+                value={values[k] ?? ""}
+                onChange={(e) => setValues({ ...values, [k]: e.target.value })}
+                className="h-9 rounded-lg border border-line bg-bg px-3 font-mono text-sm text-ink"
+              />
+            )}
           </label>
         ))}
         <div className="flex justify-end">

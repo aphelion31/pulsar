@@ -28,7 +28,21 @@ function safeHref(rawUrl: string): string | null {
   return null;
 }
 
-function formatInline(escaped: string): string {
+export type MarkdownRenderOptions = {
+  followedHosts?: string[];
+};
+
+function isExternalUnfollowed(rawUrl: string, followedHosts?: string[]): boolean {
+  if (!followedHosts || !/^https?:\/\//i.test(rawUrl.trim())) return false;
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return Boolean(host) && !followedHosts.some((h) => h.toLowerCase() === host);
+  } catch {
+    return true;
+  }
+}
+
+function formatInline(escaped: string, opts?: MarkdownRenderOptions): string {
   // Inline code spans first so markers inside backticks stay literal.
   const codes: string[] = [];
   let s = escaped.replace(/`([^`]+)`/g, (_m, code: string) => {
@@ -49,9 +63,13 @@ function formatInline(escaped: string): string {
 
   // Markdown links [text](url) — allow http(s) and relative paths only.
   s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
-    const href = safeHref(url.replaceAll("&amp;", "&"));
+    const rawUrl = url.replaceAll("&amp;", "&");
+    const href = safeHref(rawUrl);
     if (!href) return `${label} (${url})`;
-    return `<a href="${href}" target="_blank" rel="noopener noreferrer" class="text-n-brand underline">${label}</a>`;
+    const rel = isExternalUnfollowed(rawUrl, opts?.followedHosts)
+      ? "noopener noreferrer nofollow ugc"
+      : "noopener noreferrer";
+    return `<a href="${href}" target="_blank" rel="${rel}" class="text-n-brand underline">${label}</a>`;
   });
 
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
@@ -62,7 +80,7 @@ function formatInline(escaped: string): string {
   return s.replace(/\u0000CODE(\d+)\u0000/g, (_m, i: string) => codes[Number(i)] ?? "");
 }
 
-export function renderSafeMarkdown(markdown: string): string {
+export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOptions): string {
   if (!markdown.trim()) return "";
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
@@ -107,17 +125,17 @@ export function renderSafeMarkdown(markdown: string): string {
     }
     if (trimmed.startsWith("### ")) {
       closeList();
-      out.push(`<h3 class="mt-3 mb-1 text-base font-semibold">${formatInline(trimmed.slice(4))}</h3>`);
+      out.push(`<h3 class="mt-3 mb-1 text-base font-semibold">${formatInline(trimmed.slice(4), opts)}</h3>`);
       continue;
     }
     if (trimmed.startsWith("## ")) {
       closeList();
-      out.push(`<h2 class="mt-4 mb-1.5 text-lg font-semibold">${formatInline(trimmed.slice(3))}</h2>`);
+      out.push(`<h2 class="mt-4 mb-1.5 text-lg font-semibold">${formatInline(trimmed.slice(3), opts)}</h2>`);
       continue;
     }
     if (trimmed.startsWith("# ")) {
       closeList();
-      out.push(`<h1 class="mt-4 mb-2 text-xl font-semibold">${formatInline(trimmed.slice(2))}</h1>`);
+      out.push(`<h1 class="mt-4 mb-2 text-xl font-semibold">${formatInline(trimmed.slice(2), opts)}</h1>`);
       continue;
     }
     if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
@@ -126,7 +144,7 @@ export function renderSafeMarkdown(markdown: string): string {
         out.push('<ul class="my-1.5 list-disc space-y-1 pl-5">');
         listKind = "ul";
       }
-      out.push(`<li>${formatInline(trimmed.slice(2))}</li>`);
+      out.push(`<li>${formatInline(trimmed.slice(2), opts)}</li>`);
       continue;
     }
     const orderedMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
@@ -136,17 +154,17 @@ export function renderSafeMarkdown(markdown: string): string {
         out.push('<ol class="my-1.5 list-decimal space-y-1 pl-5">');
         listKind = "ol";
       }
-      out.push(`<li>${formatInline(orderedMatch[1])}</li>`);
+      out.push(`<li>${formatInline(orderedMatch[1], opts)}</li>`);
       continue;
     }
     closeList();
     if (trimmed.startsWith("&gt; ")) {
       out.push(
-        `<blockquote class="my-2 border-l-2 border-n-weak pl-3 text-n-slate-11">${formatInline(trimmed.slice(5))}</blockquote>`,
+        `<blockquote class="my-2 border-l-2 border-n-weak pl-3 text-n-slate-11">${formatInline(trimmed.slice(5), opts)}</blockquote>`,
       );
       continue;
     }
-    out.push(`<p class="my-1">${formatInline(escaped)}</p>`);
+    out.push(`<p class="my-1">${formatInline(escaped, opts)}</p>`);
   }
 
   closeList();
