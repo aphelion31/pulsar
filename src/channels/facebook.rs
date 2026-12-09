@@ -157,6 +157,7 @@ async fn register_facebook_page(
     verify_page_token(page_token, page_id).await?;
 
     let mut tx = st.db.begin().await?;
+    crate::inboxes::lock_and_check_inbox_limit(&mut tx, account_id).await?;
     let channel_id: i32 = sqlx::query_scalar(
         "INSERT INTO channel_facebook_pages (page_id, user_access_token, page_access_token, account_id, created_at, updated_at)
          VALUES ($1, $2, $3, $4, now(), now()) RETURNING id",

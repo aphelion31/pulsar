@@ -30,7 +30,40 @@ function safeHref(rawUrl: string): string | null {
 
 export type MarkdownRenderOptions = {
   followedHosts?: string[];
+  allowTableCellLists?: boolean;
 };
+
+/** Single-pass literal HTML-escaped embed substitution so backslashes/placeholders inside captures never expand (#16979). */
+export function substituteEmbedTemplate(template: string, captures: Record<string, string>): string {
+  return template.replace(/%\{([a-zA-Z0-9_]+)\}/g, (full, key: string) =>
+    Object.prototype.hasOwnProperty.call(captures, key) ? escapeHtml(captures[key]) : full,
+  );
+}
+
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*(?:\s*:?-{3,}:?\s*)?$/;
+const ESCAPED_CELL_LIST_RE = /\\&lt;(\/?(?:ul|ol|li))&gt;/g;
+const CELL_LIST_TAG_RE = /&lt;(\/?(?:ul|ol|li))&gt;/g;
+
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function formatTableCell(rawCell: string, opts?: MarkdownRenderOptions): string {
+  const escaped = escapeHtml(rawCell);
+  const inline = formatInline(escaped, opts);
+  if (!opts?.allowTableCellLists) return inline;
+  const preserved: string[] = [];
+  const masked = inline.replace(ESCAPED_CELL_LIST_RE, (_m, tag: string) => {
+    const idx = preserved.length;
+    preserved.push(`&lt;${tag}&gt;`);
+    return `\u0000ESC${idx}\u0000`;
+  });
+  const unescaped = masked.replace(CELL_LIST_TAG_RE, "<$1>");
+  return unescaped.replace(/\u0000ESC(\d+)\u0000/g, (_m, i: string) => preserved[Number(i)] ?? "");
+}
 
 function isExternalUnfollowed(rawUrl: string, followedHosts?: string[]): boolean {
   if (!followedHosts || !/^https?:\/\//i.test(rawUrl.trim())) return false;
@@ -98,7 +131,8 @@ export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOption
     }
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     if (line.trimStart().startsWith("```")) {
       closeList();
       if (inCode) {
@@ -114,6 +148,33 @@ export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOption
     }
     if (inCode) {
       codeLines.push(line);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+      closeList();
+      const headers = splitTableRow(line);
+      const bodyRows: string[][] = [];
+      let j = i + 2;
+      while (j < lines.length && lines[j].trim() && lines[j].includes("|")) {
+        bodyRows.push(splitTableRow(lines[j]));
+        j += 1;
+      }
+      const thHtml = headers
+        .map((h) => `<th class="border-b border-n-weak px-3 py-2 text-left font-semibold">${formatTableCell(h, opts)}</th>`)
+        .join("");
+      const trHtml = bodyRows
+        .map((row) => {
+          const tds = headers
+            .map((_, idx) => `<td class="border-b border-n-weak px-3 py-2 align-top [&_:is(ul,ol)]:my-0 [&_li]:my-0">${formatTableCell(row[idx] ?? "", opts)}</td>`)
+            .join("");
+          return `<tr>${tds}</tr>`;
+        })
+        .join("");
+      out.push(
+        `<table class="my-2 w-full border-collapse text-sm"><thead><tr>${thHtml}</tr></thead><tbody>${trHtml}</tbody></table>`,
+      );
+      i = j - 1;
       continue;
     }
 

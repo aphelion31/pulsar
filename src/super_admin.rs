@@ -236,20 +236,63 @@ fn clear_sa_cookie_header() -> HeaderValue {
 
 async fn super_admin_sign_in(
     State(db): State<PgPool>,
-    Json(body): Json<Value>,
+    crate::common::OptionalPeerIp(peer): crate::common::OptionalPeerIp,
+    headers: HeaderMap,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
-    let email = body["email"]
-        .as_str()
-        .or_else(|| body["super_admin"]["email"].as_str())
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let remote_ip = auth::extract_remote_ip(&headers, peer);
+    if auth::check_window_rate_limit(&db, &format!("super_admin_login:ip:{remote_ip}"), 60, 10)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Please try again later.".into(),
+        ));
+    }
+    let sa_scope = body.get("super_admin").filter(|v| v.is_object());
+    let body_email = sa_scope.and_then(|s| s.get("email")).or_else(|| body.get("email"));
+    let throttle_email = auth::normalized_auth_email(
+        q.get("email").map(String::as_str),
+        body_email,
+        None,
+        false,
+    );
+    if let Some(tkey) = throttle_email.as_deref()
+        && auth::check_rate_limit(&db, &format!("super_admin:{tkey}"), false).await >= 10
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Please try again later.".into(),
+        ));
+    }
+
+    let email = q
+        .get("email")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| body_email.and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    let password = body["password"]
-        .as_str()
-        .or_else(|| body["super_admin"]["password"].as_str())
-        .unwrap_or_default()
-        .to_string();
+    let password = q
+        .get("password")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| {
+            sa_scope
+                .and_then(|s| s.get("password"))
+                .or_else(|| body.get("password"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
     if email.is_empty() || password.is_empty() {
+        if let Some(tkey) = throttle_email.as_deref() {
+            auth::check_rate_limit(&db, &format!("super_admin:{tkey}"), true).await;
+        }
         return Err(ApiError::unauthorized());
     }
 
@@ -260,11 +303,15 @@ async fn super_admin_sign_in(
     .bind(&email)
     .fetch_optional(&db)
     .await?;
-    let (id, uid, enc, tokens, user_type) = row.ok_or_else(ApiError::unauthorized)?;
+    let Some((id, uid, enc, tokens, user_type)) = row else {
+        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
+        return Err(ApiError::unauthorized());
+    };
 
     let rehash_pw = auth::needs_rehash(&enc).then(|| password.clone());
     let ok = auth::verify_password_async(password, enc).await;
     if !ok {
+        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
         return Err(ApiError::unauthorized());
     }
     if user_type.as_deref() != Some("SuperAdmin") {
