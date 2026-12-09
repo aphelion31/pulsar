@@ -756,7 +756,11 @@ async fn main() -> anyhow::Result<()> {
     let addr = std::env::var("BIND").unwrap_or_else(|_| "0.0.0.0:3000".into());
     tracing::info!("pulsar listening on {addr}");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app(state)).await?;
+    axum::serve(
+        listener,
+        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

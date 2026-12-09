@@ -181,6 +181,7 @@ async fn create_twilio_channel(
         .ok_or_else(|| ApiError::bad("Name can't be blank"))?;
 
     let mut tx = st.db.begin().await?;
+    crate::inboxes::lock_and_check_inbox_limit(&mut tx, account_id).await?;
     let (channel_id, channel_type) = create_channel(&mut tx, account_id, ch).await?;
 
     let inbox_id: i64 = sqlx::query_scalar(

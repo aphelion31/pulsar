@@ -474,16 +474,48 @@ pub async fn confirm(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiRe
 }
 
 /// POST /resend_confirmation {email, h_captcha_client_response?}
-pub async fn resend_confirmation(State(db): State<PgPool>, Json(body): Json<Value>) -> StatusCode {
-    if !verify_captcha(&db, body["h_captcha_client_response"].as_str()).await {
-        return StatusCode::OK;
+pub async fn resend_confirmation(
+    State(db): State<PgPool>,
+    crate::common::OptionalPeerIp(peer): crate::common::OptionalPeerIp,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+    body: Option<Json<Value>>,
+) -> Result<StatusCode, ApiError> {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let remote_ip = crate::auth::extract_remote_ip(&headers, peer);
+    if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:ip:{remote_ip}"), 1800, 5)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Retry later".into(),
+        ));
     }
-    let Some(email_raw) = body["email"].as_str() else {
-        return StatusCode::OK;
+    let query_email = q.get("email").map(String::as_str);
+    if let Some(tkey) = crate::auth::normalized_auth_email(query_email, body.get("email"), None, false) {
+        if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:{tkey}"), 3600, 5)
+            .await
+            .is_some()
+        {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Retry later".into(),
+            ));
+        }
+    }
+    if !verify_captcha(&db, body["h_captcha_client_response"].as_str()).await {
+        return Ok(StatusCode::OK);
+    }
+    let Some(email_raw) = query_email
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body["email"].as_str())
+    else {
+        return Ok(StatusCode::OK);
     };
     let email = email_raw.trim().to_lowercase();
     if email.is_empty() {
-        return StatusCode::OK;
+        return Ok(StatusCode::OK);
     }
     let row: Option<(i64, String, String, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
         "SELECT id::bigint, name, email, confirmed_at FROM users WHERE lower(email) = $1 AND provider = 'email'",
@@ -505,7 +537,7 @@ pub async fn resend_confirmation(State(db): State<PgPool>, Json(body): Json<Valu
             send_confirmation_email(&user_email, &name, &token, None).await;
         }
     }
-    StatusCode::OK
+    Ok(StatusCode::OK)
 }
 
 #[cfg(test)]

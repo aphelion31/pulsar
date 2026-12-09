@@ -387,6 +387,7 @@ fn build_conv_value(
     channel: Option<String>,
     sid: Option<String>,
     hmac: Option<bool>,
+    participant_ids: Vec<i64>,
     sender: Value,
     assignee: Option<Value>,
     team: Option<Value>,
@@ -394,7 +395,12 @@ fn build_conv_value(
     last_any: Value,
     last_non_activity: Value,
 ) -> Value {
-    let mut meta = json!({ "sender": sender, "channel": channel, "hmac_verified": hmac });
+    let mut meta = json!({
+        "sender": sender,
+        "channel": channel,
+        "hmac_verified": hmac,
+        "participant_ids": participant_ids,
+    });
     if let Some(a) = assignee {
         meta["assignee"] = a;
         meta["assignee_type"] = json!("User");
@@ -829,6 +835,18 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
         .collect()
     };
 
+    let mut participants_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let participant_rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT conversation_id::bigint, user_id::bigint FROM conversation_participants WHERE conversation_id = ANY($1) ORDER BY id ASC",
+    )
+    .bind(&conv_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    for (cid, uid) in participant_rows {
+        participants_map.entry(cid).or_default().push(uid);
+    }
+
     let atts_map = crate::storage::attachments_json_batch(db, &msg_ids).await;
     let errors_map: HashMap<i64, String> = if msg_ids.is_empty() {
         HashMap::new()
@@ -862,6 +880,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
                 .contact_inbox_id
                 .and_then(|ci| contact_inboxes.get(&ci).cloned())
                 .unwrap_or((None, None));
+            let participant_ids = participants_map.remove(&c.id).unwrap_or_default();
             let sender = c
                 .contact_id
                 .and_then(|cid| contacts.get(&cid).cloned())
@@ -889,6 +908,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
                 channel,
                 sid,
                 hmac,
+                participant_ids,
                 sender,
                 assignee,
                 team,
@@ -2997,6 +3017,28 @@ async fn messages_translate(
     Ok(Json(json!({ "content": content })))
 }
 
+/// Skip Google Translate language detection when Captain auto-translate owns it (#16982).
+pub(crate) fn should_skip_google_language_detection(
+    account_settings: &Value,
+    conv_additional_attrs: &Value,
+) -> bool {
+    let acct_enabled = account_settings
+        .get("auto_translate")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let conv_disabled = conv_additional_attrs
+        .get("auto_translate_disabled")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let provider = account_settings
+        .get("translation_provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("captain");
+    acct_enabled && !conv_disabled && provider == "captain"
+}
+
 /// POST /conversations/{id}/messages/auto_translate
 async fn messages_auto_translate(
     State(st): State<AppState>,
@@ -3006,6 +3048,26 @@ async fn messages_auto_translate(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let au = require_account(&st.db, &user, account_id).await?;
     let c = load(&st.db, &au, id).await?;
+    if body.get("detect_language").and_then(Value::as_bool) == Some(true) {
+        let acct_settings: Value = sqlx::query_scalar(
+            "SELECT COALESCE(settings, '{}'::jsonb) FROM accounts WHERE id = $1",
+        )
+        .bind(account_id as i32)
+        .fetch_optional(&st.db)
+        .await?
+        .unwrap_or_else(|| json!({}));
+        let conv_attrs = c.additional_attributes.clone().unwrap_or_else(|| json!({}));
+        if should_skip_google_language_detection(&acct_settings, &conv_attrs) {
+            tracing::info!(
+                conversation_id = c.id,
+                "[AutoTranslate] Skipping Google language detection: Captain detects it"
+            );
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "translations": {}, "skipped": true })),
+            ));
+        }
+    }
     let target = body["target_language"]
         .as_str()
         .map(str::trim)
@@ -3819,4 +3881,34 @@ async fn conversation_campaign_history(
             "first_message_id": first_message_id,
         }
     })))
+}
+
+#[cfg(test)]
+mod google_translate_guard_tests {
+    use super::should_skip_google_language_detection;
+    use serde_json::json;
+
+    #[test]
+    fn skips_google_detection_only_when_captain_auto_translate_is_active() {
+        assert!(should_skip_google_language_detection(
+            &json!({ "auto_translate": true, "translation_provider": "captain" }),
+            &json!({})
+        ));
+        assert!(should_skip_google_language_detection(
+            &json!({ "auto_translate": true }),
+            &json!({})
+        ));
+        assert!(!should_skip_google_language_detection(
+            &json!({ "auto_translate": true, "translation_provider": "google_translate" }),
+            &json!({})
+        ));
+        assert!(!should_skip_google_language_detection(
+            &json!({ "auto_translate": true, "translation_provider": "captain" }),
+            &json!({ "auto_translate_disabled": true })
+        ));
+        assert!(!should_skip_google_language_detection(
+            &json!({ "auto_translate": false, "translation_provider": "captain" }),
+            &json!({})
+        ));
+    }
 }

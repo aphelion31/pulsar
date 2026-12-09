@@ -105,6 +105,23 @@ pub struct CurrentUser {
     pub client: Option<String>,
 }
 
+/// Optional peer socket address extracted from `ConnectInfo` without failing in unit tests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OptionalPeerIp(pub Option<std::net::SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|ci| ci.0),
+        ))
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for CurrentUser
 where
     PgPool: FromRef<S>,

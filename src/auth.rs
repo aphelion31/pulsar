@@ -681,10 +681,121 @@ pub(crate) fn reset_digest(token: &str) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+pub(crate) const NON_STRING_EMAIL_KEY: &str = "non-string-email";
+
+fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+        }
+    }
+}
+
+/// Extracts client IP using right-to-left proxy hop stripping like Rack's `remote_ip` (#16889).
+pub(crate) fn extract_remote_ip(
+    headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
+) -> String {
+    let explicit_proxies = std::env::var("NUM_PROXIES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let num_proxies = explicit_proxies.unwrap_or(1);
+
+    let peer_ip = peer.map(|s| s.ip());
+    let trust_forwarded = explicit_proxies.is_some_and(|n| n > 0)
+        || (num_proxies > 0 && peer_ip.is_none_or(is_trusted_proxy_ip));
+
+    if trust_forwarded && num_proxies > 0 {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let ips: Vec<String> = xff
+                .split(',')
+                .filter_map(|part| part.trim().parse::<std::net::IpAddr>().ok())
+                .map(|ip| ip.to_string())
+                .collect();
+            if !ips.is_empty() {
+                let idx = ips.len().saturating_sub(num_proxies);
+                if let Some(ip) = ips.get(idx) {
+                    return ip.clone();
+                }
+            }
+        }
+        if let Some(real_ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        {
+            return real_ip.to_string();
+        }
+    }
+
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// Normalizes auth email using query > body precedence; non-string values share one throttle bucket (#16890).
+pub(crate) fn normalized_auth_email(
+    query_email: Option<&str>,
+    body_email: Option<&Value>,
+    header_email: Option<&str>,
+    include_header: bool,
+) -> Option<String> {
+    if let Some(qe) = query_email.filter(|s| !s.trim().is_empty()) {
+        let norm: String = qe
+            .to_lowercase()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        return (!norm.is_empty()).then_some(norm);
+    }
+    if let Some(be) = body_email {
+        if let Some(s) = be.as_str() {
+            let norm: String = s
+                .to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !norm.is_empty() {
+                return Some(norm);
+            }
+        } else if !be.is_null() {
+            return Some(NON_STRING_EMAIL_KEY.into());
+        }
+    }
+    if include_header {
+        if let Some(he) = header_email.filter(|s| !s.trim().is_empty()) {
+            let norm: String = he
+                .to_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !norm.is_empty() {
+                return Some(norm);
+            }
+        }
+    }
+    None
+}
+
 pub async fn request_password_reset(
     State(db): State<PgPool>,
-    Json(body): Json<Value>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let remote_ip = extract_remote_ip(&headers, peer);
+    if check_window_rate_limit(&db, &format!("reset:ip:{remote_ip}"), 1800, 5)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Retry later".into(),
+        ));
+    }
     if body.get("redirect_url").is_some_and(|v| !v.is_string()) {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -692,13 +803,26 @@ pub async fn request_password_reset(
         )
             .into_response());
     }
-    let email = body["email"]
-        .as_str()
+    let query_email = q.get("email").map(String::as_str);
+    let throttle_email = normalized_auth_email(query_email, body.get("email"), None, false);
+    if let Some(tkey) = throttle_email.as_deref() {
+        if check_window_rate_limit(&db, &format!("reset:{tkey}"), 3600, 5)
+            .await
+            .is_some()
+        {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Retry later".into(),
+            ));
+        }
+    }
+    let email = query_email
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| body["email"].as_str())
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    // Separate throttle namespace avoids affecting sign-in lockout.
-    if check_login_failures(&db, &format!("reset:{email}"), true).await <= LOGIN_FAILURE_LIMIT {
+    if !email.is_empty() && check_login_failures(&db, &format!("reset:{email}"), true).await <= LOGIN_FAILURE_LIMIT {
         let token = random_token(24);
         let row: Option<(String,)> = sqlx::query_as("UPDATE users SET reset_password_token=$1, reset_password_sent_at=now(), updated_at=now() WHERE lower(email)=$2 AND provider='email' RETURNING email")
             .bind(reset_digest(&token)).bind(&email).fetch_optional(&db).await?;
@@ -759,13 +883,26 @@ pub async fn reset_password(
 /// POST /auth/sign_in {email, password}
 pub async fn sign_in(
     State(db): State<PgPool>,
+    OptionalPeerIp(peer): OptionalPeerIp,
     headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
     let body = body.map(|b| b.0).unwrap_or_default();
-    // CE devise_overrides/sessions_controller: second factor step, mfa_token + otp_code|backup_code.
-    if let Some(mfa_token) = body["mfa_token"].as_str() {
-        return sign_in_mfa(&db, mfa_token, &body).await;
+    let remote_ip = extract_remote_ip(&headers, peer);
+    // Query params take precedence over JSON body to match controller parsing (#16890).
+    let query_mfa = q.get("mfa_token").filter(|s| !s.is_empty()).map(String::as_str);
+    if let Some(mfa_token) = query_mfa.or_else(|| body["mfa_token"].as_str()) {
+        return sign_in_mfa(&db, &remote_ip, mfa_token, &body).await;
+    }
+    if check_window_rate_limit(&db, &format!("login:ip:{remote_ip}"), 60, 20)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Please try again later.".into(),
+        ));
     }
     let hdr = |k: &str| {
         headers
@@ -773,14 +910,24 @@ pub async fn sign_in(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
     };
-    let email = body["email"]
-        .as_str()
+    let query_email = q.get("email").map(String::as_str);
+    let throttle_email = normalized_auth_email(
+        query_email,
+        body.get("email"),
+        hdr("email").as_deref(),
+        true,
+    );
+    let email = query_email
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| body["email"].as_str().map(str::to_string))
         .or_else(|| hdr("email"))
         .unwrap_or_default();
-    let password = body["password"]
-        .as_str()
-        .map(str::to_string)
+    let password = q
+        .get("password")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| body["password"].as_str().map(str::to_string))
         .or_else(|| hdr("password"))
         .unwrap_or_default();
     let bad = || {
@@ -789,18 +936,23 @@ pub async fn sign_in(
             "Invalid login credentials. Please try again.".into(),
         )
     };
-    if email.is_empty() || password.is_empty() {
-        return Err(bad());
-    }
     // Chatwoot #5171 (lockable) / rack_attack 'login/email': after 10 failed attempts for an email within 15
-    // minutes, refuse further attempts, whether or not the account exists.
-    let key = email.trim().to_lowercase();
-    if check_login_failures(&db, &key, false).await >= LOGIN_FAILURE_LIMIT {
+    // minutes (including non-string emails under NON_STRING_EMAIL_KEY, #16890), refuse further attempts.
+    if let Some(tkey) = throttle_email.as_deref()
+        && check_login_failures(&db, tkey, false).await >= LOGIN_FAILURE_LIMIT
+    {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many login attempts. Please try again later.".into(),
         ));
     }
+    if email.is_empty() || password.is_empty() {
+        if let Some(tkey) = throttle_email.as_deref() {
+            check_login_failures(&db, tkey, true).await;
+        }
+        return Err(bad());
+    }
+    let key = email.trim().to_lowercase();
     let row: Option<(i64, String, String, Option<Value>, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
         "SELECT id::bigint, uid, encrypted_password, tokens::jsonb, confirmed_at FROM users WHERE lower(email) = $1 AND provider='email'",
     )
@@ -808,13 +960,13 @@ pub async fn sign_in(
     .fetch_optional(&db)
     .await?;
     let Some((id, uid, enc, tokens, confirmed)) = row else {
-        check_login_failures(&db, &key, true).await;
+        check_login_failures(&db, throttle_email.as_deref().unwrap_or(&key), true).await;
         return Err(bad());
     };
     let rehash_pw = needs_rehash(&enc).then(|| password.clone());
     let pw_ok = verify_password_async(password, enc).await;
     if !pw_ok {
-        check_login_failures(&db, &key, true).await;
+        check_login_failures(&db, throttle_email.as_deref().unwrap_or(&key), true).await;
         return Err(bad());
     }
     if confirmed.is_none() {
@@ -865,8 +1017,22 @@ pub async fn sign_in(
         .into_response())
 }
 
-/// Second sign-in step. Failures share the login_failures counter (CE rack_attack mfa_verification/ip: 5/min).
-async fn sign_in_mfa(db: &PgPool, mfa_token: &str, body: &Value) -> ApiResult<Response> {
+/// Second sign-in step. Throttles per remote_ip and per decoded MFA token user (#16820).
+async fn sign_in_mfa(
+    db: &PgPool,
+    remote_ip: &str,
+    mfa_token: &str,
+    body: &Value,
+) -> ApiResult<Response> {
+    if check_window_rate_limit(db, &format!("mfa_login:ip:{remote_ip}"), 60, 10)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many login attempts. Please try again later.".into(),
+        ));
+    }
     let bad = || {
         ApiError(
             StatusCode::UNAUTHORIZED,
@@ -874,8 +1040,10 @@ async fn sign_in_mfa(db: &PgPool, mfa_token: &str, body: &Value) -> ApiResult<Re
         )
     };
     let id = crate::mfa::verify_mfa_token(mfa_token).ok_or_else(bad)?;
-    let key = format!("mfa:{id}");
-    if check_login_failures(db, &key, false).await >= LOGIN_FAILURE_LIMIT {
+    if check_window_rate_limit(db, &format!("mfa_login:user:{id}"), 60, 10)
+        .await
+        .is_some()
+    {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many login attempts. Please try again later.".into(),
@@ -884,7 +1052,6 @@ async fn sign_in_mfa(db: &PgPool, mfa_token: &str, body: &Value) -> ApiResult<Re
     let otp = body["otp_code"].as_str();
     let backup = body["backup_code"].as_str();
     if !crate::mfa::consume_for_sign_in(db, id, otp, backup).await? {
-        check_login_failures(db, &key, true).await;
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid verification code".into(),
@@ -1094,8 +1261,20 @@ pub async fn profile_avatar_destroy(State(db): State<PgPool>, user: CurrentUser)
 /// POST /api/v1/profile/resend_confirmation: generates a fresh confirmation token and sends the confirmation email if unconfirmed.
 pub async fn resend_confirmation(
     State(db): State<PgPool>,
+    OptionalPeerIp(peer): OptionalPeerIp,
+    headers: HeaderMap,
     user: CurrentUser,
 ) -> ApiResult<StatusCode> {
+    let remote_ip = extract_remote_ip(&headers, peer);
+    if check_window_rate_limit(&db, &format!("resend_confirmation_auth:ip:{remote_ip}"), 1800, 5)
+        .await
+        .is_some()
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Retry later".into(),
+        ));
+    }
     let row: Option<(String, String, Option<chrono::NaiveDateTime>)> =
         sqlx::query_as("SELECT name, email, confirmed_at FROM users WHERE id = $1")
             .bind(user.id)
@@ -1788,6 +1967,40 @@ mod tests {
                 &json!({"show_on_home": "yes"})
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_ip_and_auth_email_normalization() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 203.0.113.9"));
+        let local_peer = Some("127.0.0.1:44321".parse().expect("addr"));
+        assert_eq!(extract_remote_ip(&hdrs, local_peer), "203.0.113.9");
+
+        let public_peer = Some("198.51.100.4:44321".parse().expect("addr"));
+        assert_eq!(extract_remote_ip(&hdrs, public_peer), "198.51.100.4");
+
+        // Query string overrides body, matching controller precedence.
+        assert_eq!(
+            normalized_auth_email(
+                Some(" Alice@Example.COM "),
+                Some(&json!("bob@example.com")),
+                Some("carol@example.com"),
+                true,
+            )
+            .as_deref(),
+            Some("alice@example.com")
+        );
+
+        // Non-string email values share one bucket instead of bypassing throttles.
+        assert_eq!(
+            normalized_auth_email(None, Some(&json!(["alice@example.com"])), None, false)
+                .as_deref(),
+            Some(NON_STRING_EMAIL_KEY)
+        );
+        assert_eq!(
+            normalized_auth_email(None, Some(&json!("")), Some("hdr@example.com"), false),
+            None
         );
     }
 }

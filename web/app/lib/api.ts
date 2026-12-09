@@ -168,6 +168,7 @@ export type Conversation = {
     team?: { id: number; name: string };
     channel?: string;
     hmac_verified?: boolean;
+    participant_ids?: number[];
   };
 };
 export type Inbox = {

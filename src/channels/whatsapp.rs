@@ -111,6 +111,7 @@ async fn create(
         config["webhook_verify_token"] = json!(uuid::Uuid::new_v4().simple().to_string());
     }
     let mut tx = st.db.begin().await?;
+    crate::inboxes::lock_and_check_inbox_limit(&mut tx, account).await?;
     let id: i64 = sqlx::query_scalar("INSERT INTO channel_whatsapp (account_id, phone_number, provider, provider_config, created_at, updated_at) VALUES ($1, $2, 'whatsapp_cloud', $3, now(), now()) RETURNING id").bind(account as i32).bind(phone).bind(&config).fetch_one(&mut *tx).await?;
     let inbox: i64 = sqlx::query_scalar("INSERT INTO inboxes (channel_id, account_id, name, channel_type, created_at, updated_at) VALUES ($1, $2, $3, 'Channel::Whatsapp', now(), now()) RETURNING id::bigint").bind(id).bind(account).bind(name).fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO inbox_members (user_id, inbox_id, created_at, updated_at) VALUES ($1, $2, now(), now())").bind(user.id).bind(inbox).execute(&mut *tx).await?;
@@ -853,6 +854,7 @@ async fn embedded_authorization(
         (iid, name)
     } else {
         let mut tx = st.db.begin().await?;
+        crate::inboxes::lock_and_check_inbox_limit(&mut tx, account_id).await?;
         let ch_id: i64 = sqlx::query_scalar(
             "INSERT INTO channel_whatsapp (account_id, phone_number, provider, provider_config, created_at, updated_at)
              VALUES ($1, $2, 'whatsapp_cloud', $3, now(), now()) RETURNING id::bigint",
@@ -955,6 +957,7 @@ async fn manual_connect(
     });
 
     let mut tx = st.db.begin().await?;
+    crate::inboxes::lock_and_check_inbox_limit(&mut tx, account_id).await?;
     let ch_id: i64 = sqlx::query_scalar(
         "INSERT INTO channel_whatsapp (account_id, phone_number, provider, provider_config, created_at, updated_at)
          VALUES ($1, $2, 'whatsapp_cloud', $3, now(), now()) RETURNING id::bigint",

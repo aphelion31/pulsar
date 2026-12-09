@@ -27,6 +27,11 @@ import { Link, useLocation, useNavigate, useOutletContext, useParams } from "rea
 import Avatar from "~/components/next/Avatar";
 import { ConversationSidebar } from "~/components/next/conversation/ConversationSidebar";
 import { ReplyBox } from "~/components/next/conversation/ReplyBox";
+import {
+  type PendingUnverifiedLink,
+  UnverifiedLinkPrompt,
+} from "~/components/next/conversation/UnverifiedLinkPrompt";
+import { UnverifiedVisitorBadge } from "~/components/next/conversation/UnverifiedVisitorBadge";
 import { Empty } from "~/components/ui";
 import {
   acct,
@@ -35,8 +40,14 @@ import {
   type Inbox,
   type Label,
   type Message,
+  type Profile,
 } from "~/lib/api";
 import { bytes, clock, exactTimestamp, timeAgo } from "~/lib/format";
+import {
+  isUnverifiedWebWidgetSession,
+  renderMessageHtml,
+  shouldPromptForUnverifiedLink,
+} from "~/lib/unverifiedVisitor";
 import type { ShellCtx } from "./shell";
 
 const TABS = [
@@ -401,7 +412,7 @@ export default function InboxRoute() {
             id={Number(conversationId)}
             epoch={epoch}
             accountId={accountId}
-            meId={me.id}
+            me={me}
             inboxes={inboxes}
             subscribe={subscribe}
             onGone={() => nav(`${base}/conversations`)}
@@ -421,7 +432,8 @@ export function Thread({
   id,
   epoch,
   accountId,
-  meId,
+  me,
+  meId: meIdProp,
   inboxes = {},
   subscribe,
   onGone,
@@ -430,12 +442,14 @@ export function Thread({
   id: number;
   epoch: number;
   accountId: number;
-  meId: number;
+  me?: Profile;
+  meId?: number;
   inboxes?: Record<number, Inbox>;
   subscribe: ShellCtx["subscribe"];
   onGone: () => void;
   onBackMobile?: () => void;
 }) {
+  const meId = me?.id ?? meIdProp ?? 0;
   const base = `${acct(accountId)}/conversations/${id}`;
   const [conv, setConv] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -449,6 +463,12 @@ export function Thread({
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [captainSummary, setCaptainSummary] = useState("");
   const [error, setError] = useState("");
+  const [trustedHosts, setTrustedHosts] = useState<string[]>(() =>
+    Array.isArray(me?.ui_settings?.trusted_link_hosts)
+      ? (me.ui_settings.trusted_link_hosts as string[])
+      : [],
+  );
+  const [pendingLink, setPendingLink] = useState<PendingUnverifiedLink | null>(null);
   const end = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -539,6 +559,60 @@ export function Thread({
 
   const inbox = inboxes[conv.inbox_id];
   const msgMap = Object.fromEntries(messages.map((m) => [m.id, m]));
+  const isUnverified = isUnverifiedWebWidgetSession(conv, inbox?.channel_type);
+
+  const interceptUnverifiedAnchor = (event: React.MouseEvent) => {
+    if (!isUnverified) return;
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+    if (!anchor) return;
+    const text = anchor.textContent ?? "";
+    if (
+      !shouldPromptForUnverifiedLink({
+        isUnverified,
+        url: anchor.href,
+        text,
+        trustedHosts,
+      })
+    ) {
+      return;
+    }
+    event.preventDefault();
+    setPendingLink({ url: anchor.href, text });
+  };
+
+  const handleMessageListClick = (event: React.MouseEvent) => {
+    if (!isUnverified) return;
+    if (event.type === "auxclick" && event.button !== 1) return;
+    const target = event.target as HTMLElement | null;
+    const msgEl = target?.closest?.("[data-message-id]") as HTMLElement | null;
+    const msgId = msgEl ? Number(msgEl.dataset.messageId) : NaN;
+    const message = messages.find((m) => m.id === msgId);
+    const inQuote = Boolean(target?.closest?.("[data-reply-quote]"));
+    const linkMessage =
+      inQuote && message?.content_attributes?.in_reply_to
+        ? msgMap[message.content_attributes.in_reply_to]
+        : message;
+    if (linkMessage?.message_type !== 0) return;
+    interceptUnverifiedAnchor(event);
+  };
+
+  const handleTrustHost = (host: string) => {
+    const nextHosts = trustedHosts.includes(host) ? trustedHosts : [...trustedHosts, host];
+    setTrustedHosts(nextHosts);
+    void api("/api/v1/profile", {
+      method: "PUT",
+      json: {
+        profile: {
+          ui_settings: {
+            ...(me?.ui_settings ?? {}),
+            trusted_link_hosts: nextHosts,
+          },
+        },
+      },
+    }).catch(() => {});
+  };
 
   return (
     <div className="flex min-h-0 flex-1 bg-n-background">
@@ -562,10 +636,12 @@ export function Thread({
               status={conv.meta.sender.availability_status === "online" ? "online" : undefined}
             />
             <div className="min-w-0">
+
               <div className="flex items-center gap-1.5">
                 <p className="truncate text-sm font-medium leading-tight text-n-slate-12">
                   {conv.meta.sender.name || "Unknown contact"}
                 </p>
+                <UnverifiedVisitorBadge isUnverified={isUnverified} />
                 {conv.muted && (
                   <span title="Muted" className="text-n-slate-10">
                     <BellOff className="size-3.5" />
@@ -790,7 +866,11 @@ export function Thread({
 
         {/* Messages Thread */}
         <div className="min-h-0 flex-1 overflow-y-auto bg-n-background px-4 py-5 sm:px-6">
-          <ol className="mx-auto flex max-w-4xl flex-col gap-3 list-none">
+          <ol
+            className="mx-auto flex max-w-4xl flex-col gap-3 list-none"
+            onClick={handleMessageListClick}
+            onAuxClick={handleMessageListClick}
+          >
             {messages.map((m, idx) => {
               const prev = idx > 0 ? messages[idx - 1] : null;
               const prevDay = prev ? dayDividerLabel(prev.created_at) : null;
@@ -850,10 +930,17 @@ export function Thread({
           accountId={accountId}
           conversation={conv}
           inboxName={inbox?.name}
+          isUnverified={isUnverified}
+          onInterceptLink={interceptUnverifiedAnchor}
           onChange={setConv}
           onClose={() => setShowSidebar(false)}
         />
       )}
+      <UnverifiedLinkPrompt
+        link={pendingLink}
+        onClose={() => setPendingLink(null)}
+        onTrustHost={handleTrustHost}
+      />
     </div>
   );
 }
@@ -895,7 +982,10 @@ function Bubble({
       : "bg-n-solid-2 border border-n-weak text-n-slate-12";
 
   return (
-    <li className={`group flex items-end gap-2 ${out ? "justify-end" : "justify-start"}`}>
+    <li
+      data-message-id={m.id}
+      className={`group flex items-end gap-2 ${out ? "justify-end" : "justify-start"}`}
+    >
       {!out && (
         <div className="mb-1 shrink-0">
           <Avatar
@@ -949,6 +1039,7 @@ function Bubble({
 
         {quoted && (
           <div
+            data-reply-quote
             className={`mb-2 rounded-lg border-l-2 px-2.5 py-1 text-xs ${
               out && !m.private
                 ? "border-white/50 bg-white/10 text-white/90"
@@ -961,13 +1052,16 @@ function Bubble({
         )}
 
         {m.content && (
-          <p
-            className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${
-              m.content_attributes?.deleted ? "italic opacity-65" : ""
-            }`}
-          >
-            {m.content}
-          </p>
+          m.content_attributes?.deleted ? (
+            <p className="whitespace-pre-wrap break-words text-sm leading-relaxed italic opacity-65">
+              {m.content}
+            </p>
+          ) : (
+            <p
+              className="whitespace-pre-wrap break-words text-sm leading-relaxed"
+              dangerouslySetInnerHTML={{ __html: renderMessageHtml(m.content) }}
+            />
+          )
         )}
 
         {m.attachments?.map((a) =>
