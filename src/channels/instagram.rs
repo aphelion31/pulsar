@@ -161,6 +161,7 @@ async fn connections_create(
         .fetch_one(&mut *tx)
         .await?
     } else {
+        crate::inboxes::lock_and_check_inbox_limit(&mut tx, account_id).await?;
         let cid: i64 = sqlx::query_scalar(
             "INSERT INTO channel_instagram (account_id, instagram_id, access_token, auth_type, configuration_id, expires_at, created_at, updated_at)
              VALUES ($1, $2, $3, 'unified_login', $4, NULL, now(), now()) RETURNING id::bigint",

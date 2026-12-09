@@ -647,7 +647,9 @@ export default function Widget() {
           <div
             className="mt-4 text-sm leading-relaxed text-n-slate-12"
             dangerouslySetInnerHTML={{
-              __html: renderSafeMarkdown(activeArticle.content || activeArticle.description || ""),
+              __html: renderSafeMarkdown(activeArticle.content || activeArticle.description || "", {
+                allowTableCellLists: true,
+              }),
             }}
           />
           {ch?.portal?.slug && (

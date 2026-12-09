@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { htmlToMarkdown, renderSafeMarkdown } from "./markdown";
+import { htmlToMarkdown, renderSafeMarkdown, substituteEmbedTemplate } from "./markdown";
 
 describe("markdown", () => {
   test("renders headings, bold, italic, strikethrough, code, lists, and safe links", () => {
@@ -34,5 +34,27 @@ describe("markdown", () => {
     expect(md).toContain("1. Step A");
     expect(md).toContain("2. Step B");
     expect(md).not.toContain("javascript:");
+  });
+
+  test("renders Help Center table cell HTML lists when enabled while keeping escaped tags literal (#16693)", () => {
+    const md = "| Plan | Features |\n| --- | --- |\n| Pro | <ul><li>Fast</li><li>Safe</li></ul> \\<ul>kept\\</ul> |";
+    const enabled = renderSafeMarkdown(md, { allowTableCellLists: true });
+    expect(enabled).toContain("<table");
+    expect(enabled).toContain("<ul>");
+    expect(enabled).toContain("<li>Fast</li>");
+    expect(enabled).toContain("&lt;ul&gt;kept");
+
+    const disabled = renderSafeMarkdown(md);
+    expect(disabled).not.toContain("<ul><li>Fast</li>");
+  });
+
+  test("substitutes embed values literally in a single pass (#16979)", () => {
+    const out = substituteEmbedTemplate(
+      '<iframe src="https://gist.github.com/%{user}/%{id}.js"></iframe>',
+      { user: "acme\\1", id: "%{user}<script>" },
+    );
+    expect(out).toBe(
+      '<iframe src="https://gist.github.com/acme\\1/%{user}&lt;script&gt;.js"></iframe>',
+    );
   });
 });

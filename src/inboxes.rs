@@ -1022,6 +1022,45 @@ async fn inbox_campaigns(
     Ok(Json(json!(rows)))
 }
 
+pub(crate) const CREATE_LIMIT_LOCK_NAMESPACE: i32 = -1;
+
+/// Serializes concurrent inbox creation per account and enforces `accounts.limits.inboxes` (#16902).
+pub(crate) async fn lock_and_check_inbox_limit(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1::int4, $2::int4)")
+        .bind(CREATE_LIMIT_LOCK_NAMESPACE)
+        .bind(account_id as i32)
+        .execute(&mut **tx)
+        .await?;
+
+    let limits: Option<Value> = sqlx::query_scalar("SELECT limits FROM accounts WHERE id = $1")
+        .bind(account_id as i32)
+        .fetch_optional(&mut **tx)
+        .await?
+        .flatten();
+
+    if let Some(limit) = limits
+        .as_ref()
+        .and_then(|v| v.get("inboxes"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+        .filter(|&n| n >= 0)
+    {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM inboxes WHERE account_id = $1")
+            .bind(account_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if count >= limit {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Account inbox limit exceeded".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn inbox_create(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1054,6 +1093,7 @@ async fn inbox_create(
     };
 
     let mut tx = st.db.begin().await?;
+    lock_and_check_inbox_limit(&mut tx, account_id).await?;
     let (channel_id, channel_type): (i64, &str) = match ch["type"].as_str() {
         Some("email") => {
             let email = ostr(ch, "email")

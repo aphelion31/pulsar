@@ -14,6 +14,7 @@ import {
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import Avatar from "~/components/next/Avatar";
+import { UnverifiedVisitorBadge } from "~/components/next/conversation/UnverifiedVisitorBadge";
 import {
   acct,
   api,
@@ -78,12 +79,16 @@ export function ConversationSidebar({
   accountId,
   conversation,
   inboxName,
+  isUnverified = false,
+  onInterceptLink,
   onChange,
   onClose,
 }: {
   accountId: number;
   conversation: Conversation;
   inboxName?: string;
+  isUnverified?: boolean;
+  onInterceptLink?: (e: React.MouseEvent) => void;
   onChange: (conversation: Conversation) => void;
   onClose?: () => void;
 }) {
@@ -252,13 +257,16 @@ export function ConversationSidebar({
             status={contact.availability_status === "online" ? "online" : undefined}
           />
           <div className="min-w-0 flex-1">
-            <Link
-              to={`/accounts/${accountId}/contacts/${contact.id}`}
-              className="group inline-flex items-center gap-1 text-sm font-semibold text-n-slate-12 hover:text-n-brand"
-            >
-              <span className="truncate">{contact.name || "Unknown contact"}</span>
-              <ExternalLink className="size-3 shrink-0 opacity-0 transition group-hover:opacity-100" />
-            </Link>
+            <div className="flex items-center gap-1.5">
+              <Link
+                to={`/accounts/${accountId}/contacts/${contact.id}`}
+                className="group inline-flex min-w-0 items-center gap-1 text-sm font-semibold text-n-slate-12 hover:text-n-brand"
+              >
+                <span className="truncate">{contact.name || "Unknown contact"}</span>
+                <ExternalLink className="size-3 shrink-0 opacity-0 transition group-hover:opacity-100" />
+              </Link>
+              <UnverifiedVisitorBadge isUnverified={isUnverified} />
+            </div>
             {contact.email && (
               <div className="mt-1 flex items-center gap-1.5 text-xs text-n-slate-11">
                 <Mail className="size-3.5 shrink-0 text-n-slate-10" />
@@ -448,11 +456,28 @@ export function ConversationSidebar({
 
         {customAttrs.length > 0 && (
           <AccordionItem title="Contact Attributes" defaultOpen={false}>
-            <dl className="space-y-1.5 text-xs">
+            <dl
+              className="space-y-1.5 text-xs"
+              onClick={onInterceptLink}
+              onAuxClick={onInterceptLink}
+            >
               {customAttrs.map(([k, v]) => (
                 <div key={k} className="flex justify-between gap-2 rounded bg-n-background px-2 py-1">
                   <dt className="text-n-slate-10">{k}</dt>
-                  <dd className="truncate font-medium text-n-slate-12">{String(v)}</dd>
+                  <dd className="truncate font-medium text-n-slate-12">
+                    {typeof v === "string" && isSafeHttpLink(v) ? (
+                      <a
+                        href={v}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-n-brand hover:underline"
+                      >
+                        {v}
+                      </a>
+                    ) : (
+                      String(v)
+                    )}
+                  </dd>
                 </div>
               ))}
             </dl>

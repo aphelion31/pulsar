@@ -126,8 +126,38 @@ async fn replay(db: &sqlx::PgPool, out: &UnboundedSender<(i64, Event)>) {
     }
 }
 
+fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower != "website_token"
+        && (lower.contains("secret") || lower.contains("password") || lower.contains("token"))
+}
+
+/// Redacts sensitive job/event argument keys while preserving `website_token` (#16904).
+#[allow(dead_code)]
+pub(crate) fn redact_sensitive_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_key(k) {
+                    out.insert(k.clone(), Value::String("[FILTERED]".into()));
+                } else {
+                    out.insert(k.clone(), redact_sensitive_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_sensitive_value).collect()),
+        other => other.clone(),
+    }
+}
+
 /// Queue an event for the async listeners. Never blocks, never fails the caller.
 pub fn publish(name: &str, account_id: i64, data: Value, changed: Option<Value>) {
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let redacted = redact_sensitive_value(&data);
+        tracing::debug!(event = name, account_id, payload = %redacted, "enqueuing event");
+    }
     if let Some(tx) = TX.get() {
         let _ = tx.send(Event {
             name: name.to_string(),
@@ -154,5 +184,30 @@ mod tests {
     #[tokio::test]
     async fn publish_without_start_is_a_noop() {
         publish("conversation.created", 1, serde_json::json!({}), None);
+    }
+
+    #[test]
+    fn redact_sensitive_value_filters_nested_keys_except_website_token() {
+        let input = serde_json::json!({
+            "event": "message_created",
+            "secret": "whsec_123",
+            "website_token": "pub_widget_tok",
+            "nested": {
+                "api_token": "tok_abc",
+                "password_hash": "pw",
+                "delivery_id": "d-1"
+            },
+            "items": [
+                { "pubsub_token": "ps_1", "id": 7 }
+            ]
+        });
+        let got = redact_sensitive_value(&input);
+        assert_eq!(got["secret"], "[FILTERED]");
+        assert_eq!(got["website_token"], "pub_widget_tok");
+        assert_eq!(got["nested"]["api_token"], "[FILTERED]");
+        assert_eq!(got["nested"]["password_hash"], "[FILTERED]");
+        assert_eq!(got["nested"]["delivery_id"], "d-1");
+        assert_eq!(got["items"][0]["pubsub_token"], "[FILTERED]");
+        assert_eq!(got["items"][0]["id"], 7);
     }
 }
