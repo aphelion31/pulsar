@@ -632,45 +632,21 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Pulsar-owned table (same as migrations/0003). Created here too so an install that skipped the
-    // migration keeps the widget working instead of failing every request. Idempotent; Chatwoot
-    // tables are not touched.
-    sqlx::query(include_str!(
-        "../migrations/0003_pulsar_widget_token_floor.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("creating pulsar_widget_token_floors: {e}"))?;
-    sqlx::query(include_str!("../migrations/0004_pulsar_draft_messages.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating pulsar_draft_messages: {e}"))?;
-    sqlx::query(include_str!("../migrations/0005_pulsar_events.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating pulsar_events: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0006_data_exports.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating data_exports: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0007_parity_extras.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating parity extras: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0008_chatwoot_4_20.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying chatwoot 4.20 schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0009_chatwoot_4_20_3.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying chatwoot 4.20.3 schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!(
-        "../migrations/0010_chatwoot_exports_shopify.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("applying chatwoot exports and shopify schema delta: {e}"))?;
+    // Pulsar-owned tables and Chatwoot schema deltas (migrations/0003-0010), re-applied on every boot
+    // so an install that skipped a migration keeps working. All statements are idempotent; Chatwoot
+    // tables are only extended.
+    for (step, sql) in [
+        ("creating pulsar_widget_token_floors", include_str!("../migrations/0003_pulsar_widget_token_floor.sql")),
+        ("creating pulsar_draft_messages", include_str!("../migrations/0004_pulsar_draft_messages.sql")),
+        ("creating pulsar_events", include_str!("../migrations/0005_pulsar_events.sql")),
+        ("creating data_exports", include_str!("../migrations/0006_data_exports.sql")),
+        ("creating parity extras", include_str!("../migrations/0007_parity_extras.sql")),
+        ("applying chatwoot 4.20 schema delta", include_str!("../migrations/0008_chatwoot_4_20.sql")),
+        ("applying chatwoot 4.20.3 schema delta", include_str!("../migrations/0009_chatwoot_4_20_3.sql")),
+        ("applying chatwoot exports and shopify schema delta", include_str!("../migrations/0010_chatwoot_exports_shopify.sql")),
+    ] {
+        apply_boot_migration(&db, step, sql).await?;
+    }
 
     let hub = cable::Hub::with_db(db.clone());
     let enforce_rls = matches!(std::env::var("TENANT_RLS").as_deref(), Ok("1") | Ok("true"));
@@ -788,5 +764,25 @@ mod tests {
             frontend_url: "http://localhost:3000".into(),
         };
         let _router = app(state);
+    }
+}
+
+/// Runs one idempotent boot migration. Postgres requires table ownership even for
+/// `CREATE INDEX IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` on objects that already exist, so a
+/// least-privilege role (the one TENANT_RLS is meant for) gets "insufficient privilege" here. That
+/// error is only logged: the schema is expected to have been migrated by the owner role, and a
+/// missing object still fails loudly the first time it is used.
+async fn apply_boot_migration(db: &sqlx::PgPool, step: &str, sql: &str) -> anyhow::Result<()> {
+    match sqlx::raw_sql(sql).execute(db).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {
+            tracing::warn!(
+                step,
+                error = %e,
+                "skipping boot migration: the database role does not own these tables; run migrations as the owner role"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("{step}: {e}")),
     }
 }

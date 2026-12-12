@@ -8,7 +8,8 @@
 --
 -- Re-run `SELECT pulsar_apply_rls();` after adding a table with an account_id column.
 
-SET LOCAL client_min_messages = warning;
+-- Session-level on purpose: this file usually runs outside a transaction (psql -f).
+SET client_min_messages = warning;
 
 CREATE OR REPLACE FUNCTION app_account_id() RETURNS bigint
 LANGUAGE sql STABLE AS

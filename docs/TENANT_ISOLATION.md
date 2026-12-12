@@ -39,6 +39,11 @@ Migration `0011_pulsar_rls.sql` adds a policy `pulsar_tenant` to every public ta
 - Enable with `TENANT_RLS=1`. Default is off. When on, each scoped statement runs in its own transaction, so it
   costs about 3 to 4 round trips instead of 1.
 - The database role must not be a superuser or have `BYPASSRLS`, or the policies are ignored.
+- Run migrations (0001-0011) as the role that owns the tables, then run Pulsar as a separate
+  least-privilege role with `SELECT, INSERT, UPDATE, DELETE` on the tables and `USAGE` on the sequences.
+  On boot Pulsar re-applies 0003-0010; Postgres only lets the owner run that DDL, so with a non-owner
+  role those steps log a warning and are skipped. If the app role owns the tables instead, the
+  policies still apply because 0011 sets `FORCE ROW LEVEL SECURITY`.
 - Without a scope (webhooks, widget, platform API, scheduler, `tokio::spawn`) the policies allow everything.
 - A violation (SQLSTATE 42501) is returned as 404.
 - Tables created later need `SELECT pulsar_apply_rls();`. Tables without `account_id` (such as `tags`) are not covered.
