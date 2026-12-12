@@ -127,8 +127,22 @@ async fn create(
 async fn config(db: &PgPool, id: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar("SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND provider = 'whatsapp_cloud'").bind(id).fetch_optional(db).await?.ok_or_else(ApiError::not_found)?)
 }
+const MESSAGING_ACCOUNT_FIELDS: [&str; 3] = ["messages", "calls", "smb_message_echoes"];
+const NOT_A_MESSAGING_ACCOUNT_SUBCODE: i64 = 2_388_339;
+const MESSAGING_SCOPE: &str = "whatsapp_business_messaging";
+
+pub(crate) fn insert_messaging_account_id(payload: &mut Value, cfg: &Value) {
+    if let Some(id) = cfg["messaging_account_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("messaging_account_id".into(), json!(id));
+    }
+}
+
 async fn channel(db: &PgPool, phone: &str) -> Result<Option<sqlx::postgres::PgRow>, ApiError> {
-    Ok(sqlx::query("SELECT w.provider_config, i.id::bigint AS inbox_id, i.account_id::bigint AS account_id, i.lock_to_single_conversation FROM channel_whatsapp w JOIN inboxes i ON i.channel_id = w.id AND i.account_id = w.account_id AND i.channel_type = 'Channel::Whatsapp' WHERE w.phone_number = $1 AND w.provider = 'whatsapp_cloud'").bind(phone).fetch_optional(db).await?)
+    Ok(sqlx::query("SELECT w.id::bigint AS channel_id, w.provider_config, i.id::bigint AS inbox_id, i.account_id::bigint AS account_id, i.lock_to_single_conversation FROM channel_whatsapp w JOIN inboxes i ON i.channel_id = w.id AND i.account_id = w.account_id AND i.channel_type = 'Channel::Whatsapp' WHERE w.phone_number = $1 AND w.provider = 'whatsapp_cloud'").bind(phone).fetch_optional(db).await?)
 }
 async fn verify_webhook(
     State(st): State<AppState>,
@@ -176,7 +190,19 @@ async fn webhook(
         serde_json::from_slice(&body).map_err(|_| ApiError::bad("Invalid JSON"))?;
     let inbox: i64 = row.try_get("inbox_id")?;
     let account: i64 = row.try_get("account_id")?;
+    let channel_id: i64 = row.try_get("channel_id")?;
     let locked: bool = row.try_get("lock_to_single_conversation")?;
+    if payload["object"].as_str() == Some("whatsapp_business_account")
+        && let Some(entry0) = payload["entry"].as_array().and_then(|a| a.first())
+        && let Some(field_name) = entry0["changes"]
+            .as_array()
+            .and_then(|c| c.first())
+            .and_then(|c| c["field"].as_str())
+        && MESSAGING_ACCOUNT_FIELDS.contains(&field_name)
+        && let Some(entry_id) = entry0["id"].as_str().filter(|id| safe_id(id))
+    {
+        track_messaging_account(&st.db, channel_id, &cfg, entry_id).await;
+    }
     for entry in payload["entry"].as_array().into_iter().flatten() {
         for change in entry["changes"].as_array().into_iter().flatten() {
             let v = &change["value"];
@@ -392,43 +418,452 @@ async fn graph_get(cfg: &Value, path: &str, query: &[(&str, &str)]) -> Result<Va
     serde_json::from_slice(&bytes).map_err(|_| ApiError::bad("Invalid WhatsApp provider response"))
 }
 
-pub(crate) async fn sync_templates(db: &PgPool, id: i64) -> Result<(), ApiError> {
-    let cfg = config(db, id).await?;
-    let business = field(&cfg, "business_account_id")?;
-    if !safe_id(business) {
-        return Err(ApiError::bad("Invalid business account ID"));
+async fn graph_get_with_error(
+    token: &str,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<Value, (StatusCode, Option<Value>, String)> {
+    let response = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| (StatusCode::BAD_GATEWAY, None, e.to_string()))?
+        .get(format!("{}{path}", base()))
+        .bearer_auth(token)
+        .query(query)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, None, e.to_string()))?;
+    let status = response.status();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, None, e.to_string()))?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok();
+    if !status.is_success() {
+        return Err((status, val, "WhatsApp provider request failed".into()));
     }
-    let mut templates = Vec::new();
-    let mut cursor = String::new();
-    for _ in 0..100 {
-        let query = if cursor.is_empty() {
-            vec![]
-        } else {
-            vec![("after", cursor.as_str())]
+    val.ok_or_else(|| (status, None, "Invalid WhatsApp provider response".into()))
+}
+
+fn is_not_messaging_account_err(err_val: Option<&Value>) -> bool {
+    err_val
+        .and_then(|v| v.pointer("/error/error_subcode"))
+        .and_then(Value::as_i64)
+        == Some(NOT_A_MESSAGING_ACCOUNT_SUBCODE)
+}
+
+async fn whatsapp_config_str(db: &PgPool, name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name)
+        && !v.trim().is_empty()
+    {
+        return Some(v);
+    }
+    let row: Option<(Value,)> =
+        sqlx::query_as("SELECT serialized_value FROM installation_configs WHERE name = $1")
+            .bind(name)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    row.and_then(|(v,)| {
+        v.get("value")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                v.as_str()
+                    .and_then(|s| s.lines().find_map(|l| l.strip_prefix("value: ")))
+                    .map(|s| s.trim().trim_matches('\'').trim_matches('"').to_owned())
+            })
+    })
+    .filter(|s| !s.is_empty())
+}
+
+fn denied_cache_allows(key: &str) -> bool {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+        time::Instant,
+    };
+    static DENIED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+    let Ok(mut map) = DENIED.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    if let Some(&until) = map.get(key) {
+        if now < until {
+            return false;
+        }
+        map.remove(key);
+    }
+    true
+}
+
+fn mark_denied_cache(key: String, secs: u64) {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+        time::{Duration, Instant},
+    };
+    static DENIED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+    if let Ok(mut map) = DENIED.lock() {
+        if map.len() > 10_000 {
+            let now = Instant::now();
+            map.retain(|_, until| *until > now);
+        }
+        map.insert(key, Instant::now() + Duration::from_secs(secs));
+    }
+}
+
+async fn check_messaging_scope_access(
+    db: &PgPool,
+    channel_id: i64,
+    cfg: &Value,
+    entry_id: &str,
+) -> bool {
+    let api_key = cfg["api_key"].as_str().unwrap_or("");
+    let app_secret = cfg["app_secret"].as_str().unwrap_or("");
+    if api_key.is_empty() {
+        return false;
+    }
+    use sha2_compat::Digest;
+    let cache_key = hex::encode(sha2_compat::Sha256::digest(
+        format!("{channel_id}:{entry_id}:{api_key}:{app_secret}").as_bytes(),
+    ));
+    if !denied_cache_allows(&cache_key) {
+        return false;
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let ver = api_version();
+    let app_access_token = if cfg["source"].as_str() == Some("embedded_signup") {
+        let app_id = whatsapp_config_str(db, "WHATSAPP_APP_ID")
+            .await
+            .unwrap_or_default();
+        let app_sec = whatsapp_config_str(db, "WHATSAPP_APP_SECRET")
+            .await
+            .unwrap_or_default();
+        if app_id.is_empty() || app_sec.is_empty() {
+            mark_denied_cache(cache_key, 3600);
+            return false;
+        }
+        format!("{app_id}|{app_sec}")
+    } else {
+        if app_secret.is_empty() {
+            mark_denied_cache(cache_key, 3600);
+            return false;
+        }
+        let Ok(app_resp) = client
+            .get(format!("{}/{ver}/app", base()))
+            .bearer_auth(api_key)
+            .send()
+            .await
+        else {
+            mark_denied_cache(cache_key, 3600);
+            return false;
         };
-        let response = graph_get(
-            &cfg,
-            &format!("/v14.0/{business}/message_templates"),
-            &query,
+        if !app_resp.status().is_success() {
+            mark_denied_cache(cache_key, 3600);
+            return false;
+        }
+        let app_val = app_resp
+            .bytes()
+            .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .unwrap_or(Value::Null);
+        let Some(app_id) = app_val["id"].as_str().filter(|s| !s.is_empty()) else {
+            mark_denied_cache(cache_key, 3600);
+            return false;
+        };
+        format!("{app_id}|{app_secret}")
+    };
+
+    let Ok(dbg_resp) = client
+        .get(format!("{}/{ver}/debug_token", base()))
+        .bearer_auth(&app_access_token)
+        .query(&[("input_token", api_key)])
+        .send()
+        .await
+    else {
+        mark_denied_cache(cache_key, 3600);
+        return false;
+    };
+    if !dbg_resp.status().is_success() {
+        mark_denied_cache(cache_key, 3600);
+        return false;
+    }
+    let dbg_val = dbg_resp
+        .bytes()
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or(Value::Null);
+    let granted = dbg_val["data"]["granular_scopes"]
+        .as_array()
+        .is_some_and(|scopes| {
+            scopes.iter().any(|s| {
+                s["scope"].as_str() == Some(MESSAGING_SCOPE)
+                    && s["target_ids"].as_array().is_some_and(|ids| {
+                        ids.iter().any(|tid| {
+                            tid.as_str() == Some(entry_id)
+                                || tid.as_i64().map(|n| n.to_string()).as_deref() == Some(entry_id)
+                        })
+                    })
+            })
+        });
+    if !granted {
+        tracing::info!(
+            channel_id,
+            entry_id,
+            "[WHATSAPP] Not naming Messaging account: token has no messaging access"
+        );
+        mark_denied_cache(cache_key, 86_400);
+    }
+    granted
+}
+
+async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entry_id: &str) {
+    let business_id = cfg["business_account_id"].as_str().unwrap_or("");
+    let confirmed_id = cfg["messaging_account_id"].as_str().unwrap_or("");
+    let webhook_id = cfg["webhook_messaging_account_id"].as_str().unwrap_or("");
+
+    if !business_id.is_empty() && business_id == entry_id && confirmed_id != entry_id {
+        if check_messaging_scope_access(db, channel_id, cfg, entry_id).await
+            && let Ok(mut tx) = db.begin().await
+        {
+            if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
+                "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+            )
+            .bind(channel_id)
+            .fetch_optional(&mut *tx)
+            .await
+                && live_cfg["business_account_id"].as_str() == Some(entry_id)
+                && live_cfg["messaging_account_id"].as_str() != Some(entry_id)
+                && let Some(obj) = live_cfg.as_object_mut()
+            {
+                obj.insert("messaging_account_id".into(), json!(entry_id));
+                let _ = sqlx::query(
+                    "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+                )
+                .bind(channel_id)
+                .bind(&live_cfg)
+                .execute(&mut *tx)
+                .await;
+            }
+            let _ = tx.commit().await;
+        }
+    } else if entry_id != business_id
+        && entry_id != webhook_id
+        && let Ok(mut tx) = db.begin().await
+    {
+        if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
+            "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
         )
-        .await?;
-        let data = response["data"]
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await
+            && live_cfg["business_account_id"].as_str() != Some(entry_id)
+            && live_cfg["webhook_messaging_account_id"].as_str() != Some(entry_id)
+            && let Some(obj) = live_cfg.as_object_mut()
+        {
+            obj.insert("webhook_messaging_account_id".into(), json!(entry_id));
+            let _ = sqlx::query(
+                "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(channel_id)
+            .bind(&live_cfg)
+            .execute(&mut *tx)
+            .await;
+        }
+        let _ = tx.commit().await;
+    }
+}
+
+async fn phone_number_listed_for_token(token: &str, waba_id: &str, phone_number_id: &str) -> bool {
+    let ver = api_version();
+    let mut after: Option<String> = None;
+    for _ in 0..50 {
+        let q = match after.as_deref() {
+            Some(c) => vec![("after", c)],
+            None => vec![],
+        };
+        let Ok(resp) = graph_get_with_error(token, &format!("/{ver}/{waba_id}/phone_numbers"), &q)
+            .await
+        else {
+            return false;
+        };
+        if resp["data"]
             .as_array()
-            .ok_or_else(|| ApiError::bad("Invalid templates response"))?;
-        templates.extend(data.iter().cloned());
-        let Some(next) = response["paging"]["cursors"]["after"]
+            .is_some_and(|arr| arr.iter().any(|p| p["id"].as_str() == Some(phone_number_id)))
+        {
+            return true;
+        }
+        let next = resp["paging"]["cursors"]["after"]
             .as_str()
             .filter(|s| !s.is_empty())
-        else {
+            .map(str::to_string);
+        if next.is_none() || next == after {
             break;
-        };
-        if next == cursor {
-            return Err(ApiError::bad("Invalid template pagination"));
         }
-        cursor = next.to_owned();
+        after = next;
     }
-    sqlx::query("UPDATE channel_whatsapp SET message_templates = $2, message_templates_last_updated = now() WHERE id = $1").bind(id).bind(json!(templates)).execute(db).await?;
-    Ok(())
+    false
+}
+
+async fn try_adopt_webhook_messaging_account(
+    db: &PgPool,
+    channel_id: i64,
+    cfg: &Value,
+    failed_business: &str,
+) -> bool {
+    let Some(candidate) = cfg["webhook_messaging_account_id"]
+        .as_str()
+        .filter(|s| safe_id(s))
+    else {
+        return false;
+    };
+    let phone_number_id = cfg["phone_number_id"].as_str().unwrap_or("");
+    let api_key = cfg["api_key"].as_str().unwrap_or("");
+    let template_token = cfg["business_management_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(api_key);
+    if phone_number_id.is_empty() || api_key.is_empty() {
+        return false;
+    }
+    let mut tokens = vec![template_token];
+    if api_key != template_token {
+        tokens.push(api_key);
+    }
+    for tok in tokens {
+        if !phone_number_listed_for_token(tok, candidate, phone_number_id).await {
+            tracing::warn!(
+                channel_id,
+                candidate,
+                "[WHATSAPP] Business account switch rejected: number not under candidate"
+            );
+            return false;
+        }
+    }
+    let Ok(mut tx) = db.begin().await else {
+        return false;
+    };
+    let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
+        "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+    )
+    .bind(channel_id)
+    .fetch_optional(&mut *tx)
+    .await
+    else {
+        return false;
+    };
+    if live_cfg["webhook_messaging_account_id"].as_str() != Some(candidate)
+        || live_cfg["business_account_id"].as_str() != Some(failed_business)
+    {
+        return false;
+    }
+    if let Some(obj) = live_cfg.as_object_mut() {
+        obj.insert("business_account_id".into(), json!(candidate));
+        obj.remove("webhook_messaging_account_id");
+        obj.remove("messaging_account_id");
+    }
+    if sqlx::query(
+        "UPDATE channel_whatsapp SET provider_config = $2, message_templates = '[]'::jsonb, updated_at = now() WHERE id = $1",
+    )
+    .bind(channel_id)
+    .bind(&live_cfg)
+    .execute(&mut *tx)
+    .await
+    .is_err()
+    {
+        return false;
+    }
+    if tx.commit().await.is_err() {
+        return false;
+    }
+    tracing::info!(
+        channel_id,
+        from = failed_business,
+        to = candidate,
+        "[WHATSAPP] Business account switched"
+    );
+    true
+}
+
+pub(crate) async fn sync_templates(db: &PgPool, id: i64) -> Result<(), ApiError> {
+    let mut cfg = config(db, id).await?;
+    let mut switched = false;
+    loop {
+        let business = field(&cfg, "business_account_id")?.to_owned();
+        if !safe_id(&business) {
+            return Err(ApiError::bad("Invalid business account ID"));
+        }
+        let template_token = cfg["business_management_token"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| cfg["api_key"].as_str())
+            .unwrap_or("");
+        if template_token.is_empty() {
+            return Err(ApiError::bad("api_key can't be blank"));
+        }
+        let mut templates = Vec::new();
+        let mut cursor = String::new();
+        let mut should_retry = false;
+        for _ in 0..100 {
+            let query = if cursor.is_empty() {
+                vec![]
+            } else {
+                vec![("after", cursor.as_str())]
+            };
+            let response = match graph_get_with_error(
+                template_token,
+                &format!("/v14.0/{business}/message_templates"),
+                &query,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err((_, err_val, msg)) => {
+                    if !switched
+                        && cursor.is_empty()
+                        && is_not_messaging_account_err(err_val.as_ref())
+                        && try_adopt_webhook_messaging_account(db, id, &cfg, &business).await
+                    {
+                        cfg = config(db, id).await?;
+                        switched = true;
+                        should_retry = true;
+                        break;
+                    }
+                    return Err(ApiError::bad(msg));
+                }
+            };
+            let data = response["data"]
+                .as_array()
+                .ok_or_else(|| ApiError::bad("Invalid templates response"))?;
+            templates.extend(data.iter().cloned());
+            let Some(next) = response["paging"]["cursors"]["after"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            else {
+                break;
+            };
+            if next == cursor {
+                return Err(ApiError::bad("Invalid template pagination"));
+            }
+            cursor = next.to_owned();
+        }
+        if should_retry {
+            continue;
+        }
+        sqlx::query("UPDATE channel_whatsapp SET message_templates = $2, message_templates_last_updated = now() WHERE id = $1").bind(id).bind(json!(templates)).execute(db).await?;
+        return Ok(());
+    }
 }
 
 pub(crate) async fn health(db: &PgPool, id: i64) -> Result<Value, ApiError> {
@@ -480,11 +915,17 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         let to: String = row.try_get("source_id")?; let content: Option<String> = row.try_get("content")?;
         let attrs: Option<Value> = row.try_get("additional_attributes")?; let template = attrs.as_ref().and_then(|v| v.get("template_params")).filter(|v| v.is_object());
         let attachments = crate::storage::attachments_json(&st.db, id).await;
-        let mut payload = json!({"messaging_product":"whatsapp", "to":to});
+        let mut payload = json!({"messaging_product":"whatsapp", "recipient_type":"individual", "to":to});
+        insert_messaging_account_id(&mut payload, &cfg);
         let version;
         if let Some(t) = template {
             let name = t["name"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("Missing template name"))?;
-            payload["type"] = json!("template"); payload["template"] = json!({"name":name,"language":{"policy":"deterministic","code":t["language"].as_str().or_else(|| t["lang_code"].as_str()).unwrap_or("en")},"components":t["parameters"].as_array().cloned().unwrap_or_default()}); version = "v13.0";
+            let components = t["parameters"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .cloned()
+                .unwrap_or_else(|| build_template_components_from_processed_params(&t["processed_params"]));
+            payload["type"] = json!("template"); payload["template"] = json!({"name":name,"language":{"policy":"deterministic","code":t["language"].as_str().or_else(|| t["lang_code"].as_str()).unwrap_or("en")},"components":components}); version = "v13.0";
         } else if let Some(a) = attachments.first() {
             let kind = a["file_type"].as_str().unwrap_or("file"); let kind = if ["image", "audio", "video"].contains(&kind) { kind } else { "document" };
             let link = a["data_url"].as_str().ok_or_else(|| anyhow::anyhow!("Missing attachment URL"))?;
@@ -1125,6 +1566,8 @@ async fn manual_setup_webhook(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn signatures_fail_closed() {
         assert!(super::verify(
@@ -1135,4 +1578,73 @@ mod tests {
         assert!(!super::verify("", "sha256=00", b"hello"));
         assert!(!super::verify("key", "sha256=00", b"hello"));
     }
+
+    #[test]
+    fn messaging_account_id_and_processed_params_helpers_work() {
+        let mut payload = json!({ "messaging_product": "whatsapp" });
+        insert_messaging_account_id(&mut payload, &json!({ "messaging_account_id": "waba-99" }));
+        assert_eq!(payload["messaging_account_id"], "waba-99");
+
+        let mut unchanged = json!({ "messaging_product": "whatsapp" });
+        insert_messaging_account_id(&mut unchanged, &json!({}));
+        assert!(unchanged.get("messaging_account_id").is_none());
+
+        assert!(is_not_messaging_account_err(Some(
+            &json!({ "error": { "error_subcode": 2_388_339 } })
+        )));
+        assert!(!is_not_messaging_account_err(Some(
+            &json!({ "error": { "error_subcode": 190 } })
+        )));
+
+        let comps = build_template_components_from_processed_params(&json!({
+            "header": { "media_url": "https://example.com/a.png", "media_type": "image" },
+            "body": { "1": "Priya", "2": "ORD-9" }
+        }));
+        assert_eq!(comps.len(), 2);
+        assert_eq!(comps[0]["type"], "header");
+        assert_eq!(comps[1]["type"], "body");
+    }
+}
+
+pub(crate) fn build_template_components_from_processed_params(processed: &Value) -> Vec<Value> {
+    let mut components = Vec::new();
+    if let Some(header) = processed.get("header").and_then(Value::as_object) {
+        if let (Some(media_url), Some(media_type)) = (
+            header.get("media_url").and_then(Value::as_str).filter(|s| !s.is_empty()),
+            header.get("media_type").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        ) {
+            let mt = media_type.to_lowercase();
+            components.push(json!({
+                "type": "header",
+                "parameters": [{
+                    "type": mt,
+                    mt: { "link": media_url }
+                }]
+            }));
+        } else {
+            let mut params = Vec::new();
+            for (_, v) in header {
+                if let Some(s) = v.as_str() {
+                    params.push(json!({ "type": "text", "text": s }));
+                }
+            }
+            if !params.is_empty() {
+                components.push(json!({ "type": "header", "parameters": params }));
+            }
+        }
+    }
+    if let Some(body) = processed.get("body").and_then(Value::as_object) {
+        let params: Vec<Value> = body
+            .iter()
+            .filter_map(|(_, v)| {
+                v.as_str()
+                    .map(|s| json!({ "type": "text", "text": s }))
+                    .or_else(|| v.as_i64().map(|n| json!({ "type": "text", "text": n.to_string() })))
+            })
+            .collect();
+        if !params.is_empty() {
+            components.push(json!({ "type": "body", "parameters": params }));
+        }
+    }
+    components
 }

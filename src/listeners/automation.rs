@@ -12,7 +12,7 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::PgPool;
+use sqlx::{PgPool, Row};
 
 use crate::{
     common::AppState,
@@ -1290,6 +1290,53 @@ async fn execute_rule(
                 }
             }
 
+            "send_whatsapp_template" => {
+                let Some(tpl_obj) = first_param.as_object() else {
+                    continue;
+                };
+                let Some(target_inbox_id) = tpl_obj.get("inbox_id").and_then(Value::as_i64) else {
+                    continue;
+                };
+                if conv.inbox_id != target_inbox_id {
+                    continue;
+                }
+                let Some(tp_map) = tpl_obj.get("template_params").and_then(Value::as_object) else {
+                    continue;
+                };
+                let drops = load_template_drops(&st.db, conv).await;
+                let processed_in = tp_map
+                    .get("processed_params")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let Some(rendered_processed) =
+                    render_template_value_checked(&processed_in, &drops)
+                else {
+                    continue;
+                };
+                let raw_content = tpl_obj.get("content").and_then(Value::as_str).unwrap_or("");
+                let rendered_content = render_liquid_str(raw_content, &drops);
+                let mut merged_tp = tp_map.clone();
+                merged_tp.insert("content_mode".into(), json!("raw_template"));
+                merged_tp.insert("processed_params".into(), rendered_processed);
+                let _ = insert_message(
+                    st,
+                    conv,
+                    None,
+                    &rendered_content,
+                    1,
+                    false,
+                    0,
+                    json!({
+                        "automation_rule_id": rule.id,
+                        crate::conversations::EXTRA_ADDITIONAL_ATTRS_KEY: {
+                            "template_params": Value::Object(merged_tp),
+                        }
+                    }),
+                    None,
+                )
+                .await;
+            }
+
             _ => {
                 tracing::warn!(
                     action_name = name,
@@ -1309,6 +1356,121 @@ async fn execute_rule(
     }
 
     Ok(())
+}
+
+async fn load_template_drops(db: &PgPool, conv: &Conv) -> std::collections::HashMap<String, String> {
+    let mut drops = std::collections::HashMap::new();
+    drops.insert("conversation.id".into(), conv.id.to_string());
+    drops.insert("conversation.display_id".into(), conv.display_id.to_string());
+
+    if let Some(cid) = conv.contact_id
+        && let Ok(Some(row)) = sqlx::query(
+            "SELECT name, middle_name, last_name, email, phone_number, identifier FROM contacts WHERE id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(db)
+        .await
+    {
+        let name: String = row.try_get::<Option<String>, _>("name").ok().flatten().unwrap_or_default();
+        let last_name: String = row.try_get::<Option<String>, _>("last_name").ok().flatten().unwrap_or_default();
+        let first_name = name.split_whitespace().next().unwrap_or("").to_string();
+        drops.insert("contact.name".into(), name);
+        drops.insert("contact.first_name".into(), first_name);
+        drops.insert("contact.last_name".into(), last_name);
+        drops.insert("contact.email".into(), row.try_get::<Option<String>, _>("email").ok().flatten().unwrap_or_default());
+        drops.insert("contact.phone_number".into(), row.try_get::<Option<String>, _>("phone_number").ok().flatten().unwrap_or_default());
+        drops.insert("contact.identifier".into(), row.try_get::<Option<String>, _>("identifier").ok().flatten().unwrap_or_default());
+    }
+
+    if let Some(aid) = conv.assignee_id
+        && let Ok(Some(row)) = sqlx::query("SELECT name, display_name, email FROM users WHERE id = $1")
+            .bind(aid)
+            .fetch_optional(db)
+            .await
+    {
+        let name: String = row.try_get::<Option<String>, _>("name").ok().flatten().unwrap_or_default();
+        let avail: String = row.try_get::<Option<String>, _>("display_name").ok().flatten().unwrap_or_else(|| name.clone());
+        drops.insert("agent.name".into(), name);
+        drops.insert("agent.available_name".into(), avail);
+        drops.insert("agent.email".into(), row.try_get::<Option<String>, _>("email").ok().flatten().unwrap_or_default());
+    }
+
+    if let Ok(Some(iname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM inboxes WHERE id = $1")
+        .bind(conv.inbox_id)
+        .fetch_optional(db)
+        .await
+        .map(|o| o.flatten())
+    {
+        drops.insert("inbox.name".into(), iname);
+    }
+
+    if let Ok(Some(aname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM accounts WHERE id = $1")
+        .bind(conv.account_id)
+        .fetch_optional(db)
+        .await
+        .map(|o| o.flatten())
+    {
+        drops.insert("account.name".into(), aname);
+    }
+
+    drops
+}
+
+pub(crate) fn render_liquid_str(
+    raw: &str,
+    drops: &std::collections::HashMap<String, String>,
+) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = after[..end].trim();
+        if let Some(val) = drops.get(key) {
+            out.push_str(val);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn render_template_value_checked(
+    val: &Value,
+    drops: &std::collections::HashMap<String, String>,
+) -> Option<Value> {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), render_template_value_checked(v, drops)?);
+            }
+            Some(Value::Object(out))
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(render_template_value_checked(item, drops)?);
+            }
+            Some(Value::Array(out))
+        }
+        Value::String(s) => {
+            if s.contains("{{") {
+                let rendered = render_liquid_str(s, drops);
+                if rendered.trim().is_empty() {
+                    return None;
+                }
+                Some(Value::String(rendered))
+            } else {
+                Some(Value::String(s.clone()))
+            }
+        }
+        other => Some(other.clone()),
+    }
 }
 
 #[cfg(test)]
@@ -1504,5 +1666,24 @@ mod tests {
             None,
             Some(&changed)
         ));
+    }
+
+    #[test]
+    fn whatsapp_template_drops_render_and_skip_blank_values() {
+        let mut drops = std::collections::HashMap::new();
+        drops.insert("contact.name".into(), "Priya".into());
+        drops.insert("contact.email".into(), "".into());
+
+        let ok = render_template_value_checked(
+            &json!({ "body": { "1": "{{contact.name}}" } }),
+            &drops,
+        );
+        assert_eq!(ok, Some(json!({ "body": { "1": "Priya" } })));
+
+        let skipped = render_template_value_checked(
+            &json!({ "body": { "1": "{{contact.email}}" } }),
+            &drops,
+        );
+        assert_eq!(skipped, None);
     }
 }

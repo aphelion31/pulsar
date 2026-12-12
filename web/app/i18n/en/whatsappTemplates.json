@@ -15,7 +15,7 @@
       "CATEGORY": "Category",
       "MEDIA_CONTENT": "Media Content",
       "MEDIA_CONTENT_FALLBACK": "media content",
-      "NO_TEMPLATES_AVAILABLE": "No WhatsApp templates available. Click refresh to sync templates from WhatsApp.",
+      "NO_TEMPLATES_AVAILABLE": "This inbox has no approved templates",
       "REFRESH_BUTTON": "Refresh templates",
       "REFRESH_SUCCESS": "Templates refresh initiated. It may take a couple of minutes to update.",
       "REFRESH_ERROR": "Failed to refresh templates. Please try again.",
