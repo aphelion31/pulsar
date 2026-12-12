@@ -105,8 +105,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             .as_bool()
             .unwrap_or(false)
     {
-        sqlx::query("UPDATE conversations SET status = 0, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE conversations SET status = 0, updated_at = now() WHERE id = $1 AND account_id = $2")
             .bind(conv_id)
+            .bind(conv.account_id)
             .execute(&st.db)
             .await?;
     }

@@ -146,11 +146,12 @@ async fn connections_create(
             ));
         }
         sqlx::query(
-            "UPDATE channel_instagram SET access_token = $2, auth_type = 'unified_login', configuration_id = $3, expires_at = NULL, updated_at = now() WHERE id = $1",
+            "UPDATE channel_instagram SET access_token = $2, auth_type = 'unified_login', configuration_id = $3, expires_at = NULL, updated_at = now() WHERE id = $1 AND account_id = $4",
         )
         .bind(cid)
         .bind(&acct.access_token)
         .bind(&acct.configuration_id)
+        .bind(account_id)
         .execute(&mut *tx)
         .await?;
         sqlx::query_scalar(
@@ -520,10 +521,11 @@ async fn process_ig_entries(st: &AppState, payload: &Value) -> Result<(), ApiErr
                 continue;
             };
             let dup: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2)",
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 AND account_id = $3)",
             )
             .bind(inbox_id as i32)
             .bind(mid)
+            .bind(account_id)
             .fetch_one(&st.db)
             .await?;
             if dup {
@@ -619,7 +621,8 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if !status.is_success() {
         sqlx::query(
-            "UPDATE messages SET status = 3, external_error = $2, updated_at = now() WHERE id = $1",
+            "UPDATE messages SET status = 3, external_error = $2, updated_at = now()
+             WHERE id = $1 AND account_id = $3",
         )
         .bind(msg_id)
         .bind(
@@ -627,16 +630,19 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
                 .as_str()
                 .unwrap_or("Instagram send failed"),
         )
+        .bind(ev.account_id)
         .execute(&st.db)
         .await?;
         return Ok(());
     }
     if let Some(mid) = v["message_id"].as_str() {
         sqlx::query(
-            "UPDATE messages SET source_id = $2, status = 1, updated_at = now() WHERE id = $1",
+            "UPDATE messages SET source_id = $2, status = 1, updated_at = now()
+             WHERE id = $1 AND account_id = $3",
         )
         .bind(msg_id)
         .bind(mid)
+        .bind(ev.account_id)
         .execute(&st.db)
         .await?;
     }

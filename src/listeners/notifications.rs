@@ -429,18 +429,20 @@ async fn email(st: &AppState, id: i64) -> anyhow::Result<()> {
         return Ok(());
     }
     let snippet: Option<String> = match message_id {
-        Some(m) => sqlx::query_scalar("SELECT content FROM messages WHERE id = $1")
+        Some(m) => sqlx::query_scalar("SELECT content FROM messages WHERE id = $1 AND account_id = $2")
             .bind(m)
+            .bind(account_id)
             .fetch_optional(&st.db)
             .await?
             .flatten(),
         None => sqlx::query_scalar(
             "SELECT content FROM messages
-             WHERE conversation_id = $1::bigint AND message_type IN (0, 1)
+             WHERE conversation_id = $1::bigint AND account_id = $2 AND message_type IN (0, 1)
                AND content IS NOT NULL AND content <> ''
              ORDER BY id DESC LIMIT 1",
         )
         .bind(conv_id)
+        .bind(account_id)
         .fetch_optional(&st.db)
         .await?
         .flatten(),
@@ -601,9 +603,10 @@ async fn broadcast(st: &AppState, account_id: i64, user_id: i64, id: i64) -> sql
          LEFT JOIN inboxes i ON i.id = c.inbox_id
          LEFT JOIN contacts co ON co.id = c.contact_id
          LEFT JOIN messages m ON m.id = n.secondary_actor_id
-         WHERE n.id = $1::bigint",
+         WHERE n.id = $1::bigint AND n.account_id = $2::bigint AND c.account_id = n.account_id",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_optional(db)
     .await?;
     let (display_id, inbox_name, contact_name, snippet) = ctx.unwrap_or((row.primary_actor_id, None, None, None));

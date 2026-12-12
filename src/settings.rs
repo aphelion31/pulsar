@@ -1889,10 +1889,11 @@ async fn branded_email_layout_update(
             .await?;
             if let Some(eid) = existing_id {
                 sqlx::query(
-                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1",
+                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
                 )
                 .bind(eid)
                 .bind(html)
+                .bind(account_id as i32)
                 .execute(&st.db)
                 .await?;
             } else {

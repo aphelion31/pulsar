@@ -1375,9 +1375,10 @@ async fn load_template_drops(db: &Db, conv: &Conv) -> std::collections::HashMap<
 
     if let Some(cid) = conv.contact_id
         && let Ok(Some(row)) = sqlx::query(
-            "SELECT name, middle_name, last_name, email, phone_number, identifier FROM contacts WHERE id = $1",
+            "SELECT name, middle_name, last_name, email, phone_number, identifier FROM contacts WHERE id = $1 AND account_id = $2",
         )
         .bind(cid)
+        .bind(conv.account_id)
         .fetch_optional(db)
         .await
     {
@@ -1405,8 +1406,9 @@ async fn load_template_drops(db: &Db, conv: &Conv) -> std::collections::HashMap<
         drops.insert("agent.email".into(), row.try_get::<Option<String>, _>("email").ok().flatten().unwrap_or_default());
     }
 
-    if let Ok(Some(iname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM inboxes WHERE id = $1")
+    if let Ok(Some(iname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM inboxes WHERE id = $1 AND account_id = $2")
         .bind(conv.inbox_id)
+        .bind(conv.account_id)
         .fetch_optional(db)
         .await
         .map(|o| o.flatten())

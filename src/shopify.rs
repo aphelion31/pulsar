@@ -1040,13 +1040,14 @@ async fn callback(
             sqlx::query(
                 "UPDATE integrations_hooks
                  SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now()
-                 WHERE id = $1::bigint",
+                 WHERE id = $1::bigint AND account_id = $6::bigint",
             )
             .bind(id)
             .bind(&encrypted_token)
             .bind(&encrypted_refresh)
             .bind(&norm_shop)
             .bind(&settings)
+            .bind(aid)
             .execute(&st.db)
             .await
         }
@@ -1374,13 +1375,14 @@ async fn complete_install(
     match existing_id {
         Some(id) => {
             sqlx::query(
-                "UPDATE integrations_hooks SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now() WHERE id = $1::bigint",
+                "UPDATE integrations_hooks SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now() WHERE id = $1::bigint AND account_id = $6::bigint",
             )
             .bind(id)
             .bind(&enc_token)
             .bind(enc_refresh.as_deref())
             .bind(&shop)
             .bind(&settings)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         }
@@ -1632,10 +1634,11 @@ async fn storefront_widget_update(
     }
     settings["storefront_widget_website_token"] = json!(website_token);
     sqlx::query(
-        "UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint",
+        "UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint AND account_id = $3::bigint",
     )
     .bind(hook_id)
     .bind(settings)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     Ok(Json(json!({

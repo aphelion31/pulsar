@@ -848,8 +848,9 @@ async fn accounts_seed(
     .bind(contact_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1")
+    sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2")
         .bind(conv_id)
+        .bind(id)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;

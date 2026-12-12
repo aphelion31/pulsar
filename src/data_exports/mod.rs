@@ -666,10 +666,11 @@ async fn retry(
          SET status = 0, active_run_id = $2, started_at = NULL, completed_at = NULL,
              processed_records = 0, total_records = NULL, error_message = NULL,
              notification_sent_at = NULL, updated_at = now()
-         WHERE id = $1",
+         WHERE id = $1 AND account_id = $3",
     )
     .bind(id)
     .bind(&new_run_id)
+    .bind(account_id)
     .execute(&mut *tx)
     .await?;
 
@@ -724,9 +725,10 @@ async fn rerun(
             "UPDATE data_exports
              SET status = 3, completed_at = now(), active_run_id = NULL,
                  error_message = 'The stalled export was replaced by a new export.', updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $2",
         )
         .bind(id)
+        .bind(account_id)
         .execute(&mut *tx)
         .await?;
     }

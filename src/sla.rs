@@ -916,10 +916,11 @@ pub(crate) async fn evaluate_open_slas(st: &AppState) -> anyhow::Result<()> {
         if conv_status == 1 {
             let final_status = if sla_status == 0 { 1 } else { 2 };
             sqlx::query(
-                "UPDATE applied_slas SET sla_status = $2, completed_at = COALESCE(completed_at, now()), updated_at = now() WHERE id = $1",
+                "UPDATE applied_slas SET sla_status = $2, completed_at = COALESCE(completed_at, now()), updated_at = now() WHERE id = $1 AND account_id = $3",
             )
             .bind(id)
             .bind(final_status)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
             sla_status = final_status;
@@ -947,11 +948,12 @@ async fn record_sla_miss(
     current_status: i32,
 ) -> anyhow::Result<i32> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sla_events WHERE applied_sla_id = $1 AND event_type = $2 AND meta = $3)",
+        "SELECT EXISTS(SELECT 1 FROM sla_events WHERE applied_sla_id = $1 AND event_type = $2 AND meta = $3 AND account_id = $4)",
     )
     .bind(applied_sla_id)
     .bind(event_type)
     .bind(&meta)
+    .bind(account_id)
     .fetch_one(db)
     .await?;
     if !exists {
@@ -970,8 +972,9 @@ async fn record_sla_miss(
         .await?;
     }
     if current_status != 3 {
-        sqlx::query("UPDATE applied_slas SET sla_status = 3, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE applied_slas SET sla_status = 3, updated_at = now() WHERE id = $1 AND account_id = $2")
             .bind(applied_sla_id)
+            .bind(account_id)
             .execute(db)
             .await?;
     }

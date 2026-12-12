@@ -346,9 +346,10 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
         }
 
         sqlx::query(
-            "UPDATE campaigns SET campaign_status = 1, completed_at = now(), updated_at = now() WHERE id = $1",
+            "UPDATE campaigns SET campaign_status = 1, completed_at = now(), updated_at = now() WHERE id = $1 AND account_id = $2",
         )
         .bind(campaign_id)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
     }

@@ -100,18 +100,20 @@ async fn monitor_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiErr
     .unwrap_or(0);
 
     let pending_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM conversation_monitor_evaluations WHERE monitor_id = $1 AND status = 'pending'",
+        "SELECT COUNT(*) FROM conversation_monitor_evaluations WHERE monitor_id = $1 AND account_id = $2 AND status = 'pending'",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_one(db)
     .await
     .unwrap_or(0);
 
     let error_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM conversation_monitor_evaluations
-         WHERE monitor_id = $1 AND status = 'error' AND COALESCE(error_code, '') <> 'no_text'",
+         WHERE monitor_id = $1 AND account_id = $2 AND status = 'error' AND COALESCE(error_code, '') <> 'no_text'",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_one(db)
     .await
     .unwrap_or(0);

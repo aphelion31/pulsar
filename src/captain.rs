@@ -3569,9 +3569,10 @@ async fn record_mcp_live_tools(
             None => "missing",
         };
         if new_state != old_state {
-            sqlx::query("UPDATE captain_mcp_tools SET review_state = $1 WHERE id = $2")
+            sqlx::query("UPDATE captain_mcp_tools SET review_state = $1 WHERE id = $2 AND account_id = $3")
                 .bind(new_state)
                 .bind(tid)
+                .bind(account_id)
                 .execute(db)
                 .await?;
         }

@@ -156,9 +156,10 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
         sqlx::query(
-            "UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1",
+            "UPDATE conversations SET status = 0, status_changed_at = now(), updated_at = now() WHERE id = $1 AND account_id = $2",
         )
         .bind(conv_id)
+        .bind(conv.account_id)
         .execute(&st.db)
         .await?;
         let _ = emit_conv_changed(

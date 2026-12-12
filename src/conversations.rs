@@ -561,9 +561,10 @@ pub(crate) async fn preload_message_payloads(
         let thumbs = crate::storage::avatar_urls_batch(db, "Contact", &contact_ids).await;
         sqlx::query_as::<_, ContactRow>(
             "SELECT id::bigint, name, email, phone_number, identifier, additional_attributes, custom_attributes, blocked, contact_type,
-                    last_activity_at, created_at FROM contacts WHERE id = ANY($1)",
+                    last_activity_at, created_at FROM contacts WHERE id = ANY($1) AND account_id = $2",
         )
         .bind(&contact_ids)
+        .bind(c.account_id)
         .fetch_all(db)
         .await
         .unwrap_or_default()
@@ -732,9 +733,10 @@ pub(crate) async fn convs_json_batch(db: &Db, account_id: i64, rows: &[Conv]) ->
         HashMap::new()
     } else {
         sqlx::query_as::<_, Msg>(&format!(
-            "SELECT {MSG_COLS} FROM messages m WHERE m.id = ANY($1)"
+            "SELECT {MSG_COLS} FROM messages m WHERE m.id = ANY($1) AND m.account_id = $2"
         ))
         .bind(&msg_ids)
+        .bind(account_id)
         .fetch_all(db)
         .await
         .unwrap_or_default()
@@ -759,9 +761,10 @@ pub(crate) async fn convs_json_batch(db: &Db, account_id: i64, rows: &[Conv]) ->
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, Option<String>)>(
-            "SELECT id::bigint, channel_type FROM inboxes WHERE id = ANY($1)",
+            "SELECT id::bigint, channel_type FROM inboxes WHERE id = ANY($1) AND account_id = $2",
         )
         .bind(&inbox_ids)
+        .bind(account_id)
         .fetch_all(db)
         .await
         .unwrap_or_default()
@@ -790,9 +793,10 @@ pub(crate) async fn convs_json_batch(db: &Db, account_id: i64, rows: &[Conv]) ->
     } else {
         sqlx::query_as::<_, ContactRow>(
             "SELECT id::bigint, name, email, phone_number, identifier, additional_attributes, custom_attributes, blocked, contact_type,
-                    last_activity_at, created_at FROM contacts WHERE id = ANY($1)",
+                    last_activity_at, created_at FROM contacts WHERE id = ANY($1) AND account_id = $2",
         )
         .bind(&contact_ids)
+        .bind(account_id)
         .fetch_all(db)
         .await
         .unwrap_or_default()
@@ -838,9 +842,10 @@ pub(crate) async fn convs_json_batch(db: &Db, account_id: i64, rows: &[Conv]) ->
 
     let mut participants_map: HashMap<i64, Vec<i64>> = HashMap::new();
     let participant_rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT conversation_id::bigint, user_id::bigint FROM conversation_participants WHERE conversation_id = ANY($1) ORDER BY id ASC",
+        "SELECT conversation_id::bigint, user_id::bigint FROM conversation_participants WHERE conversation_id = ANY($1) AND account_id = $2 ORDER BY id ASC",
     )
     .bind(&conv_ids)
+    .bind(account_id)
     .fetch_all(db)
     .await
     .unwrap_or_default();
@@ -1097,12 +1102,13 @@ pub(crate) async fn insert_message(
                first_reply_created_at = CASE WHEN $2 = 1 AND NOT $3 THEN COALESCE(first_reply_created_at, now()) ELSE first_reply_created_at END,
                waiting_since = CASE WHEN $2 = 1 AND NOT $3 THEN NULL WHEN $2 = 0 THEN COALESCE(waiting_since, now()) ELSE waiting_since END,
                last_message_at = CASE WHEN NOT $3 AND (last_message_at IS NULL OR last_message_at < $4) THEN $4 ELSE last_message_at END
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $5",
         )
         .bind(c.id)
         .bind(message_type)
         .bind(private)
         .bind(m.created_at)
+        .bind(c.account_id)
         .execute(&st.db)
         .await?;
     }
@@ -2545,12 +2551,13 @@ async fn messages_index(
         (Some(b), Some(a)) => (
             sqlx::query_as(&format!(
                 "SELECT {MSG_COLS} FROM messages m
-                 WHERE m.conversation_id = $1 AND m.id > $2 AND m.id < $3
+                 WHERE m.conversation_id = $1 AND m.id > $2 AND m.id < $3 AND m.account_id = $4
                  ORDER BY m.created_at ASC, m.id ASC LIMIT 100"
             ))
             .bind(c.id)
             .bind(a)
             .bind(b)
+            .bind(c.account_id)
             .fetch_all(&st.db)
             .await?,
             false,
@@ -2571,11 +2578,12 @@ async fn messages_index(
         (None, Some(a)) => (
             sqlx::query_as(&format!(
                 "SELECT {MSG_COLS} FROM messages m
-                 WHERE m.conversation_id = $1 AND m.id > $2
+                 WHERE m.conversation_id = $1 AND m.id > $2 AND m.account_id = $3
                  ORDER BY m.created_at ASC, m.id ASC LIMIT 100"
             ))
             .bind(c.id)
             .bind(a)
+            .bind(c.account_id)
             .fetch_all(&st.db)
             .await?,
             false,
@@ -2991,11 +2999,12 @@ async fn translate_one_message(
             "UPDATE messages
              SET content_attributes = (COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('translation_provider', 'captain', 'translations', COALESCE(content_attributes::jsonb->'translations', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)))::json,
                  updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $4",
         )
         .bind(msg_id)
         .bind(target_language)
         .bind(&translated)
+        .bind(account_id as i32)
         .execute(db)
         .await?;
         return Ok(translated);
@@ -3048,11 +3057,12 @@ async fn translate_one_message(
         "UPDATE messages
          SET content_attributes = (COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('translation_provider', 'google_translate', 'translations', COALESCE(content_attributes::jsonb->'translations', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)))::json,
              updated_at = now()
-         WHERE id = $1",
+         WHERE id = $1 AND account_id = $4",
     )
     .bind(msg_id)
     .bind(target_language)
     .bind(&translated)
+    .bind(account_id as i32)
     .execute(db)
     .await?;
     Ok(translated)
@@ -3174,9 +3184,10 @@ async fn contact_info_request_show(
         ));
     }
     let window_ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = $1 AND message_type = 0 AND created_at > now() - interval '24 hours')",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = $1 AND account_id = $2 AND message_type = 0 AND created_at > now() - interval '24 hours')",
     )
     .bind(c.id as i32)
+    .bind(c.account_id as i32)
     .fetch_one(&st.db)
     .await?;
     if !window_ok {

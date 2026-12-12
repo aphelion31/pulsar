@@ -393,10 +393,11 @@ async fn incoming(st: &AppState, ch: &SmsChannel, msg: &Value) -> Result<(), Api
     let source_id = msg["id"].as_str().unwrap_or_default();
     if !source_id.is_empty() {
         let dup: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1",
+            "SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 AND account_id = $3 LIMIT 1",
         )
         .bind(ch.inbox_id as i32)
         .bind(source_id)
+        .bind(ch.account_id)
         .fetch_optional(&st.db)
         .await?;
         if dup.is_some() {
@@ -605,22 +606,27 @@ async fn delivery_status(
                  SET status = $1,
                      content_attributes = COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('external_error', $2::text),
                      updated_at = now()
-                 WHERE inbox_id::bigint = $3 AND source_id = $4",
+                 WHERE inbox_id::bigint = $3 AND source_id = $4 AND account_id = $5",
             )
             .bind(status)
             .bind(err)
             .bind(ch.inbox_id)
             .bind(msg_id)
+            .bind(ch.account_id)
             .execute(db)
             .await?;
         }
         None => {
-            sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id::bigint = $2 AND source_id = $3")
-                .bind(status)
-                .bind(ch.inbox_id)
-                .bind(msg_id)
-                .execute(db)
-                .await?;
+            sqlx::query(
+                "UPDATE messages SET status = $1, updated_at = now()
+                 WHERE inbox_id::bigint = $2 AND source_id = $3 AND account_id = $4",
+            )
+            .bind(status)
+            .bind(ch.inbox_id)
+            .bind(msg_id)
+            .bind(ch.account_id)
+            .execute(db)
+            .await?;
         }
     }
     Ok(())

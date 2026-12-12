@@ -287,11 +287,16 @@ pub fn verify(input: &VerifyInput<'_>, strategies: &[Strategy]) -> Proof {
     verify_at(input, strategies, chrono::Utc::now().timestamp())
 }
 
-pub async fn load_inbox_signing_secrets(db: &Db, inbox_id: i64) -> Result<Vec<String>, ApiError> {
+pub async fn load_inbox_signing_secrets(
+    db: &Db,
+    account_id: i64,
+    inbox_id: i64,
+) -> Result<Vec<String>, ApiError> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT secret FROM contact_identity_signing_keys WHERE inbox_id = $1 ORDER BY id ASC",
+        "SELECT secret FROM contact_identity_signing_keys WHERE inbox_id = $1 AND account_id = $2 ORDER BY id ASC",
     )
     .bind(inbox_id)
+    .bind(account_id)
     .fetch_all(db)
     .await?;
 
@@ -321,9 +326,10 @@ pub async fn create_signing_key(
     }
 
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM contact_identity_signing_keys WHERE inbox_id = $1",
+        "SELECT COUNT(*)::bigint FROM contact_identity_signing_keys WHERE inbox_id = $1 AND account_id = $2",
     )
     .bind(inbox_id)
+    .bind(account_id)
     .fetch_one(&mut *tx)
     .await?;
 

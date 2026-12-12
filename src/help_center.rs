@@ -627,14 +627,16 @@ async fn portal_remove_locale(
         arr.retain(|v| v.as_str() != Some(locale.as_str()));
     }
     let mut tx = st.db.begin().await?;
-    sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2")
+    sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2 AND account_id=$3")
         .bind(pid)
         .bind(&locale)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM categories WHERE portal_id=$1 AND locale=$2")
+    sqlx::query("DELETE FROM categories WHERE portal_id=$1 AND locale=$2 AND account_id=$3")
         .bind(pid)
         .bind(&locale)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
     let updated: Value = sqlx::query_scalar(
@@ -1133,9 +1135,10 @@ async fn article_webhook_data(
     .await?;
     let category: Option<Value> = if let Some(cid) = a["category_id"].as_i64() {
         sqlx::query_scalar(
-            "SELECT jsonb_build_object('id', id, 'name', name, 'slug', slug, 'locale', locale) FROM categories WHERE id = $1",
+            "SELECT jsonb_build_object('id', id, 'name', name, 'slug', slug, 'locale', locale) FROM categories WHERE id = $1 AND account_id = $2",
         )
         .bind(cid)
+        .bind(account_id)
         .fetch_optional(db)
         .await?
     } else {
@@ -1672,11 +1675,12 @@ async fn articles_bulk_translate(
     let category_id = body["category_id"].as_i64();
     if let Some(cid) = category_id {
         let cat_ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM categories WHERE portal_id=$1 AND id=$2 AND locale=$3)",
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE portal_id=$1 AND id=$2 AND locale=$3 AND account_id=$4)",
         )
         .bind(pid)
         .bind(cid)
         .bind(locale)
+        .bind(account)
         .fetch_one(&st.db)
         .await?;
         if !cat_ok {
@@ -1687,9 +1691,10 @@ async fn articles_bulk_translate(
     let sources: Vec<Value> = if ids.is_empty() {
         Vec::new()
     } else {
-        sqlx::query_scalar("SELECT to_jsonb(a) FROM articles a WHERE portal_id=$1 AND id = ANY($2)")
+        sqlx::query_scalar("SELECT to_jsonb(a) FROM articles a WHERE portal_id=$1 AND id = ANY($2) AND account_id=$3")
             .bind(pid)
             .bind(&ids)
+            .bind(account)
             .fetch_all(&st.db)
             .await?
     };
@@ -1702,12 +1707,13 @@ async fn articles_bulk_translate(
         .collect();
     let existing: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(a) FROM articles a
-         WHERE portal_id=$1 AND locale=$2
+         WHERE portal_id=$1 AND locale=$2 AND account_id=$4
            AND (id = ANY($3) OR associated_article_id = ANY($3))",
     )
     .bind(pid)
     .bind(locale)
     .bind(&root_ids)
+    .bind(account)
     .fetch_all(&st.db)
     .await?;
     if existing
@@ -1737,22 +1743,24 @@ async fn articles_bulk_translate(
         let content = src["content"].as_str().unwrap_or("");
         let description = src["description"].as_str().unwrap_or("");
         let dup_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id::bigint FROM articles WHERE portal_id=$1 AND locale=$2 AND associated_article_id=$3 LIMIT 1",
+            "SELECT id::bigint FROM articles WHERE portal_id=$1 AND locale=$2 AND associated_article_id=$3 AND account_id=$4 LIMIT 1",
         )
         .bind(pid)
         .bind(locale)
         .bind(root_id)
+        .bind(account)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(did) = dup_id {
             sqlx::query(
-                "UPDATE articles SET title=$2, content=$3, description=$4, category_id=COALESCE($5, category_id), updated_at=now() WHERE id=$1",
+                "UPDATE articles SET title=$2, content=$3, description=$4, category_id=COALESCE($5, category_id), updated_at=now() WHERE id=$1 AND account_id=$6",
             )
             .bind(did)
             .bind(title)
             .bind(content)
             .bind(description)
             .bind(category_id)
+            .bind(account)
             .execute(&mut *tx)
             .await?;
         } else {

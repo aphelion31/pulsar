@@ -480,9 +480,10 @@ pub(crate) async fn inbox_json(
     >(
         "SELECT day_of_week, COALESCE(closed_all_day, false), COALESCE(open_all_day, false),
                 open_hour, open_minutes, close_hour, close_minutes
-         FROM working_hours WHERE inbox_id::bigint = $1 ORDER BY day_of_week",
+         FROM working_hours WHERE inbox_id::bigint = $1 AND account_id::bigint = $2 ORDER BY day_of_week",
     )
     .bind(inbox_id)
+    .bind(account_id)
     .fetch_all(db)
     .await?
     .into_iter()
@@ -505,10 +506,11 @@ pub(crate) async fn inbox_json(
     let branded_email_layout: Option<String> = if admin {
         sqlx::query_scalar(
             "SELECT body FROM email_templates
-             WHERE inbox_id = $1 AND name = 'base' AND template_type = 0 AND locale = 0
+             WHERE inbox_id = $1 AND account_id = $2 AND name = 'base' AND template_type = 0 AND locale = 0
              LIMIT 1",
         )
         .bind(inbox_id as i32)
+        .bind(account_id as i32)
         .fetch_optional(db)
         .await?
     } else {
@@ -1402,7 +1404,7 @@ async fn inbox_update(
                 "UPDATE working_hours
                  SET closed_all_day = $3, open_all_day = $4, open_hour = $5, open_minutes = $6,
                      close_hour = $7, close_minutes = $8, updated_at = now()
-                 WHERE inbox_id = $1 AND day_of_week = $2",
+                 WHERE inbox_id = $1 AND day_of_week = $2 AND account_id = $9",
             )
             .bind(id)
             .bind(dow as i32)
@@ -1412,6 +1414,7 @@ async fn inbox_update(
             .bind(om)
             .bind(ch_hr)
             .bind(cm)
+            .bind(account_id)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1451,17 +1454,19 @@ async fn inbox_update(
                 return Err(ApiError::bad("Body must include {{ content_for_layout }}"));
             }
             let existing: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM email_templates WHERE inbox_id = $1 AND name = 'base' AND template_type = 0 AND locale = 0",
+                "SELECT id FROM email_templates WHERE inbox_id = $1 AND account_id = $2 AND name = 'base' AND template_type = 0 AND locale = 0",
             )
             .bind(id as i32)
+            .bind(account_id as i32)
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(eid) = existing {
                 sqlx::query(
-                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1",
+                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
                 )
                 .bind(eid)
                 .bind(html)
+                .bind(account_id as i32)
                 .execute(&mut *tx)
                 .await?;
             } else {
@@ -1477,9 +1482,10 @@ async fn inbox_update(
             }
         } else {
             sqlx::query(
-                "DELETE FROM email_templates WHERE inbox_id = $1 AND name = 'base' AND template_type = 0 AND locale = 0",
+                "DELETE FROM email_templates WHERE inbox_id = $1 AND account_id = $2 AND name = 'base' AND template_type = 0 AND locale = 0",
             )
             .bind(id as i32)
+            .bind(account_id as i32)
             .execute(&mut *tx)
             .await?;
         }
@@ -1520,8 +1526,9 @@ async fn inbox_destroy(
     .fetch_one(&mut *tx)
     .await?;
 
-    sqlx::query("DELETE FROM contact_identity_signing_keys WHERE inbox_id::bigint = $1")
+    sqlx::query("DELETE FROM contact_identity_signing_keys WHERE inbox_id::bigint = $1 AND account_id::bigint = $2")
         .bind(id)
+        .bind(account_id)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM contact_inboxes WHERE inbox_id::bigint = $1")

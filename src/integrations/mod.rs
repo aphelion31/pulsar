@@ -58,12 +58,13 @@ pub(crate) async fn upsert_hook(
             "UPDATE integrations_hooks
              SET access_token = $2, status = 1, reference_id = COALESCE($3, reference_id),
                  settings = COALESCE(settings, '{}'::jsonb) || $4::jsonb, updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $5",
         )
         .bind(id)
         .bind(&enc_token)
         .bind(reference_id)
         .bind(&settings)
+        .bind(account_id as i32)
         .execute(db)
         .await?;
         Ok(id)

@@ -202,7 +202,7 @@ async fn webhook(
         && MESSAGING_ACCOUNT_FIELDS.contains(&field_name)
         && let Some(entry_id) = entry0["id"].as_str().filter(|id| safe_id(id))
     {
-        track_messaging_account(&st.db, channel_id, &cfg, entry_id).await;
+        track_messaging_account(&st.db, account, channel_id, &cfg, entry_id).await;
     }
     for entry in payload["entry"].as_array().into_iter().flatten() {
         for change in entry["changes"].as_array().into_iter().flatten() {
@@ -225,7 +225,7 @@ async fn webhook(
                     Some("failed") => 3,
                     _ => continue,
                 };
-                sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).execute(&st.db).await?;
+                sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND account_id = $4 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).bind(account).execute(&st.db).await?;
             }
             for msg in v["messages"].as_array().into_iter().flatten() {
                 process_message(&st, account, inbox, locked, &cfg, v, msg).await?;
@@ -247,10 +247,11 @@ async fn process_message(
         return Ok(());
     };
     if sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2)",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 AND account_id = $3)",
     )
     .bind(inbox as i32)
     .bind(id)
+    .bind(account)
     .fetch_one(&st.db)
     .await?
     {
@@ -629,7 +630,13 @@ async fn check_messaging_scope_access(
     granted
 }
 
-async fn track_messaging_account(db: &Db, channel_id: i64, cfg: &Value, entry_id: &str) {
+async fn track_messaging_account(
+    db: &Db,
+    account: i64,
+    channel_id: i64,
+    cfg: &Value,
+    entry_id: &str,
+) {
     let business_id = cfg["business_account_id"].as_str().unwrap_or("");
     let confirmed_id = cfg["messaging_account_id"].as_str().unwrap_or("");
     let webhook_id = cfg["webhook_messaging_account_id"].as_str().unwrap_or("");
@@ -639,9 +646,10 @@ async fn track_messaging_account(db: &Db, channel_id: i64, cfg: &Value, entry_id
             && let Ok(mut tx) = db.begin().await
         {
             if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
-                "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+                "SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND account_id = $2 FOR UPDATE",
             )
             .bind(channel_id)
+            .bind(account)
             .fetch_optional(&mut *tx)
             .await
                 && live_cfg["business_account_id"].as_str() == Some(entry_id)
@@ -650,10 +658,11 @@ async fn track_messaging_account(db: &Db, channel_id: i64, cfg: &Value, entry_id
             {
                 obj.insert("messaging_account_id".into(), json!(entry_id));
                 let _ = sqlx::query(
-                    "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+                    "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
                 )
                 .bind(channel_id)
                 .bind(&live_cfg)
+                .bind(account)
                 .execute(&mut *tx)
                 .await;
             }
@@ -664,9 +673,10 @@ async fn track_messaging_account(db: &Db, channel_id: i64, cfg: &Value, entry_id
         && let Ok(mut tx) = db.begin().await
     {
         if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
-            "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+            "SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND account_id = $2 FOR UPDATE",
         )
         .bind(channel_id)
+        .bind(account)
         .fetch_optional(&mut *tx)
         .await
             && live_cfg["business_account_id"].as_str() != Some(entry_id)
@@ -675,10 +685,11 @@ async fn track_messaging_account(db: &Db, channel_id: i64, cfg: &Value, entry_id
         {
             obj.insert("webhook_messaging_account_id".into(), json!(entry_id));
             let _ = sqlx::query(
-                "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+                "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
             )
             .bind(channel_id)
             .bind(&live_cfg)
+            .bind(account)
             .execute(&mut *tx)
             .await;
         }
@@ -1286,11 +1297,12 @@ async fn embedded_authorization(
         let ch_id: i64 = row.try_get("channel_id")?;
         let name: String = row.try_get("name")?;
         sqlx::query(
-            "UPDATE channel_whatsapp SET phone_number = $2, provider_config = $3, updated_at = now() WHERE id::bigint = $1",
+            "UPDATE channel_whatsapp SET phone_number = $2, provider_config = $3, updated_at = now() WHERE id::bigint = $1 AND account_id::bigint = $4",
         )
         .bind(ch_id)
         .bind(&phone_number)
         .bind(&provider_config)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
         (iid, name)

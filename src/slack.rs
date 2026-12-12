@@ -416,13 +416,18 @@ async fn slack_webhook(
                 .as_str()
                 .or_else(|| ev["ts"].as_str())
                 .unwrap_or("");
-            if !text.is_empty() && !thread_ts.is_empty() {
+            let channel = ev["channel"].as_str().unwrap_or("");
+            if !text.is_empty() && !thread_ts.is_empty() && !channel.is_empty() {
+                // Only accounts whose Slack hook is connected to this channel.
                 let conv_id: Option<i64> = sqlx::query_scalar(
                     "SELECT id::bigint FROM conversations
-                     WHERE identifier = $1 OR additional_attributes->>'slack_thread_ts' = $1
+                     WHERE (identifier = $1 OR additional_attributes->>'slack_thread_ts' = $1)
+                       AND account_id IN (SELECT account_id FROM integrations_hooks
+                                          WHERE app_id = 'slack' AND reference_id = $2)
                      ORDER BY id DESC LIMIT 1",
                 )
                 .bind(thread_ts)
+                .bind(channel)
                 .fetch_optional(&st.db)
                 .await?;
                 if let Some(cid) = conv_id
