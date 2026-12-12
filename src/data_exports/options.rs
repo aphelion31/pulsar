@@ -1,10 +1,10 @@
 //! Validation and public projection of contact and conversation export options.
 
+use crate::tenant::Db;
 use std::collections::HashSet;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
 
 use crate::{
     common::{ApiError, account_feature_enabled},
@@ -95,7 +95,7 @@ const VALID_STATUSES: &[&str] = &["open", "resolved", "pending", "snoozed"];
 const VALID_PRIORITIES: &[&str] = &["low", "medium", "high", "urgent"];
 
 pub async fn validate_contact_options(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     raw: &Map<String, Value>,
 ) -> Result<Value, ApiError> {
@@ -213,7 +213,7 @@ pub async fn validate_contact_options(
 }
 
 pub async fn available_conversation_columns(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
 ) -> Result<Vec<&'static str>, ApiError> {
     let mut cols: Vec<&'static str> = CONVERSATION_BASE_COLUMNS.to_vec();
@@ -228,7 +228,7 @@ pub async fn available_conversation_columns(
 }
 
 pub async fn validate_conversation_options(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     raw: &Map<String, Value>,
 ) -> Result<Value, ApiError> {
@@ -300,7 +300,7 @@ fn parse_utc_rfc3339(raw: &str) -> Result<DateTime<Utc>, ApiError> {
 }
 
 async fn verify_account_ids(
-    db: &PgPool,
+    db: &Db,
     sql: &str,
     account_id: i64,
     ids: &[i64],
@@ -323,7 +323,7 @@ async fn verify_account_ids(
 }
 
 async fn validate_conversation_filters(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     obj: &Map<String, Value>,
 ) -> Result<Map<String, Value>, ApiError> {

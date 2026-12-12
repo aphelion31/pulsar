@@ -1,4 +1,5 @@
 //! Platform API. All resource operations require an explicit platform permissible.
+use crate::tenant::Db;
 use crate::{
     auth,
     common::{ApiError, ApiResult, AppState},
@@ -10,7 +11,6 @@ use axum::{
     routing::get,
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -71,7 +71,7 @@ impl FromRequestParts<AppState> for Platform {
         Ok(Self(id))
     }
 }
-async fn permit(db: &PgPool, app: i64, kind: &str, id: i64) -> Result<(), ApiError> {
+async fn permit(db: &Db, app: i64, kind: &str, id: i64) -> Result<(), ApiError> {
     let ok: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM platform_app_permissibles WHERE platform_app_id=$1 AND permissible_type=$2 AND permissible_id=$3)")
         .bind(app).bind(kind).bind(id).fetch_one(db).await?;
     if ok {
@@ -96,7 +96,7 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, ApiError> {
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::bad(format!("{key} is required")))
 }
-async fn account_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn account_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     let mut a = auth::account_json(db, id).await?;
     let limits: Value = sqlx::query_scalar("SELECT limits FROM accounts WHERE id=$1")
         .bind(id)
@@ -115,7 +115,7 @@ async fn account_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
     o.insert("limits".into(), limits);
     Ok(a)
 }
-async fn user_json(db: &PgPool, id: i64, app: i64) -> Result<Value, ApiError> {
+async fn user_json(db: &Db, id: i64, app: i64) -> Result<Value, ApiError> {
     let mut u: Value = sqlx::query_scalar("SELECT jsonb_build_object('id',u.id,'name',u.name,'display_name',u.display_name,'email',u.email,'provider',u.provider,'uid',u.uid,'pubsub_token',u.pubsub_token,'confirmed',u.confirmed_at IS NOT NULL,'message_signature',u.message_signature,'ui_settings',u.ui_settings,'custom_attributes',u.custom_attributes,'avatar_url','', 'available_name',COALESCE(NULLIF(u.display_name,''),u.name),'access_token',t.token,'account_id',au.account_id,'role',CASE au.role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END,'accounts',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',a.id,'name',a.name,'active_at',x.active_at,'role',CASE x.role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END)) FROM account_users x JOIN accounts a ON a.id=x.account_id WHERE x.user_id=u.id),'[]'::jsonb)) FROM users u LEFT JOIN access_tokens t ON t.owner_type='User' AND t.owner_id=u.id LEFT JOIN LATERAL (SELECT * FROM account_users WHERE user_id=u.id ORDER BY active_at DESC NULLS LAST LIMIT 1) au ON true WHERE u.id=$1 LIMIT 1").bind(id).fetch_one(db).await?;
     if u["custom_attributes"]
         .as_object()
@@ -136,13 +136,13 @@ async fn user_json(db: &PgPool, id: i64, app: i64) -> Result<Value, ApiError> {
     }
     Ok(u)
 }
-async fn bot_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn bot_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object('id',b.id,'name',b.name,'description',b.description,'outgoing_url',b.outgoing_url,'account_id',b.account_id,'access_token',t.token) FROM agent_bots b LEFT JOIN access_tokens t ON t.owner_type='AgentBot' AND t.owner_id=b.id WHERE b.id=$1 LIMIT 1").bind(id).fetch_one(db).await?)
 }
-async fn ids(db: &PgPool, app: i64, kind: &str) -> Result<Vec<i64>, ApiError> {
+async fn ids(db: &Db, app: i64, kind: &str) -> Result<Vec<i64>, ApiError> {
     Ok(sqlx::query_scalar("SELECT permissible_id FROM platform_app_permissibles WHERE platform_app_id=$1 AND permissible_type=$2 ORDER BY id").bind(app).bind(kind).fetch_all(db).await?)
 }
-async fn accounts(State(db): State<PgPool>, Platform(app): Platform) -> ApiResult {
+async fn accounts(State(db): State<Db>, Platform(app): Platform) -> ApiResult {
     let mut out = Vec::new();
     for id in ids(&db, app, "Account").await? {
         if let Ok(v) = account_json(&db, id).await {
@@ -152,7 +152,7 @@ async fn accounts(State(db): State<PgPool>, Platform(app): Platform) -> ApiResul
     Ok(Json(json!(out)))
 }
 async fn account_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -160,7 +160,7 @@ async fn account_show(
     Ok(Json(account_json(&db, id).await?))
 }
 async fn account_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Json(v): Json<Value>,
 ) -> ApiResult {
@@ -178,7 +178,7 @@ async fn account_create(
     update_account(&db, id, &v).await?;
     Ok(Json(account_json(&db, id).await?))
 }
-async fn update_account(db: &PgPool, id: i64, v: &Value) -> Result<(), ApiError> {
+async fn update_account(db: &Db, id: i64, v: &Value) -> Result<(), ApiError> {
     if v.get("name").is_some() {
         text(v, "name")?;
     }
@@ -234,7 +234,7 @@ async fn update_account(db: &PgPool, id: i64, v: &Value) -> Result<(), ApiError>
     Ok(())
 }
 async fn account_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
     Json(v): Json<Value>,
@@ -244,7 +244,7 @@ async fn account_update(
     Ok(Json(account_json(&db, id).await?))
 }
 async fn account_delete(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
@@ -377,7 +377,7 @@ async fn account_delete(
     Ok(StatusCode::OK)
 }
 async fn user_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Json(v): Json<Value>,
 ) -> ApiResult {
@@ -411,7 +411,7 @@ async fn user_create(
     Ok(Json(user_json(&db, id, app).await?))
 }
 async fn user_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -419,7 +419,7 @@ async fn user_show(
     Ok(Json(user_json(&db, id, app).await?))
 }
 async fn user_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
     Json(v): Json<Value>,
@@ -447,7 +447,7 @@ async fn user_update(
     Ok(Json(user_json(&db, id, app).await?))
 }
 async fn user_delete(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
@@ -497,7 +497,7 @@ async fn user_login(
     })))
 }
 async fn user_token(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -508,7 +508,7 @@ async fn user_token(
     ))
 }
 async fn account_users(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -517,7 +517,7 @@ async fn account_users(
     Ok(Json(json!(rows)))
 }
 async fn account_user_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
     Json(v): Json<Value>,
@@ -536,7 +536,7 @@ async fn account_user_create(
     Ok(Json(result))
 }
 async fn account_user_delete(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
     Json(v): Json<Value>,
@@ -553,7 +553,7 @@ async fn account_user_delete(
         .await?;
     Ok(StatusCode::OK)
 }
-async fn bots(State(db): State<PgPool>, Platform(app): Platform) -> ApiResult {
+async fn bots(State(db): State<Db>, Platform(app): Platform) -> ApiResult {
     let mut out = Vec::new();
     for id in ids(&db, app, "AgentBot").await? {
         if let Ok(v) = bot_json(&db, id).await {
@@ -563,7 +563,7 @@ async fn bots(State(db): State<PgPool>, Platform(app): Platform) -> ApiResult {
     Ok(Json(json!(out)))
 }
 async fn bot_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -571,7 +571,7 @@ async fn bot_show(
     Ok(Json(bot_json(&db, id).await?))
 }
 async fn bot_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Json(v): Json<Value>,
 ) -> ApiResult {
@@ -591,7 +591,7 @@ async fn bot_create(
     Ok(Json(bot_json(&db, id).await?))
 }
 async fn bot_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
     Json(v): Json<Value>,
@@ -617,7 +617,7 @@ async fn bot_update(
     Ok(Json(bot_json(&db, id).await?))
 }
 async fn bot_delete(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
@@ -636,7 +636,7 @@ async fn bot_delete(
     Ok(StatusCode::OK)
 }
 async fn bot_avatar(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -647,7 +647,7 @@ async fn bot_avatar(
 }
 
 async fn email_channel_migrations(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Platform(app): Platform,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,

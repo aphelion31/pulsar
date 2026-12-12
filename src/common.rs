@@ -1,4 +1,5 @@
 //! Shared state, errors, auth extractor. Every handler module uses these.
+use crate::tenant::Db;
 use axum::{
     Json,
     extract::{FromRef, FromRequestParts},
@@ -6,13 +7,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::cable::Hub;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: PgPool,
+    pub db: crate::tenant::Db,
     pub hub: Hub,
     pub public_dir: std::path::PathBuf,
     pub frontend_url: String,
@@ -37,8 +37,8 @@ pub fn work_pref_cols(alias: &str) -> String {
     }
 }
 
-impl FromRef<AppState> for PgPool {
-    fn from_ref(s: &AppState) -> PgPool {
+impl FromRef<AppState> for crate::tenant::Db {
+    fn from_ref(s: &AppState) -> crate::tenant::Db {
         s.db.clone()
     }
 }
@@ -124,12 +124,12 @@ impl<S: Send + Sync> FromRequestParts<S> for OptionalPeerIp {
 
 impl<S: Send + Sync> FromRequestParts<S> for CurrentUser
 where
-    PgPool: FromRef<S>,
+    crate::tenant::Db: FromRef<S>,
 {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let db = PgPool::from_ref(state);
+        let db = crate::tenant::Db::from_ref(state);
         let h = |k: &str| {
             parts
                 .headers
@@ -244,7 +244,7 @@ impl AccountUser {
 
 /// Verify `user` belongs to `account_id`. Every `/api/v1/accounts/{account_id}/...` handler must call this.
 pub async fn require_account(
-    db: &PgPool,
+    db: &Db,
     user: &CurrentUser,
     account_id: i64,
 ) -> Result<AccountUser, ApiError> {
@@ -267,7 +267,7 @@ pub async fn require_account(
 }
 
 pub async fn account_feature_enabled(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     feature: &str,
 ) -> Result<bool, ApiError> {

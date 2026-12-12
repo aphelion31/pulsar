@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/enterprise/app/controllers/api/v1/accounts/agent_capacity_policies_controller.rb
 //! and agent_capacity_policies/{users,inbox_limits}_controller.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -10,7 +11,6 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::{
     auth::{availability_name, role_name},
@@ -108,7 +108,7 @@ fn normalize_exclusion_rules(v: &Value) -> Result<Value, ApiError> {
     Ok(Value::Object(out))
 }
 
-async fn policy_json(db: &PgPool, p: &CapacityPolicyRow) -> Result<Value, ApiError> {
+async fn policy_json(db: &Db, p: &CapacityPolicyRow) -> Result<Value, ApiError> {
     let assigned_agent_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM account_users WHERE account_id = $1 AND agent_capacity_policy_id = $2",
     )
@@ -148,7 +148,7 @@ async fn policy_json(db: &PgPool, p: &CapacityPolicyRow) -> Result<Value, ApiErr
     }))
 }
 
-async fn load_policy(db: &PgPool, account_id: i64, id: i64) -> Result<CapacityPolicyRow, ApiError> {
+async fn load_policy(db: &Db, account_id: i64, id: i64) -> Result<CapacityPolicyRow, ApiError> {
     sqlx::query_as(
         "SELECT id, account_id, name, description, exclusion_rules, created_at, updated_at
          FROM agent_capacity_policies WHERE id = $1 AND account_id = $2",

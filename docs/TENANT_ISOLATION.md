@@ -28,6 +28,19 @@ every id reaching the statement comes from an earlier account-scoped lookup, and
 - The baseline is debt: statements that are safe only because a previous query scoped the id. The help center
   queries are scoped through `portal_id`, which the portal lookup ties to the account.
 - The probe covers routes whose id source it can create through the API. It prints how many routes had none.
-- Row-level security is not enabled. With PgBouncer in transaction mode it would need `SET LOCAL app.account_id`
-  inside a transaction opened per request, which means replacing `&st.db` in the handlers with a tenant-scoped
-  transaction. A session-level `SET` is unsafe there.
+
+## Row-level security (opt-in)
+
+Migration `0011_pulsar_rls.sql` adds a policy `pulsar_tenant` to every public table with an `account_id` column
+(`ENABLE` + `FORCE ROW LEVEL SECURITY`), plus rules for `contact_inboxes`, `taggings` and cross-references on
+`conversations`. The policies read `app.account_id`, which `tenant::Db` sets with `set_config(..., true)`
+(transaction-local, safe behind PgBouncer in transaction mode) for requests under `/api/v{1,2}/accounts/{id}`.
+
+- Enable with `TENANT_RLS=1`. Default is off. When on, each scoped statement runs in its own transaction, so it
+  costs about 3 to 4 round trips instead of 1.
+- The database role must not be a superuser or have `BYPASSRLS`, or the policies are ignored.
+- Without a scope (webhooks, widget, platform API, scheduler, `tokio::spawn`) the policies allow everything.
+- A violation (SQLSTATE 42501) is returned as 404.
+- Tables created later need `SELECT pulsar_apply_rls();`. Tables without `account_id` (such as `tags`) are not covered.
+- Check with `DB=... BIN=... tools/tenant-rls.sh` (SQL level) and by running `tools/tenant-probe.py` against a
+  server started with `TENANT_RLS=1`.

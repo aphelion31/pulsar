@@ -27,6 +27,7 @@ customer's data to another.
 
 `cargo test --test tenant_scope` fails when SQL touches an `account_id` table without an `account_id` filter and is not in
 `tests/tenant_scope_baseline.txt`. Prefer adding the filter over adding to the baseline. See `docs/TENANT_ISOLATION.md`.
+Run queries through `Db` (`crate::tenant`), not a raw `PgPool`, so `TENANT_RLS=1` can scope them.
 
 **Bind every value.** Use `sqlx::query(...).bind(...)`. The only text ever formatted into SQL is a constant
 (column lists like `CONV_COLS`) or a value picked from a fixed whitelist (`ORDER BY`, `date_trunc` units).

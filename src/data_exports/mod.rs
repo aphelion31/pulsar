@@ -7,6 +7,7 @@ pub mod rows;
 pub mod selection;
 pub mod writer;
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, RawQuery, State},
@@ -16,7 +17,7 @@ use axum::{
 };
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{
     common::{
@@ -47,7 +48,7 @@ pub fn routes() -> Router<AppState> {
 }
 
 pub(crate) async fn requester_still_authorized(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     initiated_by_id: Option<i64>,
     data_type: &str,
@@ -131,7 +132,7 @@ struct ExportRowMeta {
 }
 
 async fn fetch_export_meta(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     id: i64,
 ) -> Result<Option<ExportRowMeta>, ApiError> {
@@ -238,7 +239,7 @@ impl ExportRowMeta {
 }
 
 async fn render_export_json(
-    db: &PgPool,
+    db: &Db,
     au: &AccountUser,
     meta: &ExportRowMeta,
 ) -> Result<Value, ApiError> {
@@ -312,7 +313,7 @@ where
 }
 
 async fn build_index_payload(
-    db: &PgPool,
+    db: &Db,
     au: &AccountUser,
     before_id: Option<i64>,
     active_only: bool,
@@ -363,7 +364,7 @@ async fn build_index_payload(
     Ok((payload, has_more, in_use))
 }
 
-async fn capacity_conflict_response(db: &PgPool, au: &AccountUser) -> Result<Response, ApiError> {
+async fn capacity_conflict_response(db: &Db, au: &AccountUser) -> Result<Response, ApiError> {
     let (payload, has_more, in_use) =
         build_index_payload(db, au, None, true, CAPACITY_LIMIT).await?;
     Ok((

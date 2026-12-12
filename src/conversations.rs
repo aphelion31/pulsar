@@ -1,5 +1,6 @@
 //! Conversations, messages, labels, assignments.
 //! Port of Api::V1::Accounts::{Conversations,Conversations::Messages,Conversations::Labels,Conversations::Assignments}Controller.
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use axum::{
@@ -11,7 +12,7 @@ use axum::{
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::auth::{availability_name, role_name};
 use crate::common::*;
@@ -239,7 +240,7 @@ impl Conv {
     }
 }
 
-async fn load(db: &PgPool, au: &AccountUser, display_id: i64) -> Result<Conv, ApiError> {
+async fn load(db: &Db, au: &AccountUser, display_id: i64) -> Result<Conv, ApiError> {
     let c: Conv = sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2"
     ))
@@ -267,7 +268,7 @@ async fn load(db: &PgPool, au: &AccountUser, display_id: i64) -> Result<Conv, Ap
     Ok(c)
 }
 
-pub(crate) async fn reload(db: &PgPool, id: i64) -> Result<Conv, ApiError> {
+pub(crate) async fn reload(db: &Db, id: i64) -> Result<Conv, ApiError> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c WHERE c.id = $1"
     ))
@@ -276,7 +277,7 @@ pub(crate) async fn reload(db: &PgPool, id: i64) -> Result<Conv, ApiError> {
     .await?)
 }
 
-async fn is_inbox_member(db: &PgPool, inbox_id: i64, user_id: i64) -> Result<bool, ApiError> {
+async fn is_inbox_member(db: &Db, inbox_id: i64, user_id: i64) -> Result<bool, ApiError> {
     let r: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2")
             .bind(inbox_id)
@@ -436,7 +437,7 @@ fn build_conv_value(
 }
 
 /// contact push_event_data + _contact.json.jbuilder fields (superset).
-pub(crate) async fn contact_json(db: &PgPool, id: Option<i64>) -> Value {
+pub(crate) async fn contact_json(db: &Db, id: Option<i64>) -> Value {
     let Some(id) = id else { return json!({}) };
     let r: Option<ContactRow> = sqlx::query_as(
         "SELECT id::bigint, name, email, phone_number, identifier, additional_attributes, custom_attributes, blocked, contact_type,
@@ -453,7 +454,7 @@ pub(crate) async fn contact_json(db: &PgPool, id: Option<i64>) -> Value {
 }
 
 /// user push_event_data + _agent.json.jbuilder fields (superset).
-pub(crate) async fn user_json(db: &PgPool, account_id: i64, uid: i64) -> Value {
+pub(crate) async fn user_json(db: &Db, account_id: i64, uid: i64) -> Value {
     let r: Option<UserRow> = sqlx::query_as(
         "SELECT u.id::bigint, u.name, u.display_name, u.email, au.availability, au.auto_offline, au.role, u.confirmed_at
          FROM users u LEFT JOIN account_users au ON au.user_id = u.id AND au.account_id = $2 WHERE u.id = $1",
@@ -467,7 +468,7 @@ pub(crate) async fn user_json(db: &PgPool, account_id: i64, uid: i64) -> Value {
     r.map(|r| user_value(&r, account_id)).unwrap_or(Value::Null)
 }
 
-async fn team_json(db: &PgPool, team_id: Option<i64>) -> Value {
+async fn team_json(db: &Db, team_id: Option<i64>) -> Value {
     let Some(t) = team_id else { return Value::Null };
     let r: Option<TeamRow> = sqlx::query_as(
         "SELECT id::bigint, name, description, allow_auto_assign, account_id::bigint FROM teams WHERE id = $1",
@@ -480,7 +481,7 @@ async fn team_json(db: &PgPool, team_id: Option<i64>) -> Value {
     r.map(|r| team_value(&r)).unwrap_or(Value::Null)
 }
 
-async fn unread_count(db: &PgPool, c: &Conv) -> i64 {
+async fn unread_count(db: &Db, c: &Conv) -> i64 {
     sqlx::query_scalar(
         "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE conversation_id = $1 AND account_id = $2 AND message_type = 0
            AND created_at > COALESCE($3::timestamp, '-infinity'::timestamp) ORDER BY created_at DESC LIMIT 10) s",
@@ -493,7 +494,7 @@ async fn unread_count(db: &PgPool, c: &Conv) -> i64 {
     .unwrap_or(0)
 }
 
-async fn source_id(db: &PgPool, c: &Conv) -> (Option<String>, Option<bool>) {
+async fn source_id(db: &Db, c: &Conv) -> (Option<String>, Option<bool>) {
     let Some(ci) = c.contact_inbox_id else {
         return (None, None);
     };
@@ -517,7 +518,7 @@ pub(crate) struct PreloadedMessages {
 
 /// Preloads attachments, errors, and unique senders once for a slice of messages (`Message.preload_payload`).
 pub(crate) async fn preload_message_payloads(
-    db: &PgPool,
+    db: &Db,
     c: &Conv,
     rows: &[Msg],
     include_account_users: bool,
@@ -619,7 +620,7 @@ pub(crate) async fn preload_message_payloads(
 }
 
 /// Message#push_event_data (also used for the REST message payload, superset of _message.json.jbuilder).
-pub(crate) async fn msg_json(db: &PgPool, m: &Msg, c: &Conv) -> Value {
+pub(crate) async fn msg_json(db: &Db, m: &Msg, c: &Conv) -> Value {
     let sender = match (m.sender_type.as_deref(), m.sender_id) {
         (Some("User"), Some(id)) => user_json(db, m.account_id, id).await,
         (Some("Contact"), Some(id)) => contact_json(db, Some(id)).await,
@@ -640,7 +641,7 @@ pub(crate) async fn msg_json(db: &PgPool, m: &Msg, c: &Conv) -> Value {
 }
 
 /// conversations/partials/_conversation.json.jbuilder + EventDataPresenter#push_data.
-pub(crate) async fn conv_json(db: &PgPool, c: &Conv) -> Value {
+pub(crate) async fn conv_json(db: &Db, c: &Conv) -> Value {
     convs_json_batch(db, c.account_id, std::slice::from_ref(c))
         .await
         .into_iter()
@@ -652,7 +653,7 @@ pub(crate) async fn conv_json(db: &PgPool, c: &Conv) -> Value {
 /// per conversation (Chatwoot #16825 Conversations::MessageSummaryQuery). Each value reads the
 /// conversation newest first and stops early; no lookup searches by a single message type.
 async fn load_message_summaries(
-    db: &PgPool,
+    db: &Db,
     conv_ids: &[i64],
 ) -> Vec<(i64, Option<i64>, Option<i64>, i64)> {
     sqlx::query_as(
@@ -677,7 +678,7 @@ async fn load_message_summaries(
 }
 
 /// Set-based batch serializer for conversation listings, avoiding N+1 lookups.
-pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]) -> Vec<Value> {
+pub(crate) async fn convs_json_batch(db: &Db, account_id: i64, rows: &[Conv]) -> Vec<Value> {
     if rows.is_empty() {
         return Vec::new();
     }
@@ -965,7 +966,7 @@ pub(crate) async fn emit_conv(st: &AppState, id: i64, event: &str) -> Result<Con
 }
 
 /// 24-hour customer messaging window check for WhatsApp/Meta channels (Chatwoot `can_reply?`).
-pub(crate) async fn within_messaging_window(db: &PgPool, conv_id: i64) -> bool {
+pub(crate) async fn within_messaging_window(db: &Db, conv_id: i64) -> bool {
     let row: Option<(String, Option<i32>)> = sqlx::query_as(
         "SELECT i.channel_type, tw.medium
          FROM conversations c
@@ -998,7 +999,7 @@ pub(crate) async fn within_messaging_window(db: &PgPool, conv_id: i64) -> bool {
 }
 
 pub(crate) async fn attach_label_by_name(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     conv_id: i64,
     label: &str,
@@ -1141,7 +1142,7 @@ const LAST_MESSAGE_ASC: &str = "c.last_message_at ASC NULLS LAST, c.display_id A
 const LAST_MESSAGE_DESC: &str = "c.last_message_at DESC NULLS LAST, c.display_id DESC";
 const DEFAULT_SORT: &str = "c.last_activity_at DESC, c.id DESC";
 
-async fn last_message_sort_enabled(db: &PgPool, account_id: i64) -> bool {
+async fn last_message_sort_enabled(db: &Db, account_id: i64) -> bool {
     let flags: Option<(i64, i64)> = sqlx::query_as(
         "SELECT COALESCE(feature_flags, 0)::bigint, COALESCE(feature_flags_ext_1, 0)::bigint FROM accounts WHERE id = $1",
     )
@@ -1235,7 +1236,7 @@ macro_rules! bind_base {
     };
 }
 
-async fn counts(db: &PgPool, f: &Filter, au: &AccountUser) -> Result<Value, ApiError> {
+async fn counts(db: &Db, f: &Filter, au: &AccountUser) -> Result<Value, ApiError> {
     let sql = format!(
         "SELECT COUNT(*) FILTER (WHERE c.assignee_id = $8), COUNT(*) FILTER (WHERE c.assignee_id IS NULL), COUNT(*) {BASE} AND {}",
         au.custom_scope_sql("$8")
@@ -1249,7 +1250,7 @@ async fn counts(db: &PgPool, f: &Filter, au: &AccountUser) -> Result<Value, ApiE
 }
 
 async fn enforce_conv_rate_limit(
-    db: &PgPool,
+    db: &Db,
     key_prefix: &str,
     env_var: &str,
     user_id: i64,
@@ -1739,7 +1740,7 @@ async fn destroy_conversation(
     Ok(Json(json!({})))
 }
 
-async fn participant_values(db: &PgPool, c: &Conv, ids: Option<&[i64]>) -> Result<Value, ApiError> {
+async fn participant_values(db: &Db, c: &Conv, ids: Option<&[i64]>) -> Result<Value, ApiError> {
     let users: Vec<i64> = sqlx::query_scalar("SELECT user_id FROM conversation_participants WHERE conversation_id = $1 AND account_id = $2 ORDER BY id")
         .bind(c.id).bind(c.account_id).fetch_all(db).await?;
     let mut result = Vec::new();
@@ -1971,7 +1972,7 @@ async fn create(
     Ok(Json(conv_json(&st.db, &c).await))
 }
 
-async fn require_member(db: &PgPool, account_id: i64, user_id: i64) -> Result<(), ApiError> {
+async fn require_member(db: &Db, account_id: i64, user_id: i64) -> Result<(), ApiError> {
     let ok: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM account_users WHERE account_id = $1 AND user_id = $2")
             .bind(account_id)
@@ -2325,7 +2326,7 @@ async fn write_labels(
 }
 
 /// Replace the conversation's label set in one transaction (taggings + cached_label_list).
-async fn set_labels(db: &PgPool, conv_id: i64, labels: &[String]) -> Result<(), ApiError> {
+async fn set_labels(db: &Db, conv_id: i64, labels: &[String]) -> Result<(), ApiError> {
     let mut tx = db.begin().await?;
     write_labels(&mut *tx, conv_id, labels).await?;
     tx.commit().await?;
@@ -2346,7 +2347,7 @@ fn apply_label_patch(old: &[String], add: &[String], remove: &[String]) -> Vec<S
 
 /// Add/remove labels under a row lock, so concurrent writers converge. Returns (labels, added, removed).
 async fn patch_labels(
-    db: &PgPool,
+    db: &Db,
     conv_id: i64,
     add: &[String],
     remove: &[String],
@@ -2383,7 +2384,7 @@ fn labels_arg(b: &Value) -> Result<Vec<String>, ApiError> {
 /// Chatwoot #13918 / PR #14159: only labels defined in the account may be attached. Unknown names are
 /// dropped (case-insensitive match, stored with the account's spelling) instead of creating stray tags.
 async fn known_labels(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     wanted: Vec<String>,
 ) -> Result<Vec<String>, ApiError> {
@@ -2799,7 +2800,7 @@ fn resolved_in_reply_to(
 /// Chatwoot #10859 & #16851 (Messages::InReplyToMessageBuilder): `in_reply_to` (message id) or
 /// `in_reply_to_external_id` (source_id) is looked up in the same conversation and resolved per direction.
 pub(crate) async fn resolve_in_reply_to(
-    db: &PgPool,
+    db: &Db,
     conv_id: i64,
     message_type: i32,
     attrs: &mut Value,
@@ -2945,7 +2946,7 @@ async fn messages_retry(
 
 /// POST /conversations/{id}/messages/{message_id}/translate. Needs a Google Translate hook that Pulsar
 async fn translate_one_message(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     conv_id: i64,
     msg_id: i64,
@@ -3238,7 +3239,7 @@ async fn request_contact_info(
     Err(ApiError::bad("outside_messaging_window"))
 }
 
-async fn is_api_inbox(db: &PgPool, inbox_id: i64) -> Result<bool, ApiError> {
+async fn is_api_inbox(db: &Db, inbox_id: i64) -> Result<bool, ApiError> {
     let ch: Option<String> = sqlx::query_scalar("SELECT channel_type FROM inboxes WHERE id = $1")
         .bind(inbox_id)
         .fetch_optional(db)
@@ -3247,7 +3248,7 @@ async fn is_api_inbox(db: &PgPool, inbox_id: i64) -> Result<bool, ApiError> {
     Ok(ch.as_deref() == Some("Channel::Api"))
 }
 
-async fn is_api_or_widget(db: &PgPool, inbox_id: i64) -> Result<bool, ApiError> {
+async fn is_api_or_widget(db: &Db, inbox_id: i64) -> Result<bool, ApiError> {
     let ch: Option<String> = sqlx::query_scalar("SELECT channel_type FROM inboxes WHERE id = $1")
         .bind(inbox_id)
         .fetch_optional(db)
@@ -3259,7 +3260,7 @@ async fn is_api_or_widget(db: &PgPool, inbox_id: i64) -> Result<bool, ApiError> 
     ))
 }
 
-async fn load_msg(db: &PgPool, c: &Conv, message_id: i64) -> Result<Msg, ApiError> {
+async fn load_msg(db: &Db, c: &Conv, message_id: i64) -> Result<Msg, ApiError> {
     sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
         .bind(message_id)
         .bind(c.id)
@@ -3850,7 +3851,7 @@ mod tests {
 
 /// Label patch for widget labels (widget/labels_controller). Same write path as the agent label routes.
 pub(crate) async fn patch_labels_pub(
-    db: &PgPool,
+    db: &Db,
     conv_id: i64,
     add: &[String],
     remove: &[String],

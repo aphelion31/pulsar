@@ -5,6 +5,7 @@
 //! app/controllers/api/v1/accounts/concerns/{inbox_health_management,inbox_secret_management}.rb,
 //! and app/controllers/api/v1/accounts/inbox_csat_templates_controller.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use std::collections::HashMap;
 
 use crate::{
@@ -50,7 +51,7 @@ struct InboxRow {
     csat_config: Option<Value>,
 }
 
-async fn load_inbox(db: &PgPool, account_id: i64, inbox_id: i64) -> Result<InboxRow, ApiError> {
+async fn load_inbox(db: &Db, account_id: i64, inbox_id: i64) -> Result<InboxRow, ApiError> {
     let r = sqlx::query(
         "SELECT id::bigint AS id, channel_type, channel_id::bigint AS channel_id, csat_config
          FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
@@ -69,7 +70,7 @@ async fn load_inbox(db: &PgPool, account_id: i64, inbox_id: i64) -> Result<Inbox
 }
 
 /// Chatwoot `authorize @inbox, :show?`: admins see every inbox, agents only their memberships.
-async fn authorize_show(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
+async fn authorize_show(db: &Db, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
     if au.is_admin() {
         return Ok(());
     }
@@ -87,7 +88,7 @@ async fn authorize_show(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<
     }
 }
 
-async fn wa_provider(db: &PgPool, channel_id: i64) -> Result<String, ApiError> {
+async fn wa_provider(db: &Db, channel_id: i64) -> Result<String, ApiError> {
     Ok(sqlx::query_scalar::<_, String>(
         "SELECT provider FROM channel_whatsapp WHERE id::bigint = $1",
     )
@@ -97,7 +98,7 @@ async fn wa_provider(db: &PgPool, channel_id: i64) -> Result<String, ApiError> {
     .unwrap_or_default())
 }
 
-async fn twilio_medium(db: &PgPool, channel_id: i64) -> Result<i32, ApiError> {
+async fn twilio_medium(db: &Db, channel_id: i64) -> Result<i32, ApiError> {
     Ok(sqlx::query_scalar::<_, i32>(
         "SELECT COALESCE(medium, 0) FROM channel_twilio_sms WHERE id::bigint = $1",
     )
@@ -107,12 +108,12 @@ async fn twilio_medium(db: &PgPool, channel_id: i64) -> Result<i32, ApiError> {
     .unwrap_or(0))
 }
 
-async fn is_wa_cloud(db: &PgPool, inbox: &InboxRow) -> Result<bool, ApiError> {
+async fn is_wa_cloud(db: &Db, inbox: &InboxRow) -> Result<bool, ApiError> {
     Ok(inbox.channel_type == "Channel::Whatsapp"
         && wa_provider(db, inbox.channel_id).await? == "whatsapp_cloud")
 }
 
-async fn is_whatsapp(db: &PgPool, inbox: &InboxRow) -> Result<bool, ApiError> {
+async fn is_whatsapp(db: &Db, inbox: &InboxRow) -> Result<bool, ApiError> {
     Ok(inbox.channel_type == "Channel::Whatsapp"
         || (inbox.channel_type == "Channel::TwilioSms"
             && twilio_medium(db, inbox.channel_id).await? == 1))
@@ -209,7 +210,7 @@ async fn rotate_hmac_token(
 }
 
 async fn load_twilio_creds(
-    db: &PgPool,
+    db: &Db,
     channel_id: i64,
 ) -> Result<(String, String, Option<String>, Option<String>, i32), ApiError> {
     let r = sqlx::query(
@@ -600,7 +601,7 @@ async fn register_webhook(
 }
 
 /// Chatwoot CSAT template ops: WhatsApp cloud and Twilio WhatsApp only, else 400.
-async fn csat_guard(db: &PgPool, inbox: &InboxRow) -> Result<(), ApiError> {
+async fn csat_guard(db: &Db, inbox: &InboxRow) -> Result<(), ApiError> {
     if is_whatsapp(db, inbox).await? {
         return Ok(());
     }

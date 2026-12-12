@@ -1,7 +1,8 @@
 //! Reporting event listener: populates `reporting_events` (`first_response`, `reply_time`,
 //! `conversation_resolved`, `conversation_bot_handoff`, `conversation_bot_resolved`) so v2 reports stay accurate.
+use crate::tenant::Db;
 use chrono::NaiveDateTime;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{common::AppState, events::Event};
 
@@ -51,7 +52,7 @@ pub(crate) fn classify_status_transition(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_event(
-    db: &PgPool,
+    db: &Db,
     name: &str,
     value: f64,
     account_id: i64,
@@ -80,7 +81,7 @@ async fn insert_event(
     Ok(())
 }
 
-async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
+async fn on_message_created(db: &Db, ev: &Event) -> anyhow::Result<()> {
     let Some(msg_id) = ev.data["id"].as_i64() else {
         return Ok(());
     };
@@ -169,7 +170,7 @@ async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn on_status_changed(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
+async fn on_status_changed(db: &Db, ev: &Event) -> anyhow::Result<()> {
     let Some(display_id) = ev.data["id"].as_i64() else {
         return Ok(());
     };

@@ -1,5 +1,6 @@
 //! OWNED BY A WORKER. See WORKERS.md for the contract.
 //! Inboxes, inbox members, agents, assignable agents, teams. Relative to /api/v1/accounts/{account_id}.
+use crate::tenant::Db;
 use axum::http::StatusCode;
 use axum::{
     Json, Router,
@@ -7,7 +8,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{auth, cable, common::*};
 
@@ -21,7 +22,7 @@ const FEATURE_BITS: [(&str, i64); 4] = [
 
 pub const DEFAULT_CSAT_RESPONSE_WINDOW_DAYS: i64 = 14;
 
-pub async fn csat_response_window_days(db: &PgPool, inbox_id: i64) -> i64 {
+pub async fn csat_response_window_days(db: &Db, inbox_id: i64) -> i64 {
     let raw: Option<Value> = sqlx::query_scalar(
         "SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1",
     )
@@ -191,7 +192,7 @@ fn user_ids_of(b: &Value, key: &str) -> Result<Vec<i64>, ApiError> {
 }
 
 /// Every id must be a member of this account.
-async fn check_users(db: &PgPool, account_id: i64, ids: &[i64]) -> Result<(), ApiError> {
+async fn check_users(db: &Db, account_id: i64, ids: &[i64]) -> Result<(), ApiError> {
     let mut uniq = ids.to_vec();
     uniq.sort_unstable();
     uniq.dedup();
@@ -210,7 +211,7 @@ async fn check_users(db: &PgPool, account_id: i64, ids: &[i64]) -> Result<(), Ap
 
 /// Mirrors api/v1/models/_agent.json.jbuilder. `ids = None` lists all account agents.
 async fn agents_for(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     ids: Option<Vec<i64>>,
 ) -> Result<Vec<Value>, ApiError> {
@@ -250,7 +251,7 @@ async fn agents_for(
     Ok(out)
 }
 
-async fn inbox_in_account(db: &PgPool, account_id: i64, inbox_id: i64) -> Result<(), ApiError> {
+async fn inbox_in_account(db: &Db, account_id: i64, inbox_id: i64) -> Result<(), ApiError> {
     let found: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
     )
@@ -262,7 +263,7 @@ async fn inbox_in_account(db: &PgPool, account_id: i64, inbox_id: i64) -> Result
 }
 
 /// Admins see every inbox of the account; agents only inboxes they are members of.
-async fn can_see_inbox(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
+async fn can_see_inbox(db: &Db, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
     inbox_in_account(db, au.account_id, inbox_id).await?;
     if au.is_admin() {
         return Ok(());
@@ -281,7 +282,7 @@ async fn can_see_inbox(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<(
     }
 }
 
-async fn member_ids(db: &PgPool, inbox_id: i64) -> Result<Vec<i64>, ApiError> {
+async fn member_ids(db: &Db, inbox_id: i64) -> Result<Vec<i64>, ApiError> {
     Ok(
         sqlx::query_scalar("SELECT user_id::bigint FROM inbox_members WHERE inbox_id::bigint = $1")
             .bind(inbox_id)
@@ -292,7 +293,7 @@ async fn member_ids(db: &PgPool, inbox_id: i64) -> Result<Vec<i64>, ApiError> {
 
 /// Mirrors Inbox#assignable_agents: intersection of member sets, plus account administrators.
 async fn assignable(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_ids: &[i64],
 ) -> Result<Vec<Value>, ApiError> {
@@ -332,7 +333,7 @@ fn parse_inbox_ids(raw: Option<String>) -> Vec<i64> {
 
 // ---------- inboxes ----------
 
-async fn validate_portal_id(db: &PgPool, account_id: i64, portal_id: i64) -> Result<(), ApiError> {
+async fn validate_portal_id(db: &Db, account_id: i64, portal_id: i64) -> Result<(), ApiError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM portals WHERE id = $1::bigint AND account_id = $2::bigint)",
     )
@@ -440,7 +441,7 @@ async fn update_email_channel(
 
 /// Mirrors api/v1/models/_inbox.json.jbuilder (+ channel-specific attrs).
 pub(crate) async fn inbox_json(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     admin: bool,
@@ -2084,7 +2085,7 @@ async fn agent_destroy(
 // ---------- teams ----------
 
 async fn teams_json(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     user_id: i64,
     team_id: Option<i64>,
@@ -2118,7 +2119,7 @@ async fn teams_json(
     Ok(out)
 }
 
-async fn team_exists(db: &PgPool, account_id: i64, team_id: i64) -> Result<(), ApiError> {
+async fn team_exists(db: &Db, account_id: i64, team_id: i64) -> Result<(), ApiError> {
     let ok: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM teams WHERE id::bigint = $1 AND account_id::bigint = $2)",
     )
@@ -2261,7 +2262,7 @@ async fn team_destroy(
     Ok(Json(json!({})))
 }
 
-async fn team_member_list(db: &PgPool, account_id: i64, team_id: i64) -> Result<Value, ApiError> {
+async fn team_member_list(db: &Db, account_id: i64, team_id: i64) -> Result<Value, ApiError> {
     let ids: Vec<i64> =
         sqlx::query_scalar("SELECT user_id::bigint FROM team_members WHERE team_id::bigint = $1")
             .bind(team_id)

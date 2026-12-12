@@ -1,10 +1,11 @@
 //! Conversation CSV row loading, measurements, and transcript JSONL formatting.
 
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::ApiError;
 
@@ -140,7 +141,7 @@ struct ConvCoreRow {
 
 /// Load and project requested columns for `ids`, preserving exact input ID order and skipping deleted rows.
 pub async fn load_conversation_rows(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     ids: &[i64],
     columns: &[String],
@@ -675,7 +676,7 @@ fn project_details(ct: &str, attrs: &Value) -> Value {
 }
 
 async fn resolve_senders(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     msgs: &[TranscriptMessageRow],
 ) -> Result<HashMap<(String, i64), Option<String>>, ApiError> {
@@ -760,7 +761,7 @@ async fn resolve_senders(
 }
 
 pub async fn format_transcript_lines(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     msgs: &[TranscriptMessageRow],
 ) -> Result<Vec<String>, ApiError> {

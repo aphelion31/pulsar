@@ -4,6 +4,7 @@
 //! and app/controllers/api/v1/accounts/concerns/bandwidth_configuration.rb.
 //! Outbound sends run in listeners/sms_outbound.rs through `send_text`.
 
+use crate::tenant::Db;
 use std::time::Duration;
 
 use axum::{
@@ -14,7 +15,7 @@ use axum::{
     routing::post,
 };
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 use crate::{
     common::{ApiError, AppState},
@@ -356,7 +357,7 @@ async fn process(st: &AppState, ch: &SmsChannel, event: &Value) -> Result<(), Ap
     }
 }
 
-async fn find_channel(db: &PgPool, phone: &str) -> Result<Option<SmsChannel>, ApiError> {
+async fn find_channel(db: &Db, phone: &str) -> Result<Option<SmsChannel>, ApiError> {
     let row = sqlx::query(
         "SELECT cs.id::bigint AS channel_id, i.id::bigint AS inbox_id, i.account_id::bigint AS account_id,
                 i.lock_to_single_conversation, cs.secret, cs.callback_auth_enforced,
@@ -466,7 +467,7 @@ async fn incoming(st: &AppState, ch: &SmsChannel, msg: &Value) -> Result<(), Api
 }
 
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     phone: &str,
 ) -> Result<(i64, i64), ApiError> {
@@ -528,7 +529,7 @@ async fn find_or_create_contact(
 }
 
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     contact_id: i64,
     contact_inbox_id: i64,
@@ -569,7 +570,7 @@ async fn find_or_create_conversation(
 
 /// Sms::DeliveryStatusService. message-failed carries errorCode/description at the top level.
 async fn delivery_status(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     kind: &str,
     event: &Value,

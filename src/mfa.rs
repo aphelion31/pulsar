@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/app/controllers/api/v1/profile/{mfa,sessions}_controller.rb and app/services/mfa/*.
 //! otp_secret and otp_backup_codes are Rails-encrypted via ar_encryption so the Rails app can read them.
 //! Backup codes are encrypted (not hashed), exactly like CE's `encrypts :otp_backup_codes`.
+use crate::tenant::Db;
 use crate::{ar_encryption, common::*};
 use axum::{
     Json,
@@ -13,7 +14,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde_json::{Value, json};
 use sha1::Sha1;
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const USED_CODE: &str = "XXXXXXXX";
@@ -240,7 +241,7 @@ fn field(b: &Value, k: &str) -> Option<String> {
 }
 
 /// GET /api/v1/profile/mfa
-pub async fn show(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn show(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     interactive(&user)?;
     feature()?;
     let mut tx = db.begin().await?;
@@ -256,7 +257,7 @@ pub async fn show(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
 }
 
 /// POST /api/v1/profile/mfa: generates a pending secret. Not active until /verify.
-pub async fn create(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn create(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     interactive(&user)?;
     feature()?;
     let mut tx = db.begin().await?;
@@ -280,7 +281,7 @@ pub async fn create(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
 
 /// POST /api/v1/profile/mfa/verify {otp_code}: activates MFA, returns backup codes on first activation.
 pub async fn verify(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     body: Option<Json<Value>>,
 ) -> ApiResult {
@@ -325,7 +326,7 @@ pub async fn verify(
 
 /// DELETE /api/v1/profile/mfa {password, otp_code|backup_code}
 pub async fn destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     body: Option<Json<Value>>,
 ) -> ApiResult {
@@ -363,7 +364,7 @@ pub async fn destroy(
 
 /// POST /api/v1/profile/mfa/backup_codes {otp_code|backup_code}: regenerates the 10 codes.
 pub async fn backup_codes(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     body: Option<Json<Value>>,
 ) -> ApiResult {
@@ -394,7 +395,7 @@ pub async fn backup_codes(
 
 /// Second sign-in step (CE handle_mfa_verification). Called by auth::sign_in once the mfa_token checks out.
 pub async fn consume_for_sign_in(
-    db: &PgPool,
+    db: &Db,
     user_id: i64,
     otp: Option<&str>,
     backup: Option<&str>,
@@ -436,7 +437,7 @@ pub fn verify_mfa_token(token: &str) -> Option<i64> {
 
 /// DELETE /api/v1/profile/sessions/:id. Session id is user_sessions.id; revokes its devise token.
 pub async fn session_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {

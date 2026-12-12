@@ -5,6 +5,7 @@
 //! for the account and event name, and executes rule actions. Includes a loop
 //! guard to prevent recursive automation execution.
 
+use crate::tenant::Db;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -12,7 +13,7 @@ use std::{
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{
     common::AppState,
@@ -155,7 +156,7 @@ pub async fn handle(st: AppState, ev: Event) {
     }
 }
 
-async fn get_conv_id(db: &PgPool, account_id: i64, data: &Value) -> Option<i64> {
+async fn get_conv_id(db: &Db, account_id: i64, data: &Value) -> Option<i64> {
     if let Some(conv_id) = data.pointer("/conversation/id").and_then(Value::as_i64) {
         // Could be display_id or id
         if let Ok(Some(id)) = sqlx::query_scalar::<_, i64>(
@@ -186,7 +187,7 @@ async fn get_conv_id(db: &PgPool, account_id: i64, data: &Value) -> Option<i64> 
     None
 }
 
-async fn load_contact(db: &PgPool, contact_id: Option<i64>) -> Option<ContactRow> {
+async fn load_contact(db: &Db, contact_id: Option<i64>) -> Option<ContactRow> {
     let cid = contact_id?;
     sqlx::query_as::<_, ContactRow>(
         "SELECT id::bigint AS id, name, email, phone_number, identifier, blocked, additional_attributes, custom_attributes FROM contacts WHERE id = $1",
@@ -1367,7 +1368,7 @@ async fn execute_rule(
     Ok(())
 }
 
-async fn load_template_drops(db: &PgPool, conv: &Conv) -> std::collections::HashMap<String, String> {
+async fn load_template_drops(db: &Db, conv: &Conv) -> std::collections::HashMap<String, String> {
     let mut drops = std::collections::HashMap::new();
     drops.insert("conversation.id".into(), conv.id.to_string());
     drops.insert("conversation.display_id".into(), conv.display_id.to_string());

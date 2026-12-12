@@ -4,9 +4,9 @@
 //!
 //! events::start runs every listener for every event, so `handle` dispatches on `ev.name`.
 
+use crate::tenant::Db;
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::common::AppState;
 use crate::events::Event;
@@ -59,7 +59,7 @@ struct NotifRow {
     pubsub_token: Option<String>,
 }
 
-async fn conv_ref(db: &PgPool, account_id: i64, display_id: i64) -> sqlx::Result<Option<ConvRef>> {
+async fn conv_ref(db: &Db, account_id: i64, display_id: i64) -> sqlx::Result<Option<ConvRef>> {
     sqlx::query_as(
         "SELECT id::bigint AS id, inbox_id::bigint AS inbox_id, team_id::bigint AS team_id,
                 status, assignee_id::bigint AS assignee_id, contact_id::bigint AS contact_id
@@ -252,7 +252,7 @@ pub(crate) fn mention_ids(text: &str, kind: &str) -> Vec<i64> {
 }
 
 async fn already_notified(
-    db: &PgPool,
+    db: &Db,
     conv_id: i64,
     user_id: i64,
     msg_id: i64,
@@ -269,7 +269,7 @@ async fn already_notified(
 }
 
 async fn add_participant(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     user_id: i64,
     conv_id: i64,

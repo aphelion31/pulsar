@@ -1,6 +1,7 @@
 //! Contacts endpoints. Owned by this worker.
 //! See WORKERS.md and ../chatwoot/app/controllers/api/v1/accounts/contacts_controller.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -12,7 +13,6 @@ use axum::{
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts};
 
@@ -410,7 +410,7 @@ struct ContactInboxRow {
     inbox_channel_type: Option<String>,
 }
 
-async fn fetch_contact_inboxes(db: &PgPool, account_id: i64, contact_id: i64) -> Vec<Value> {
+async fn fetch_contact_inboxes(db: &Db, account_id: i64, contact_id: i64) -> Vec<Value> {
     let rows = sqlx::query_as::<_, ContactInboxRow>(
         "SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
          FROM contact_inboxes ci
@@ -481,7 +481,7 @@ fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
     obj
 }
 
-async fn build_contact_json(db: &PgPool, c: &ContactRow, include_inboxes: bool) -> Value {
+async fn build_contact_json(db: &Db, c: &ContactRow, include_inboxes: bool) -> Value {
     let inboxes = if include_inboxes {
         Some(fetch_contact_inboxes(db, c.account_id as i64, c.id as i64).await)
     } else {
@@ -777,7 +777,7 @@ async fn filter_contact_inbox(
 }
 
 pub(crate) async fn build_contact_filter_where(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     filters: &[FilterPayloadItem],
 ) -> Result<(String, Vec<String>), ApiError> {
@@ -1623,7 +1623,7 @@ async fn labels_create(
     Ok(Json(json!({ "payload": out_labels })))
 }
 
-async fn ensure_contact_in_account(db: &PgPool, account_id: i64, contact_id: i64) -> Result<(), ApiError> {
+async fn ensure_contact_in_account(db: &Db, account_id: i64, contact_id: i64) -> Result<(), ApiError> {
     let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2")
         .bind(account_id as i32)
         .bind(contact_id as i32)

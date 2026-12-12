@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/app/controllers/api/v1/accounts/callbacks_controller.rb
 //! and app/services/facebook/*.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -13,7 +14,6 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::PgPool;
 use std::collections::HashMap;
 
 use crate::{
@@ -342,7 +342,7 @@ async fn webhook(State(st): State<AppState>, headers: HeaderMap, body: Bytes) ->
 }
 
 pub(crate) async fn find_or_create_social_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     source_id: &str,
@@ -382,7 +382,7 @@ pub(crate) async fn find_or_create_social_contact(
 }
 
 pub(crate) async fn find_or_create_social_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,

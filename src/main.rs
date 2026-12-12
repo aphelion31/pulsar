@@ -37,6 +37,7 @@ mod seed;
 mod settings;
 mod shopify;
 mod sla;
+mod tenant;
 mod slack;
 mod storage;
 mod super_admin;
@@ -249,7 +250,7 @@ async fn enterprise_topup_options(
 }
 
 async fn resolve_billing_help(
-    db: &sqlx::PgPool,
+    db: &tenant::Db,
     account_id: i64,
     user_id: i64,
 ) -> Result<Option<String>, common::ApiError> {
@@ -578,6 +579,7 @@ pub fn app(state: AppState) -> Router {
         .route_service("/sdk.js", ServeFile::new(web_dir.join("sdk.js")))
         .route_service("/sw.js", ServeFile::new(web_dir.join("sw.js")))
         // Negotiated via Accept-Encoding; skips tiny bodies, images and SSE/ws upgrades by default.
+        .layer(axum::middleware::from_fn(tenant::scope_account))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
@@ -597,7 +599,7 @@ async fn main() -> anyhow::Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("seed") {
-        return seed::run(&db, &args[2..]).await;
+        return seed::run(&tenant::Db::new(db.clone(), false), &args[2..]).await;
     }
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
@@ -671,8 +673,14 @@ async fn main() -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("applying chatwoot exports and shopify schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
+    let enforce_rls = matches!(std::env::var("TENANT_RLS").as_deref(), Ok("1") | Ok("true"));
+    if enforce_rls {
+        tracing::info!(
+            "TENANT_RLS on: account routes run each statement under a transaction-local app.account_id"
+        );
+    }
     let state = AppState {
-        db,
+        db: tenant::Db::new(db, enforce_rls),
         hub,
         public_dir: std::env::var("WEB_DIR")
             .unwrap_or_else(|_| "web/build/client".into())
@@ -680,7 +688,7 @@ async fn main() -> anyhow::Result<()> {
         frontend_url: std::env::var("FRONTEND_URL")
             .unwrap_or_else(|_| "http://localhost:3000".into()),
     };
-    cable::spawn_pg_fanout(state.hub.clone(), state.db.clone());
+    cable::spawn_pg_fanout(state.hub.clone(), state.db.pool().clone());
     // Async listeners (Chatwoot AsyncDispatcher). Each lane registers its listener here.
     events::start(
         state.clone(),
@@ -774,7 +782,7 @@ mod tests {
             .connect_lazy("postgres://localhost/pulsar")
             .expect("lazy pool");
         let state = AppState {
-            db,
+            db: tenant::Db::new(db, false),
             hub: cable::Hub::default(),
             public_dir: std::path::PathBuf::from("web/build/client"),
             frontend_url: "http://localhost:3000".into(),
