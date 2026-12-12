@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useLocation, useNavigate, useOutletContext, useParams } from "react-router";
 import Button from "~/components/next/Button";
 import { acct, api } from "~/lib/api";
+import { buildBulkArticlePayload, totalMatchingFromMeta } from "~/lib/articleBulk";
+import { t } from "~/lib/i18n";
 import type { ShellCtx } from "../shell";
 
 type LocaleInfo = {
@@ -125,6 +127,9 @@ export default function HelpCenterDashboard() {
   // Articles filters + bulk actions
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [allMatchingSelected, setAllMatchingSelected] = useState(false);
+  const [articlesMeta, setArticlesMeta] = useState<Record<string, number> | null>(null);
+  const [bulkCategoryId, setBulkCategoryId] = useState("");
   const [translateModal, setTranslateModal] = useState(false);
   const [translateLocale, setTranslateLocale] = useState("");
   const [duplicateConflicts, setDuplicateConflicts] = useState<{ id: number; title: string }[]>([]);
@@ -169,10 +174,12 @@ export default function HelpCenterDashboard() {
       else if (tab === "archived") params.set("status", "2");
       if (searchQuery.trim()) params.set("query", searchQuery.trim());
 
-      const artRes = await api<{ payload: Article[] }>(
+      const artRes = await api<{ payload: Article[]; meta?: Record<string, number> }>(
         `${base}/portals/${slug}/articles?${params.toString()}`
       );
       setArticles(artRes.payload || []);
+      setArticlesMeta(artRes.meta || null);
+      setAllMatchingSelected(false);
     },
     [base, categorySlug, tab, searchQuery]
   );
@@ -430,19 +437,65 @@ export default function HelpCenterDashboard() {
     }
   }
 
+  const totalMatchingCount = totalMatchingFromMeta(articlesMeta, tab);
+  const allOnPageSelected = articles.length > 0 && selectedIds.length === articles.length;
+  const currentBulkFilters = {
+    locale: activeLocale,
+    status: tab && tab !== "all" ? tab : undefined,
+    categorySlug,
+    query: searchQuery.trim() || undefined,
+  };
+
   async function runBulkStatus(status: "draft" | "published" | "archived") {
     if (!portalSlug || selectedIds.length === 0) return;
     setBusy(true);
     setError("");
     try {
+      const payload = buildBulkArticlePayload({
+        articleIds: selectedIds,
+        selectAll: allMatchingSelected,
+        filters: currentBulkFilters,
+      });
       await api(`${base}/portals/${portalSlug}/articles/bulk_actions/update_status`, {
         method: "PATCH",
-        json: { ids: selectedIds, status },
+        json: { ...payload, status },
       });
+      if (allMatchingSelected) {
+        setNotice(t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.QUEUED", { totalCount: String(totalMatchingCount) }));
+      }
       setSelectedIds([]);
+      setAllMatchingSelected(false);
       await loadPortalDetails(portalSlug, activeLocale);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Bulk update failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runBulkCategory(categoryId: number) {
+    if (!portalSlug || selectedIds.length === 0) return;
+    setBusy(true);
+    setError("");
+    try {
+      const payload = buildBulkArticlePayload({
+        articleIds: selectedIds,
+        selectAll: allMatchingSelected,
+        filters: currentBulkFilters,
+      });
+      await api(`${base}/portals/${portalSlug}/articles/bulk_actions/update_category`, {
+        method: "PATCH",
+        json: { ...payload, category_id: categoryId },
+      });
+      if (allMatchingSelected) {
+        setNotice(t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.QUEUED", { totalCount: String(totalMatchingCount) }));
+      }
+      setBulkCategoryId("");
+      setSelectedIds([]);
+      setAllMatchingSelected(false);
+      await loadPortalDetails(portalSlug, activeLocale);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Bulk category update failed");
     } finally {
       setBusy(false);
     }
@@ -453,11 +506,20 @@ export default function HelpCenterDashboard() {
     setBusy(true);
     setError("");
     try {
+      const payload = buildBulkArticlePayload({
+        articleIds: selectedIds,
+        selectAll: allMatchingSelected,
+        filters: currentBulkFilters,
+      });
       await api(`${base}/portals/${portalSlug}/articles/bulk_actions/delete_articles`, {
         method: "DELETE",
-        json: { ids: selectedIds },
+        json: payload,
       });
+      if (allMatchingSelected) {
+        setNotice(t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.QUEUED", { totalCount: String(totalMatchingCount) }));
+      }
       setSelectedIds([]);
+      setAllMatchingSelected(false);
       await loadPortalDetails(portalSlug, activeLocale);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Bulk delete failed");
@@ -1057,26 +1119,78 @@ export default function HelpCenterDashboard() {
           </div>
 
           {selectedIds.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-n-blue-6 bg-n-blue-2 p-3 text-sm">
-              <span className="font-medium">{selectedIds.length} selected</span>
-              <div className="flex flex-wrap gap-2">
-                <Button outline slate sm onClick={() => runBulkStatus("published")} label="Publish" />
-                <Button outline slate sm onClick={() => runBulkStatus("draft")} label="Move to Draft" />
-                <Button outline slate sm onClick={() => runBulkStatus("archived")} label="Archive" />
-                <Button
-                  outline
-                  blue
-                  sm
-                  onClick={() => {
-                    const other = allowedLocales.find((l) => l.code !== activeLocale)?.code || activeLocale;
-                    setTranslateLocale(other);
-                    setDuplicateConflicts([]);
-                    setTranslateModal(true);
-                  }}
-                  label="Translate"
-                />
-                <Button solid ruby sm onClick={runBulkDelete} label="Delete" />
+            <div className="space-y-2 rounded-xl border border-n-blue-6 bg-n-blue-2 p-3 text-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="font-medium">
+                  {allMatchingSelected ? `${totalMatchingCount} selected` : `${selectedIds.length} selected`}
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button outline slate sm onClick={() => runBulkStatus("published")} label="Publish" />
+                  <Button outline slate sm onClick={() => runBulkStatus("draft")} label="Move to Draft" />
+                  <Button outline slate sm onClick={() => runBulkStatus("archived")} label="Archive" />
+                  {categories.length > 0 && (
+                    <select
+                      aria-label="Move to category"
+                      value={bulkCategoryId}
+                      onChange={(e) => {
+                        const cid = Number(e.target.value);
+                        if (cid) void runBulkCategory(cid);
+                      }}
+                      className="h-8 rounded-lg border border-n-weak bg-n-background px-2 text-xs"
+                    >
+                      <option value="">Move to category...</option>
+                      {categories.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <Button
+                    outline
+                    blue
+                    sm
+                    onClick={() => {
+                      const other = allowedLocales.find((l) => l.code !== activeLocale)?.code || activeLocale;
+                      setTranslateLocale(other);
+                      setDuplicateConflicts([]);
+                      setTranslateModal(true);
+                    }}
+                    label="Translate"
+                  />
+                  <Button solid ruby sm onClick={runBulkDelete} label="Delete" />
+                </div>
               </div>
+              {allOnPageSelected && totalMatchingCount > articles.length && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-n-blue-6/40 pt-2 text-xs">
+                  {allMatchingSelected ? (
+                    <>
+                      <span>{t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.ALL_SELECTED", { totalCount: String(totalMatchingCount) })}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllMatchingSelected(false);
+                          setSelectedIds([]);
+                        }}
+                        className="font-medium text-n-blue-11 hover:underline"
+                      >
+                        {t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.CLEAR_SELECTION")}
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <span>{t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.SELECT_ALL_PROMPT", { pageCount: String(articles.length) })}</span>
+                      <button
+                        type="button"
+                        onClick={() => setAllMatchingSelected(true)}
+                        className="font-medium text-n-blue-11 hover:underline"
+                      >
+                        {t("HELP_CENTER.ARTICLES_PAGE.BULK_ACTIONS.SELECT_ALL_ACTION", { totalCount: String(totalMatchingCount) })}
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1113,9 +1227,10 @@ export default function HelpCenterDashboard() {
                     <input
                       type="checkbox"
                       checked={articles.length > 0 && selectedIds.length === articles.length}
-                      onChange={(e) =>
-                        setSelectedIds(e.target.checked ? articles.map((a) => a.id) : [])
-                      }
+                      onChange={(e) => {
+                        setAllMatchingSelected(false);
+                        setSelectedIds(e.target.checked ? articles.map((a) => a.id) : []);
+                      }}
                     />
                   </th>
                   <th className="px-4 py-3">Title</th>

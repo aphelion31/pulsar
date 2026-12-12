@@ -635,12 +635,19 @@ async fn assistant_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, 
     .await
     .unwrap_or(0);
 
+    let mut cfg = row.try_get::<Value, _>("config")?;
+    if let Some(obj) = cfg.as_object_mut()
+        && !obj.contains_key("feature_document_auto_sync")
+    {
+        obj.insert("feature_document_auto_sync".into(), json!(true));
+    }
+
     Ok(json!({
         "id": row.try_get::<i64, _>("id")?,
         "name": row.try_get::<String, _>("name")?,
         "description": row.try_get::<Option<String>, _>("description")?,
         "account_id": row.try_get::<i64, _>("account_id")?,
-        "config": row.try_get::<Value, _>("config")?,
+        "config": cfg,
         "response_guidelines": row.try_get::<Value, _>("response_guidelines")?,
         "guardrails": row.try_get::<Value, _>("guardrails")?,
         "connected_inboxes_count": inbox_count,
@@ -753,6 +760,12 @@ async fn assistants_create(
         .filter(|x| x.is_object())
         .cloned()
         .unwrap_or_else(|| json!({}));
+    if let Some(v) = config.get("feature_document_auto_sync")
+        && !v.is_null()
+        && !v.is_boolean()
+    {
+        return Err(ApiError::bad("feature_document_auto_sync must be a boolean"));
+    }
     let response_guidelines = b
         .get("response_guidelines")
         .filter(|x| x.is_array())
@@ -816,6 +829,12 @@ async fn assistants_update(
     if let Some(patch_cfg) = b.get("config").and_then(Value::as_object)
         && let Some(obj) = config.as_object_mut()
     {
+        if let Some(v) = patch_cfg.get("feature_document_auto_sync")
+            && !v.is_null()
+            && !v.is_boolean()
+        {
+            return Err(ApiError::bad("feature_document_auto_sync must be a boolean"));
+        }
         for (k, v) in patch_cfg {
             obj.insert(k.clone(), v.clone());
         }
@@ -1839,10 +1858,60 @@ async fn documents_index(
     for id in &ids {
         payload.push(document_json(&st.db, account_id, *id).await?);
     }
+    let auto_sync_enabled = if let Some(aid) = q.assistant_id {
+        let cfg: Option<Value> = sqlx::query_scalar(
+            "SELECT config FROM captain_assistants WHERE id = $1 AND account_id = $2",
+        )
+        .bind(aid)
+        .bind(account_id)
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+        cfg.and_then(|c| c.get("feature_document_auto_sync").and_then(Value::as_bool))
+            .unwrap_or(true)
+    } else {
+        true
+    };
     Ok(Json(json!({
         "payload": payload,
-        "meta": { "total_count": total, "page": page }
+        "meta": {
+            "total_count": total,
+            "page": page,
+            "auto_sync_enabled": auto_sync_enabled,
+        }
     })))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn due_auto_sync_document_ids(
+    db: &PgPool,
+    account_id: i64,
+    due_before_secs: i64,
+    stuck_before_secs: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT d.id
+         FROM captain_documents d
+         JOIN captain_assistants a ON a.id = d.assistant_id AND a.account_id = d.account_id
+         WHERE d.account_id = $1
+           AND d.status = 1
+           AND COALESCE((a.config->>'feature_document_auto_sync')::boolean, true) = true
+           AND d.external_link NOT LIKE 'PDF:%'
+           AND d.external_link NOT LIKE 'MARKDOWN:%'
+           AND d.external_link NOT LIKE '%.pdf'
+           AND (
+             (d.sync_status = 1 AND d.last_synced_at < now() - make_interval(secs => $2::double precision))
+             OR (d.sync_status = 2 AND d.last_sync_attempted_at < now() - make_interval(secs => $2::double precision))
+             OR (d.sync_status = 0 AND d.last_sync_attempted_at < now() - make_interval(secs => $3::double precision))
+           )
+         ORDER BY d.last_sync_attempted_at ASC NULLS FIRST, d.id ASC",
+    )
+    .bind(account_id)
+    .bind(due_before_secs as f64)
+    .bind(stuck_before_secs as f64)
+    .fetch_all(db)
+    .await
 }
 
 async fn documents_show(
@@ -4081,6 +4150,221 @@ async fn manifest_install(
 // Writing Tasks: rewrite, summarize, reply_suggestion, follow_up
 // ============================================================================
 
+/// Channel formatting rule matching `Captain::ChannelFormatting.rule_for` (#16926).
+pub(crate) fn channel_formatting_rule(
+    channel_type: &str,
+    twilio_medium: Option<i32>,
+    private_note: bool,
+) -> &'static str {
+    let effective = if private_note {
+        "Context::PrivateNote"
+    } else if channel_type == "Channel::TwilioSms" && twilio_medium == Some(1) {
+        "Channel::Whatsapp"
+    } else {
+        channel_type
+    };
+    let formats = match effective {
+        "Channel::Email" => Some(
+            "bold, italic, inline code, links, bulleted lists, numbered lists, code blocks, block quotes, tables",
+        ),
+        "Channel::WebWidget" => Some(
+            "bold, italic, inline code, links, strikethrough, bulleted lists, numbered lists, code blocks, block quotes",
+        ),
+        "Channel::Api" => Some("bold, italic"),
+        "Channel::FacebookPage" | "Channel::Whatsapp" => Some(
+            "bold, italic, inline code, strikethrough, bulleted lists, numbered lists, code blocks",
+        ),
+        "Channel::Instagram" => {
+            Some("bold, italic, inline code, strikethrough, bulleted lists, numbered lists")
+        }
+        "Channel::Line" => Some("bold, italic, inline code, strikethrough, code blocks"),
+        "Channel::Telegram" => Some("bold, italic, inline code, links"),
+        "Context::PrivateNote" => Some(
+            "bold, italic, inline code, links, strikethrough, bulleted lists, numbered lists, code blocks, block quotes",
+        ),
+        _ => None,
+    };
+    match formats {
+        None => "Write plain text without markdown. This channel cannot send any formatting.",
+        Some(f) => match f {
+            "bold, italic, inline code, links, bulleted lists, numbered lists, code blocks, block quotes, tables" => {
+                "Format with only bold, italic, inline code, links, bulleted lists, numbered lists, code blocks, block quotes, tables. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic, inline code, links, strikethrough, bulleted lists, numbered lists, code blocks, block quotes" => {
+                "Format with only bold, italic, inline code, links, strikethrough, bulleted lists, numbered lists, code blocks, block quotes. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic" => {
+                "Format with only bold, italic. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic, inline code, strikethrough, bulleted lists, numbered lists, code blocks" => {
+                "Format with only bold, italic, inline code, strikethrough, bulleted lists, numbered lists, code blocks. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic, inline code, strikethrough, bulleted lists, numbered lists" => {
+                "Format with only bold, italic, inline code, strikethrough, bulleted lists, numbered lists. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic, inline code, strikethrough, code blocks" => {
+                "Format with only bold, italic, inline code, strikethrough, code blocks. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            "bold, italic, inline code, links" => {
+                "Format with only bold, italic, inline code, links. This channel cannot send headings or any other markdown, so write a section title as a bold line."
+            }
+            _ => "Write plain text without markdown. This channel cannot send any formatting.",
+        },
+    }
+}
+
+async fn load_conversation_formatting_rule(
+    db: &PgPool,
+    account_id: i64,
+    display_id: Option<i64>,
+    private_note: bool,
+) -> Option<&'static str> {
+    let display_id = display_id?;
+    let row = sqlx::query(
+        "SELECT i.channel_type, ct.medium AS twilio_medium
+         FROM conversations c
+         JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id
+         LEFT JOIN channel_twilio_sms ct ON i.channel_type = 'Channel::TwilioSms' AND ct.id = i.channel_id
+         WHERE c.account_id = $1 AND c.display_id = $2",
+    )
+    .bind(account_id)
+    .bind(display_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()?;
+    let channel_type: String = row.try_get::<Option<String>, _>("channel_type").ok().flatten()?;
+    let twilio_medium: Option<i32> = row.try_get("twilio_medium").ok().flatten();
+    Some(channel_formatting_rule(&channel_type, twilio_medium, private_note))
+}
+
+/// Base BCP-47 tag equality so variants like `pt` and `pt_BR` are treated as the same language (#16984).
+pub(crate) fn same_language(first: &str, second: &str) -> bool {
+    let base = |s: &str| {
+        s.split(['-', '_'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let a = base(first);
+    let b = base(second);
+    !a.is_empty() && a == b
+}
+
+pub(crate) fn strip_control_chars(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            let cp = c as u32;
+            !matches!(cp, 0x0000..=0x0008 | 0x000B | 0x000C | 0x000E..=0x001F)
+        })
+        .collect()
+}
+
+pub(crate) fn parse_language_detection(payload: &Value, raw_text: &str) -> (Option<String>, bool) {
+    let Some(obj) = payload.as_object() else {
+        return (None, true);
+    };
+    let translatable_text = obj.get("translatable_text").and_then(Value::as_str);
+    let has_prose = translatable_text.is_none_or(|t| t.chars().any(char::is_alphabetic));
+    let truncated = raw_text.chars().count() > 1500;
+    let code = obj.get("language").and_then(Value::as_str).map(str::trim);
+    let detected = match code {
+        Some(c) if has_prose && !c.is_empty() && c != "und" => Some(c.to_string()),
+        _ => None,
+    };
+    (detected, has_prose || truncated)
+}
+
+pub(crate) async fn captain_translate_message(
+    db: &PgPool,
+    account_id: i64,
+    conv_id: i64,
+    msg_id: i64,
+    text: &str,
+    target_language: &str,
+) -> Result<Option<String>, ApiError> {
+    let model = resolve_llm_model_for_feature(db, account_id, "message_translation").await;
+    let Ok(cfg) = resolve_llm_config(db, model.as_deref()).await else {
+        return Ok(None);
+    };
+
+    let ctx_rows: Vec<(Option<String>,)> = sqlx::query_as(
+        "SELECT content FROM messages
+         WHERE conversation_id = $1 AND account_id = $2 AND id < $3 AND content IS NOT NULL AND NOT COALESCE(private, false)
+         ORDER BY id DESC LIMIT 3",
+    )
+    .bind(conv_id)
+    .bind(account_id)
+    .bind(msg_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let context: String = ctx_rows
+        .into_iter()
+        .rev()
+        .filter_map(|(c,)| c)
+        .map(|c| c.chars().take(200).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let detect_sys = "You identify the language a customer support message is written in. \
+First, identify any non-prose verbatim_entities that do not show the writer's language: proper names, registered organization names, postal addresses, contact details, account or payment identifiers, filenames, codes, and bare field labels introducing them. Treat each full address or organization name as one indivisible entity. \
+In translatable_text, copy up to the first 10 words of remaining conversational prose after removing verbatim_entities and URLs, or empty string if nothing else remains. \
+Return JSON with keys: verbatim_entities (array of strings), translatable_text (string), language (BCP 47 tag or 'und').";
+    let detect_user = if context.is_empty() {
+        text.chars().take(1500).collect::<String>()
+    } else {
+        format!(
+            "Recent conversation context (for disambiguation only — do not detect language from this):\n{context}\n\nMessage to analyze:\n{}",
+            text.chars().take(1500).collect::<String>()
+        )
+    };
+
+    if let Ok((detect_raw, _)) = call_llm_chat(
+        &cfg,
+        vec![
+            json!({ "role": "system", "content": detect_sys }),
+            json!({ "role": "user", "content": detect_user }),
+        ],
+        0.1,
+    )
+    .await
+        && let Ok(detect_val) = serde_json::from_str::<Value>(detect_raw.trim())
+    {
+        let (detected, translatable) = parse_language_detection(&detect_val, text);
+        if !translatable
+            || detected
+                .as_deref()
+                .is_some_and(|d| same_language(d, target_language))
+        {
+            return Ok(Some(text.to_string()));
+        }
+    }
+
+    let trans_sys = format!(
+        "You translate a message from a customer support conversation into {target_language}. \
+First, identify all verbatim_spans in the message that must be copied unchanged: proper names, registered organization names, postal addresses, contact details, account or payment identifiers, filenames, codes, product terms, and template variables such as {{{{contact.name}}}} (omit URLs from verbatim_spans, but still keep every URL unchanged in translation). \
+Treat each full organization name or postal address as a single indivisible span. \
+Translate all remaining prose outside verbatim_spans into {target_language}, keeping meaning, tone, formality, markdown, line breaks, URLs, emojis, and numbers. \
+Return JSON with keys: verbatim_spans (array of strings), translation (string)."
+    );
+    let (trans_raw, _) = call_llm_chat(
+        &cfg,
+        vec![
+            json!({ "role": "system", "content": trans_sys }),
+            json!({ "role": "user", "content": text }),
+        ],
+        0.2,
+    )
+    .await?;
+    let translated = serde_json::from_str::<Value>(trans_raw.trim())
+        .ok()
+        .and_then(|v| v.get("translation").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or(trans_raw);
+    Ok(Some(strip_control_chars(&translated)))
+}
+
 async fn load_conversation_transcript(
     db: &PgPool,
     account_id: i64,
@@ -4152,13 +4436,21 @@ async fn task_rewrite(
 ) -> ApiResult {
     let content = sopt(&body, "content").ok_or_else(|| ApiError::bad("content is required"))?;
     let operation = sopt(&body, "operation").unwrap_or_else(|| "improve".into());
+    let display_id = i64_param(&body, "conversation_display_id")
+        .or_else(|| i64_param(&body, "conversation_id"));
+    let private_note = body.get("private_note").and_then(Value::as_bool).unwrap_or(false);
+    let mut sys = "Rewrite the agent draft cleanly without changing factual details. Return only the rewritten text.".to_string();
+    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await {
+        sys.push('\n');
+        sys.push_str(rule);
+    }
     let prompt = format!("Operation: {operation}\n\nText:\n{content}");
     run_task(
         &st,
         &user,
         account_id,
         "editor",
-        "Rewrite the agent draft cleanly without changing factual details. Return only the rewritten text.",
+        &sys,
         prompt,
         None,
     )
@@ -4197,12 +4489,17 @@ async fn task_reply_suggestion(
         .or_else(|| i64_param(&body, "conversation_id"))
         .ok_or_else(|| ApiError::bad("conversation_display_id is required"))?;
     let (_, transcript) = load_conversation_transcript(&st.db, account_id, display_id).await?;
+    let mut sys = "Draft a polite, direct support reply to the latest customer message. Return only the suggested reply.".to_string();
+    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, Some(display_id), false).await {
+        sys.push('\n');
+        sys.push_str(rule);
+    }
     run_task(
         &st,
         &user,
         account_id,
         "reply_suggestion",
-        "Draft a polite, direct support reply to the latest customer message. Return only the suggested reply.",
+        &sys,
         transcript,
         None,
     )
@@ -4222,12 +4519,20 @@ async fn task_follow_up(
     let msg = sopt(&body, "message")
         .or_else(|| sopt(&body, "event_name"))
         .unwrap_or_else(|| "Refine the previous response".into());
+    let display_id = i64_param(&body, "conversation_display_id")
+        .or_else(|| i64_param(&body, "conversation_id"));
+    let private_note = body.get("private_note").and_then(Value::as_bool).unwrap_or(false);
+    let mut sys = "Apply the follow-up instruction to refine the previous AI response.".to_string();
+    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await {
+        sys.push('\n');
+        sys.push_str(rule);
+    }
     run_task(
         &st,
         &user,
         account_id,
         "follow_up",
-        "Apply the follow-up instruction to refine the previous AI response.",
+        &sys,
         format!("Context: {follow_up_context}\nInstruction: {msg}"),
         Some(follow_up_context),
     )
@@ -4436,5 +4741,23 @@ mod tests {
         assert!(!formatted.contains("browser_language"));
         assert!(formatted.contains("plan: pro"));
         assert!(!formatted.contains("k30:"));
+    }
+
+    #[test]
+    fn captain_channel_formatting_and_verbatim_helpers() {
+        assert!(channel_formatting_rule("Channel::TwilioSms", None, false).contains("plain text"));
+        assert!(channel_formatting_rule("Channel::TwilioSms", Some(1), false).contains("strikethrough"));
+        assert!(channel_formatting_rule("Channel::TwilioSms", None, true).contains("links"));
+        assert!(same_language("pt", "pt_BR"));
+        assert!(!same_language("en", "fr"));
+        assert_eq!(strip_control_chars("ok\u{0007}\ntext"), "ok\ntext");
+        assert_eq!(
+            parse_language_detection(&json!({ "translatable_text": "", "language": "en" }), "John Doe"),
+            (None, false)
+        );
+        assert_eq!(
+            parse_language_detection(&json!({ "translatable_text": "Bonjour", "language": "fr" }), "Bonjour"),
+            (Some("fr".into()), true)
+        );
     }
 }

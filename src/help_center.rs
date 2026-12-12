@@ -1016,10 +1016,10 @@ async fn articles_index(
     ))
 }
 fn status_number(s: &str) -> Result<i32, ApiError> {
-    match s {
-        "draft" => Ok(0),
-        "published" => Ok(1),
-        "archived" => Ok(2),
+    match s.trim() {
+        "0" | "draft" => Ok(0),
+        "1" | "published" => Ok(1),
+        "2" | "archived" => Ok(2),
         _ => Err(ApiError::bad("Invalid status")),
     }
 }
@@ -1328,27 +1328,191 @@ fn article_ids(body: &Value) -> Vec<i64> {
         })
         .unwrap_or_default()
 }
+fn is_select_all(body: &Value) -> bool {
+    match body.get("select_all") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1"),
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
+async fn resolve_bulk_article_ids(
+    db: &PgPool,
+    portal_id: i64,
+    body: &Value,
+) -> Result<(bool, Vec<i64>), ApiError> {
+    if !is_select_all(body) {
+        let ids = article_ids(body);
+        let matched: Vec<i64> = if ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_scalar("SELECT id FROM articles WHERE portal_id=$1 AND id = ANY($2)")
+                .bind(portal_id)
+                .bind(&ids)
+                .fetch_all(db)
+                .await?
+        };
+        return Ok((false, matched));
+    }
+
+    let filters = body.get("filters").and_then(Value::as_object);
+    let f_str = |k: &str| {
+        filters
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let locale = f_str("locale");
+    let category_slug = f_str("category_slug");
+    let query = f_str("query");
+    let author_id = filters.and_then(|m| m.get("author_id")).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+    });
+    let status_filter = match filters.and_then(|m| m.get("status")) {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => n.as_i64().map(|x| x as i32),
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) => Some(status_number(s)?),
+        Some(_) => None,
+    };
+
+    let matched: Vec<i64> = sqlx::query_scalar(
+        "SELECT a.id
+         FROM articles a
+         LEFT JOIN categories c ON c.id = a.category_id
+         WHERE a.portal_id = $1
+           AND ($2::text IS NULL OR a.locale = $2)
+           AND ($3::text IS NULL OR c.slug = $3)
+           AND ($4::text IS NULL OR (a.title ILIKE '%'||$4||'%' OR a.description ILIKE '%'||$4||'%' OR a.content ILIKE '%'||$4||'%'))
+           AND ($5::bigint IS NULL OR a.author_id = $5)
+           AND ($6::int IS NULL OR a.status = $6)
+         ORDER BY a.id",
+    )
+    .bind(portal_id)
+    .bind(locale)
+    .bind(category_slug)
+    .bind(query)
+    .bind(author_id)
+    .bind(status_filter)
+    .fetch_all(db)
+    .await?;
+    Ok((true, matched))
+}
+
+#[derive(Clone)]
+enum ArticleBulkAction {
+    UpdateStatus(i32),
+    UpdateCategory(i64),
+    Delete,
+}
+
+async fn run_article_bulk_action(
+    db: &PgPool,
+    portal_id: i64,
+    matched_ids: &[i64],
+    action: ArticleBulkAction,
+    skip_invalid: bool,
+) -> Result<(), ApiError> {
+    let mut tx = db.begin().await?;
+    match action {
+        ArticleBulkAction::UpdateStatus(status_num) => {
+            let rows: Vec<(i64, i32, Option<String>, Option<String>, Option<String>, Option<String>)> =
+                sqlx::query_as(
+                    "SELECT id, status, title, content, draft_title, draft_content
+                     FROM articles WHERE portal_id=$1 AND id = ANY($2)",
+                )
+                .bind(portal_id)
+                .bind(matched_ids)
+                .fetch_all(&mut *tx)
+                .await?;
+            for (aid, cur_status, title, content, draft_title, draft_content) in rows {
+                let has_unpublished =
+                    cur_status == 1 && (draft_title.is_some() || draft_content.is_some());
+                if has_unpublished {
+                    if status_num == 1 {
+                        let next_title = draft_title.or(title);
+                        let next_content = draft_content.or(content);
+                        if next_content.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                            if skip_invalid {
+                                continue;
+                            }
+                            return Err(ApiError::bad("Content can't be blank"));
+                        }
+                        sqlx::query(
+                            "UPDATE articles SET title=$1, content=$2, draft_title=NULL, draft_content=NULL, updated_at=now()
+                             WHERE portal_id=$3 AND id=$4",
+                        )
+                        .bind(next_title)
+                        .bind(next_content)
+                        .bind(portal_id)
+                        .bind(aid)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    continue;
+                }
+                if status_num == 1 && content.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                    if skip_invalid {
+                        continue;
+                    }
+                    return Err(ApiError::bad("Content can't be blank"));
+                }
+                sqlx::query(
+                    "UPDATE articles SET status=$1, updated_at=now() WHERE portal_id=$2 AND id=$3",
+                )
+                .bind(status_num)
+                .bind(portal_id)
+                .bind(aid)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        ArticleBulkAction::UpdateCategory(cid) => {
+            sqlx::query(
+                "UPDATE articles SET category_id=$1, updated_at=now() WHERE portal_id=$2 AND id = ANY($3)",
+            )
+            .bind(cid)
+            .bind(portal_id)
+            .bind(matched_ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        ArticleBulkAction::Delete => {
+            sqlx::query(
+                "UPDATE articles SET associated_article_id=NULL WHERE portal_id=$1 AND associated_article_id = ANY($2)",
+            )
+            .bind(portal_id)
+            .bind(matched_ids)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND id = ANY($2)")
+                .bind(portal_id)
+                .bind(matched_ids)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn articles_bulk_update_status(
     State(st): State<AppState>,
     u: CurrentUser,
     Path((account, slug)): Path<(i64, String)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_account(&st.db, &u, account)
         .await?
         .require_admin()?;
     let p = portal(&st.db, account, &slug).await?;
-    let ids = article_ids(&body);
-    let matched: Vec<(i64, Option<String>)> = if ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_as("SELECT id, content FROM articles WHERE portal_id=$1 AND id = ANY($2)")
-            .bind(id(&p))
-            .bind(&ids)
-            .fetch_all(&st.db)
-            .await?
-    };
-    if matched.is_empty() {
+    let pid = id(&p);
+    let (select_all, matched_ids) = resolve_bulk_article_ids(&st.db, pid, &body).await?;
+    if matched_ids.is_empty() {
         return Err(ApiError::bad("No articles found to process"));
     }
     let status_str = body
@@ -1357,44 +1521,47 @@ async fn articles_bulk_update_status(
         .ok_or_else(|| ApiError::bad("Invalid status value"))?;
     let status_num =
         status_number(status_str).map_err(|_| ApiError::bad("Invalid status value"))?;
-    if status_num == 1
-        && matched
-            .iter()
-            .any(|(_, c)| c.as_deref().map(str::trim).is_none_or(str::is_empty))
-    {
-        return Err(ApiError::bad("Content can't be blank"));
+    if select_all {
+        let st_bg = st.clone();
+        tokio::spawn(async move {
+            let _ = run_article_bulk_action(
+                &st_bg.db,
+                pid,
+                &matched_ids,
+                ArticleBulkAction::UpdateStatus(status_num),
+                true,
+            )
+            .await;
+            st_bg.hub.to_account(
+                account,
+                "article.bulk_action_completed",
+                json!({ "account_id": account }),
+            );
+        });
+        return Ok((StatusCode::ACCEPTED, Json(json!({}))));
     }
-    let matched_ids: Vec<i64> = matched.into_iter().map(|(aid, _)| aid).collect();
-    sqlx::query(
-        "UPDATE articles SET status=$1, updated_at=now() WHERE portal_id=$2 AND id = ANY($3)",
+    run_article_bulk_action(
+        &st.db,
+        pid,
+        &matched_ids,
+        ArticleBulkAction::UpdateStatus(status_num),
+        false,
     )
-    .bind(status_num)
-    .bind(id(&p))
-    .bind(&matched_ids)
-    .execute(&st.db)
     .await?;
-    Ok(Json(json!({})))
+    Ok((StatusCode::OK, Json(json!({}))))
 }
 async fn articles_bulk_update_category(
     State(st): State<AppState>,
     u: CurrentUser,
     Path((account, slug)): Path<(i64, String)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_account(&st.db, &u, account)
         .await?
         .require_admin()?;
     let p = portal(&st.db, account, &slug).await?;
-    let ids = article_ids(&body);
-    let matched_ids: Vec<i64> = if ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_scalar("SELECT id FROM articles WHERE portal_id=$1 AND id = ANY($2)")
-            .bind(id(&p))
-            .bind(&ids)
-            .fetch_all(&st.db)
-            .await?
-    };
+    let pid = id(&p);
+    let (select_all, matched_ids) = resolve_bulk_article_ids(&st.db, pid, &body).await?;
     if matched_ids.is_empty() {
         return Err(ApiError::bad("No articles found to process"));
     }
@@ -1408,60 +1575,77 @@ async fn articles_bulk_update_category(
     let cat_ok: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2)")
             .bind(cid)
-            .bind(id(&p))
+            .bind(pid)
             .fetch_one(&st.db)
             .await?;
     if !cat_ok {
         return Err(ApiError::bad("Category not found in this portal"));
     }
-    sqlx::query(
-        "UPDATE articles SET category_id=$1, updated_at=now() WHERE portal_id=$2 AND id = ANY($3)",
+    if select_all {
+        let st_bg = st.clone();
+        tokio::spawn(async move {
+            let _ = run_article_bulk_action(
+                &st_bg.db,
+                pid,
+                &matched_ids,
+                ArticleBulkAction::UpdateCategory(cid),
+                true,
+            )
+            .await;
+            st_bg.hub.to_account(
+                account,
+                "article.bulk_action_completed",
+                json!({ "account_id": account }),
+            );
+        });
+        return Ok((StatusCode::ACCEPTED, Json(json!({}))));
+    }
+    run_article_bulk_action(
+        &st.db,
+        pid,
+        &matched_ids,
+        ArticleBulkAction::UpdateCategory(cid),
+        false,
     )
-    .bind(cid)
-    .bind(id(&p))
-    .bind(&matched_ids)
-    .execute(&st.db)
     .await?;
-    Ok(Json(json!({})))
+    Ok((StatusCode::OK, Json(json!({}))))
 }
 async fn articles_bulk_delete(
     State(st): State<AppState>,
     u: CurrentUser,
     Path((account, slug)): Path<(i64, String)>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_account(&st.db, &u, account)
         .await?
         .require_admin()?;
     let p = portal(&st.db, account, &slug).await?;
-    let ids = article_ids(&body);
-    let matched_ids: Vec<i64> = if ids.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_scalar("SELECT id FROM articles WHERE portal_id=$1 AND id = ANY($2)")
-            .bind(id(&p))
-            .bind(&ids)
-            .fetch_all(&st.db)
-            .await?
-    };
+    let pid = id(&p);
+    let (select_all, matched_ids) = resolve_bulk_article_ids(&st.db, pid, &body).await?;
     if matched_ids.is_empty() {
         return Err(ApiError::bad("No articles found to process"));
     }
-    let mut tx = st.db.begin().await?;
-    sqlx::query(
-        "UPDATE articles SET associated_article_id=NULL WHERE portal_id=$1 AND associated_article_id = ANY($2)",
-    )
-    .bind(id(&p))
-    .bind(&matched_ids)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND id = ANY($2)")
-        .bind(id(&p))
-        .bind(&matched_ids)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(Json(json!({})))
+    if select_all {
+        let st_bg = st.clone();
+        tokio::spawn(async move {
+            let _ = run_article_bulk_action(
+                &st_bg.db,
+                pid,
+                &matched_ids,
+                ArticleBulkAction::Delete,
+                true,
+            )
+            .await;
+            st_bg.hub.to_account(
+                account,
+                "article.bulk_action_completed",
+                json!({ "account_id": account }),
+            );
+        });
+        return Ok((StatusCode::ACCEPTED, Json(json!({}))));
+    }
+    run_article_bulk_action(&st.db, pid, &matched_ids, ArticleBulkAction::Delete, false).await?;
+    Ok((StatusCode::OK, Json(json!({}))))
 }
 async fn articles_bulk_translate(
     State(st): State<AppState>,

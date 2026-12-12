@@ -340,6 +340,30 @@ pub(crate) struct ParsedMail {
     pub text_reply: String,
     pub html_full: Option<String>,
     pub attachments: Vec<ParsedAttachment>,
+    pub x_original_from: Option<String>,
+    pub x_original_sender: Option<String>,
+    pub x_forwarded_for: Option<String>,
+    pub is_auto_reply: bool,
+    pub is_bounced: bool,
+}
+
+/// Returns the topmost header value for `name` when a header appears multiple times (#17050).
+pub(crate) fn first_header_value(msg: &mail_parser::Message<'_>, name: &str) -> Option<String> {
+    msg.headers()
+        .iter()
+        .find(|h| h.name().as_str().eq_ignore_ascii_case(name))
+        .and_then(|h| match h.value() {
+            mail_parser::HeaderValue::Text(s) => Some(s.trim().to_string()),
+            mail_parser::HeaderValue::Address(addr) => addr
+                .first()
+                .and_then(|a| a.address().map(str::to_string)),
+            mail_parser::HeaderValue::TextList(list) => {
+                list.first().map(|s| s.trim().to_string())
+            }
+            mail_parser::HeaderValue::DateTime(dt) => Some(dt.to_rfc3339()),
+            _ => None,
+        })
+        .filter(|s| !s.is_empty())
 }
 
 /// Trim whitespace and angle brackets from one Message-ID token.
@@ -443,6 +467,14 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
             attachments.push(att);
         }
     }
+    let x_original_from = first_header_value(&msg, "X-Original-From");
+    let x_original_sender = first_header_value(&msg, "X-Original-Sender");
+    let x_forwarded_for = first_header_value(&msg, "X-Forwarded-For");
+    let is_auto_reply = first_header_value(&msg, "Auto-Submitted")
+        .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
+        || first_header_value(&msg, "X-Autoreply")
+            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    let is_bounced = first_header_value(&msg, "X-Failed-Recipients").is_some();
     Ok(ParsedMail {
         message_id,
         in_reply_to,
@@ -457,6 +489,11 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
         text_reply,
         html_full: msg.body_html(0).map(|b| b.into_owned()),
         attachments,
+        x_original_from,
+        x_original_sender,
+        x_forwarded_for,
+        is_auto_reply,
+        is_bounced,
     })
 }
 
@@ -503,18 +540,32 @@ pub(crate) async fn ingest_raw(
     )
     .await?;
 
+    let mut mail_headers = serde_json::Map::new();
+    if let Some(v) = &mail.x_original_from {
+        mail_headers.insert("x-original-from".into(), json!(v));
+    }
+    if let Some(v) = &mail.x_original_sender {
+        mail_headers.insert("x-original-sender".into(), json!(v));
+    }
+    if let Some(v) = &mail.x_forwarded_for {
+        mail_headers.insert("x-forwarded-for".into(), json!(v));
+    }
+    let mut email_obj = json!({
+        "subject": mail.subject,
+        "from": [sender],
+        "to": mail.to,
+        "cc": mail.cc,
+        "message_id": message_id,
+        "in_reply_to": mail.in_reply_to,
+        "date": mail.date,
+        "text_content": { "full": mail.text_full, "reply": mail.text_reply },
+        "html_content": { "full": mail.html_full },
+    });
+    if !mail_headers.is_empty() {
+        email_obj["headers"] = Value::Object(mail_headers);
+    }
     let content_attributes = json!({
-        "email": {
-            "subject": mail.subject,
-            "from": [sender],
-            "to": mail.to,
-            "cc": mail.cc,
-            "message_id": message_id,
-            "in_reply_to": mail.in_reply_to,
-            "date": mail.date,
-            "text_content": { "full": mail.text_full, "reply": mail.text_reply },
-            "html_content": { "full": mail.html_full },
-        },
+        "email": email_obj,
         // Internal carrier: insert_message moves this into messages.source_id.
         "__pulsar_source_id": message_id,
     });
@@ -703,6 +754,30 @@ mod tests {
         assert_eq!(parsed.attachments[0].filename, "doc.pdf");
         assert_eq!(parsed.attachments[0].content_type, "application/pdf");
         assert_eq!(parsed.attachments[0].data, b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn repeated_forwarding_and_autoreply_headers_take_topmost_copy() {
+        let raw = concat!(
+            "Message-ID: <fwd@x.com>\r\n",
+            "From: Relay <relay@example.com>\r\n",
+            "X-Forwarded-For: top@hop.example\r\n",
+            "X-Forwarded-For: older@hop.example\r\n",
+            "X-Original-From: alert@gcp.example\r\n",
+            "X-Original-From: alert@gcp.example\r\n",
+            "Auto-Submitted: auto-replied\r\n",
+            "Auto-Submitted: auto-replied\r\n",
+            "X-Autoreply: yes\r\n",
+            "X-Autoreply: yes\r\n",
+            "X-Failed-Recipients: bounced@example.com\r\n",
+            "X-Failed-Recipients: second@example.com\r\n",
+            "Subject: Fwd\r\n\r\nBody\r\n"
+        );
+        let parsed = parse_mail(raw.as_bytes()).unwrap();
+        assert_eq!(parsed.x_forwarded_for.as_deref(), Some("top@hop.example"));
+        assert_eq!(parsed.x_original_from.as_deref(), Some("alert@gcp.example"));
+        assert!(parsed.is_auto_reply);
+        assert!(parsed.is_bounced);
     }
 
     #[test]

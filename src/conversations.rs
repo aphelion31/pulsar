@@ -2924,6 +2924,7 @@ async fn messages_retry(
 async fn translate_one_message(
     db: &PgPool,
     account_id: i64,
+    conv_id: i64,
     msg_id: i64,
     content: &str,
     content_attrs: &Value,
@@ -2936,6 +2937,44 @@ async fn translate_one_message(
         .filter(|s| !s.is_empty())
     {
         return Ok(existing.to_string());
+    }
+    let acct_settings: Value =
+        sqlx::query_scalar("SELECT COALESCE(settings, '{}'::jsonb) FROM accounts WHERE id = $1")
+            .bind(account_id as i32)
+            .fetch_optional(db)
+            .await?
+            .unwrap_or_else(|| json!({}));
+    let provider = acct_settings
+        .get("translation_provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let use_captain = provider == Some("captain")
+        || (acct_settings.get("auto_translate").and_then(Value::as_bool) == Some(true)
+            && provider != Some("google_translate"));
+    if use_captain
+        && let Some(translated) = crate::captain::captain_translate_message(
+            db,
+            account_id,
+            conv_id,
+            msg_id,
+            content,
+            target_language,
+        )
+        .await?
+    {
+        sqlx::query(
+            "UPDATE messages
+             SET content_attributes = (COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('translation_provider', 'captain', 'translations', COALESCE(content_attributes::jsonb->'translations', '{}'::jsonb) || jsonb_build_object($2::text, $3::text)))::json,
+                 updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(msg_id)
+        .bind(target_language)
+        .bind(&translated)
+        .execute(db)
+        .await?;
+        return Ok(translated);
     }
     let settings: Option<Value> = sqlx::query_scalar(
         "SELECT COALESCE(settings, '{}'::jsonb) FROM integrations_hooks
@@ -3013,7 +3052,7 @@ async fn messages_translate(
         .unwrap_or("en");
     let attrs = m.content_attributes.clone().unwrap_or(json!({}));
     let text = m.content.as_deref().unwrap_or("");
-    let content = translate_one_message(&st.db, account_id, m.id, text, &attrs, target).await?;
+    let content = translate_one_message(&st.db, account_id, c.id, m.id, text, &attrs, target).await?;
     Ok(Json(json!({ "content": content })))
 }
 
@@ -3085,7 +3124,7 @@ async fn messages_auto_translate(
         let m = load_msg(&st.db, &c, mid).await?;
         let attrs = m.content_attributes.clone().unwrap_or(json!({}));
         let text = m.content.as_deref().unwrap_or("");
-        let tr = translate_one_message(&st.db, account_id, m.id, text, &attrs, target).await?;
+        let tr = translate_one_message(&st.db, account_id, c.id, m.id, text, &attrs, target).await?;
         out.insert(mid.to_string(), json!(tr));
     }
     Ok((StatusCode::ACCEPTED, Json(json!({ "translations": out }))))
