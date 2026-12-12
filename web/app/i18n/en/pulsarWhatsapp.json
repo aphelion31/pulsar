@@ -1,0 +1,27 @@
+{
+  "PULSAR_WHATSAPP": {
+    "WINDOW_OPEN": "Reply window closes in {time}",
+    "WINDOW_CLOSING": "Reply window closes in {time}. After that, only approved templates can be sent.",
+    "WINDOW_CLOSED": "The 24-hour reply window is closed. Send an approved template to reopen the conversation.",
+    "WINDOW_NEVER": "The customer hasn't written yet. Start the conversation with an approved template.",
+    "HOURS_MINUTES": "{h} h {m} min",
+    "MINUTES": "{m} min",
+    "SEND_TEMPLATE": "Send template",
+    "TEMPLATE_TITLE": "Send a WhatsApp template",
+    "TEMPLATE_SELECT": "Choose a template",
+    "TEMPLATE_NONE": "No approved templates. Sync them from the inbox settings.",
+    "TEMPLATE_VARIABLE": "Variable {n}",
+    "TEMPLATE_MEDIA_UNSUPPORTED": "Templates with an image, video or document header can't be sent from here yet.",
+    "TEMPLATE_PREVIEW": "Preview",
+    "CANCEL": "Cancel",
+    "SEND": "Send",
+    "OPTIONS_ADD": "Add reply options",
+    "OPTIONS_TITLE": "Reply options",
+    "OPTIONS_HINT": "Up to 3 options are sent as buttons; 4 to 10 as a list.",
+    "OPTIONS_PLACEHOLDER": "Option {n}",
+    "OPTIONS_ADD_ROW": "Add option",
+    "OPTIONS_LIST_LABEL": "List button text",
+    "OPTIONS_LIST_LABEL_DEFAULT": "See options",
+    "REACT": "React"
+  }
+}
