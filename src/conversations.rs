@@ -394,7 +394,9 @@ fn build_conv_value(
     unread: i64,
     last_any: Value,
     last_non_activity: Value,
+    window: Option<Option<NaiveDateTime>>,
 ) -> Value {
+    let (can_reply, window_ends_at) = reply_window(window, chrono::Utc::now().naive_utc());
     let mut meta = json!({
         "sender": sender,
         "channel": channel,
@@ -421,7 +423,7 @@ fn build_conv_value(
         "additional_attributes": c.additional_attributes.clone().unwrap_or(json!({})),
         "custom_attributes": c.custom_attributes.clone().unwrap_or(json!({})),
         "agent_last_seen_at": ts(c.agent_last_seen_at), "assignee_last_seen_at": ts(c.assignee_last_seen_at),
-        "contact_last_seen_at": ts(c.contact_last_seen_at), "can_reply": true, "anonymous_caller": false,
+        "contact_last_seen_at": ts(c.contact_last_seen_at), "can_reply": can_reply, "messaging_window_ends_at": window_ends_at, "anonymous_caller": false,
         "contact_inbox": { "source_id": sid },
         "labels": c.labels(), "muted": muted, "snoozed_until": c.snoozed_until,
         "status": name_of(&STATUSES, c.status), "created_at": c.created_at.and_utc().timestamp(),
@@ -640,6 +642,47 @@ pub(crate) async fn msg_json(db: &PgPool, m: &Msg, c: &Conv) -> Value {
 }
 
 /// conversations/partials/_conversation.json.jbuilder + EventDataPresenter#push_data.
+/// How long Meta lets a business reply freely after the customer's last message.
+pub(crate) const MESSAGING_WINDOW_HOURS: i64 = 24;
+
+/// Chatwoot `can_reply?`: `None` means the channel has no reply window; `Some(None)` means a
+/// windowed conversation where the customer never wrote. Returns (can_reply, window end as epoch).
+fn reply_window(window: Option<Option<NaiveDateTime>>, now: NaiveDateTime) -> (bool, Option<i64>) {
+    match window {
+        None => (true, None),
+        Some(None) => (false, None),
+        Some(Some(last_incoming)) => {
+            let ends = last_incoming + chrono::Duration::hours(MESSAGING_WINDOW_HOURS);
+            (ends > now, Some(ends.and_utc().timestamp()))
+        }
+    }
+}
+
+/// Last incoming message time for each conversation whose channel has a 24-hour reply window
+/// (WhatsApp, Facebook, Instagram, Twilio WhatsApp). Conversations on other channels are absent.
+async fn load_messaging_windows(
+    db: &PgPool,
+    conv_ids: &[i64],
+) -> HashMap<i64, Option<NaiveDateTime>> {
+    sqlx::query_as::<_, (i64, Option<NaiveDateTime>)>(
+        "SELECT c.id::bigint,
+                (SELECT max(m.created_at) FROM messages m
+                  WHERE m.conversation_id = c.id AND m.account_id = c.account_id AND m.message_type = 0)
+         FROM conversations c
+         JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id
+         LEFT JOIN channel_twilio_sms tw ON i.channel_type = 'Channel::TwilioSms' AND tw.id = i.channel_id
+         WHERE c.id = ANY($1)
+           AND (i.channel_type IN ('Channel::Whatsapp', 'Channel::FacebookPage', 'Channel::Instagram')
+                OR (i.channel_type = 'Channel::TwilioSms' AND tw.medium = 1))",
+    )
+    .bind(conv_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .collect()
+}
+
 pub(crate) async fn conv_json(db: &PgPool, c: &Conv) -> Value {
     convs_json_batch(db, c.account_id, std::slice::from_ref(c))
         .await
@@ -712,6 +755,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
     team_ids.dedup();
 
     let summaries = load_message_summaries(db, &conv_ids).await;
+    let windows = load_messaging_windows(db, &conv_ids).await;
     let mut summaries_map: HashMap<i64, (Option<i64>, Option<i64>, i64)> =
         HashMap::with_capacity(summaries.len());
     let mut msg_ids: Vec<i64> = Vec::with_capacity(summaries.len() * 2);
@@ -915,6 +959,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
                 unread,
                 last_any,
                 last_non,
+                windows.get(&c.id).copied(),
             )
         })
         .collect()
@@ -989,9 +1034,10 @@ pub(crate) async fn within_messaging_window(db: &PgPool, conv_id: i64) -> bool {
         return true;
     }
     sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = $1 AND message_type = 0 AND created_at > now() - interval '24 hours')",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = $1 AND message_type = 0 AND created_at > now() - make_interval(hours => $2))",
     )
     .bind(conv_id as i32)
+    .bind(MESSAGING_WINDOW_HOURS as i32)
     .fetch_one(db)
     .await
     .unwrap_or(true)
@@ -2079,6 +2125,9 @@ async fn toggle_typing(
         "is_private": b["is_private"].as_bool().unwrap_or(false),
     });
     emit(&st, &c, event, data).await;
+    if event == "conversation.typing_on" && !b["is_private"].as_bool().unwrap_or(false) {
+        tokio::spawn(crate::channels::whatsapp::send_typing(st.clone(), account_id, c.id));
+    }
     Ok(Json(json!({})))
 }
 
@@ -2646,6 +2695,35 @@ async fn messages_create_any(
     messages_create(State(st), user, Path((account_id, id)), Json(b)).await
 }
 
+/// Refuses a free-form reply once the customer's 24-hour window has closed; Meta would reject it
+/// anyway (error 131047). Template messages are the only way to reopen the conversation.
+pub(crate) async fn ensure_reply_window(db: &PgPool, conv_id: i64) -> Result<(), ApiError> {
+    if within_messaging_window(db, conv_id).await {
+        return Ok(());
+    }
+    Err(ApiError(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "The 24-hour reply window has closed. Send an approved template message to reopen the conversation.".into(),
+    ))
+}
+
+/// WhatsApp interactive messages take at most 10 options (3 as buttons, otherwise a list).
+const MAX_SELECT_ITEMS: usize = 10;
+
+fn validate_select_items(attrs: &Value) -> Result<(), ApiError> {
+    let items = attrs["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if items.is_empty() || items.len() > MAX_SELECT_ITEMS {
+        return Err(ApiError::bad("content_attributes.items needs between 1 and 10 options"));
+    }
+    if items
+        .iter()
+        .any(|i| i["title"].as_str().is_none_or(|t| t.trim().is_empty()))
+    {
+        return Err(ApiError::bad("Every option needs a title"));
+    }
+    Ok(())
+}
+
 fn parse_message_type(v: Option<&Value>) -> Result<i32, ApiError> {
     match v {
         None | Some(Value::Null) => Ok(1),
@@ -2717,9 +2795,25 @@ async fn messages_create(
     // Client-sent carrier keys are dropped first, so only the top-level source_id is honored.
     if let Some(o) = attrs.as_object_mut() {
         o.remove(SOURCE_ID_KEY);
+        o.remove(EXTRA_ADDITIONAL_ATTRS_KEY);
     }
     if let Some(sid) = b["source_id"].as_str().filter(|s| !s.is_empty()) {
         attrs[SOURCE_ID_KEY] = json!(sid);
+    }
+    let private = b["private"].as_bool().unwrap_or(false);
+    // Chatwoot keeps `template_params` in additional_attributes; the WhatsApp sender reads it there.
+    let template = b.get("template_params").filter(|v| v.is_object()).cloned();
+    if let Some(tp) = &template {
+        if tp["name"].as_str().is_none_or(str::is_empty) {
+            return Err(ApiError::bad("template_params.name is required"));
+        }
+        attrs[EXTRA_ADDITIONAL_ATTRS_KEY] = json!({ "template_params": tp });
+    }
+    if Some(content_type) == idx(&CONTENT_TYPES, "input_select") {
+        validate_select_items(&attrs)?;
+    }
+    if message_type == 1 && !private && template.is_none() {
+        ensure_reply_window(&st.db, c.id).await?;
     }
     let sender = if message_type == 0 {
         c.contact_id.map(|id| ("Contact", id))
@@ -2732,7 +2826,7 @@ async fn messages_create(
         sender,
         content,
         message_type,
-        b["private"].as_bool().unwrap_or(false),
+        private,
         content_type,
         attrs,
         b["echo_id"].as_str(),
@@ -3949,5 +4043,41 @@ mod google_translate_guard_tests {
             &json!({ "auto_translate": false, "translation_provider": "captain" }),
             &json!({})
         ));
+    }
+}
+
+#[cfg(test)]
+mod reply_window_tests {
+    use super::*;
+
+    fn at(h: i64) -> NaiveDateTime {
+        chrono::DateTime::from_timestamp(1_800_000_000 + h * 3600, 0).unwrap().naive_utc()
+    }
+
+    #[test]
+    fn channels_without_window_can_always_reply() {
+        assert_eq!(reply_window(None, at(0)), (true, None));
+    }
+
+    #[test]
+    fn window_is_open_for_24_hours_after_the_last_customer_message() {
+        let (open, ends) = reply_window(Some(Some(at(0))), at(23));
+        assert!(open);
+        assert_eq!(ends, Some(at(24).and_utc().timestamp()));
+        assert!(!reply_window(Some(Some(at(0))), at(25)).0);
+    }
+
+    #[test]
+    fn customer_never_wrote_means_template_only() {
+        assert_eq!(reply_window(Some(None), at(0)), (false, None));
+    }
+
+    #[test]
+    fn select_items_are_validated() {
+        assert!(validate_select_items(&json!({"items": [{"title": "Sí"}]})).is_ok());
+        assert!(validate_select_items(&json!({"items": []})).is_err());
+        assert!(validate_select_items(&json!({"items": [{"value": "x"}]})).is_err());
+        let many: Vec<Value> = (0..11).map(|n| json!({"title": n.to_string()})).collect();
+        assert!(validate_select_items(&json!({"items": many})).is_err());
     }
 }
