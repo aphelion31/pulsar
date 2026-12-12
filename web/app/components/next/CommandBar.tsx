@@ -1,4 +1,4 @@
-// Command Bar (mirrors Chatwoot @chatwoot/ninja-keys CMD+K menu).
+// Command Bar (CMD+K quick navigation & conversation actions).
 import {
   BarChart3,
   BookOpen,

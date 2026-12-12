@@ -1348,6 +1348,39 @@ async fn inbox_update(
                     .execute(&mut *tx)
                     .await?;
                 }
+                "Channel::Whatsapp" => {
+                    if let Some(patch_cfg) = ch.get("provider_config").and_then(Value::as_object) {
+                        let existing: Option<Value> = sqlx::query_scalar(
+                            "SELECT provider_config FROM channel_whatsapp WHERE id::bigint = $1 AND account_id::bigint = $2",
+                        )
+                        .bind(channel_id)
+                        .bind(account_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if let Some(mut cfg) = existing
+                            && let Some(obj) = cfg.as_object_mut()
+                        {
+                            let creds_changed = ["api_key", "business_account_id"]
+                                .iter()
+                                .any(|k| patch_cfg.get(*k).is_some_and(|v| obj.get(*k) != Some(v)));
+                            for (k, v) in patch_cfg {
+                                obj.insert(k.clone(), v.clone());
+                            }
+                            if creds_changed {
+                                obj.remove("messaging_account_id");
+                            }
+                            sqlx::query(
+                                "UPDATE channel_whatsapp SET provider_config = $3, updated_at = now()
+                                 WHERE id::bigint = $1 AND account_id::bigint = $2",
+                            )
+                            .bind(channel_id)
+                            .bind(account_id)
+                            .bind(&cfg)
+                            .execute(&mut *tx)
+                            .await?;
+                        }
+                    }
+                }
                 _ => {}
             }
         }

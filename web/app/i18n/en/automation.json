@@ -162,7 +162,13 @@
       "TEAM_DROPDOWN_PLACEHOLDER": "Select teams",
       "EMAIL_INPUT_PLACEHOLDER": "Enter email",
       "URL_INPUT_PLACEHOLDER": "Enter URL",
-      "INSERT_CONTACT_EMAIL": "Use contact's email"
+      "INSERT_CONTACT_EMAIL": "Use contact's email",
+      "WHATSAPP_TEMPLATE_INBOX_LABEL": "WhatsApp Inbox",
+      "WHATSAPP_TEMPLATE_INBOX_PLACEHOLDER": "Select an inbox",
+      "WHATSAPP_TEMPLATE_LABEL": "Template",
+      "WHATSAPP_TEMPLATE_PLACEHOLDER": "Select a template",
+      "WHATSAPP_TEMPLATE_HEADER_LABEL": "Header media URL",
+      "WHATSAPP_TEMPLATE_BODY_PLACEHOLDER": "Enter value or {{contact.name}}"
     },
     "TOGGLE": {
       "ACTIVATION_TITLE": "Activate Automation Rule",
@@ -190,7 +196,8 @@
       "VALUE_MUST_BE_BETWEEN_1_AND_998": "Value must be between 1 and 998",
       "ACTION_PARAMETERS_REQUIRED": "Action parameters are required",
       "ATLEAST_ONE_CONDITION_REQUIRED": "At least one condition is required",
-      "ATLEAST_ONE_ACTION_REQUIRED": "At least one action is required"
+      "ATLEAST_ONE_ACTION_REQUIRED": "At least one action is required",
+      "WHATSAPP_TEMPLATE_REQUIRED": "Select an inbox and a template, and fill in every template value"
     },
     "NONE_OPTION": "None",
     "LAST_RESPONDING_AGENT": "Last Responding Agent",
@@ -221,7 +228,8 @@
       "CHANGE_PRIORITY": "Change Priority",
       "ADD_SLA": "Add SLA",
       "OPEN_CONVERSATION": "Open conversation",
-      "PENDING_CONVERSATION": "Mark conversation as pending"
+      "PENDING_CONVERSATION": "Mark conversation as pending",
+      "SEND_WHATSAPP_TEMPLATE": "Send a WhatsApp Template"
     },
     "MESSAGE_TYPES": {
       "INCOMING": "Incoming Message",

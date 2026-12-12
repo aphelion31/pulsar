@@ -648,7 +648,12 @@
         "DELETE_CONFIRM_DESCRIPTION": "This will permanently delete the selected article. This action cannot be undone. | This will permanently delete {count} selected articles. This action cannot be undone.",
         "DELETE_CONFIRM": "Delete",
         "DELETE_SUCCESS": "Articles deleted successfully",
-        "DELETE_ERROR": "Failed to delete articles"
+        "DELETE_ERROR": "Failed to delete articles",
+        "SELECT_ALL_PROMPT": "All {pageCount} articles on this page are selected.",
+        "SELECT_ALL_ACTION": "Select all {totalCount} matching articles",
+        "ALL_SELECTED": "All {totalCount} matching articles are selected.",
+        "CLEAR_SELECTION": "Clear selection",
+        "QUEUED": "Bulk update started for {totalCount} matching articles. Refreshing shortly."
       }
     },
     "CATEGORY_PAGE": {

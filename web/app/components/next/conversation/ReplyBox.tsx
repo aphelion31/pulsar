@@ -262,7 +262,12 @@ export function ReplyBox({
         if (!text.trim()) throw new Error("Type a draft first to rewrite");
         const res = await api<{ message: string }>(`${acct(accountId)}/captain/tasks/rewrite`, {
           method: "POST",
-          json: { content: text, operation: "improve" },
+          json: {
+            content: text,
+            operation: "improve",
+            conversation_display_id: conversationDisplayId,
+            private_note: note,
+          },
         });
         if (res.message) setText(res.message);
       } else if (kind === "reply_suggestion") {

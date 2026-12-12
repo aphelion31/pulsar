@@ -10,6 +10,12 @@ use sqlx::{PgPool, Row};
 
 use crate::{common::AppState, events::Event};
 
+fn allow_private_safe_fetch() -> bool {
+    std::env::var("SAFE_FETCH_ALLOW_PRIVATE_NETWORK")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
 pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
@@ -30,12 +36,25 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
             if let Some(v4) = ip.to_ipv4_mapped() {
                 return public_ip(v4.into());
             }
-            (ip.segments()[0] & 0xe000) == 0x2000
+            let s = ip.segments();
+            // Block NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), Teredo (2001::/32),
+            // benchmarking/ORCHIDv2 (2001:2::/48, 2001:10::/28, 2001:20::/28), docs (2001:db8::/32), 6to4 (2002::/16).
+            let reserved_range = (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x2001 && s[1] == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0010)
+                || (s[0] == 0x2001 && (s[1] & 0xfff0) == 0x0020)
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || s[0] == 0x2002;
+            (s[0] & 0xe000) == 0x2000
+                && !reserved_range
                 && !(ip.is_loopback()
                     || ip.is_unspecified()
                     || ip.is_multicast()
-                    || (ip.segments()[0] & 0xfe00) == 0xfc00
-                    || (ip.segments()[0] & 0xffc0) == 0xfe80)
+                    || (s[0] & 0xfe00) == 0xfc00
+                    || (s[0] & 0xffc0) == 0xfe80)
         }
     }
 }
@@ -56,21 +75,24 @@ pub(crate) async fn validated_client(raw_url: &str, timeout_secs: u64) -> anyhow
         .ok_or_else(|| anyhow::anyhow!("missing port"))?;
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
     anyhow::ensure!(!addresses.is_empty(), "host has no addresses");
-    if std::env::var("PULSAR_WEBHOOK_ALLOW_PRIVATE").as_deref() != Ok("1")
-        && std::env::var("WEB_PUSH_ALLOW_PRIVATE").as_deref() != Ok("1")
-    {
+    let allow_private = std::env::var("PULSAR_WEBHOOK_ALLOW_PRIVATE").as_deref() == Ok("1")
+        || std::env::var("WEB_PUSH_ALLOW_PRIVATE").as_deref() == Ok("1")
+        || allow_private_safe_fetch();
+    if !allow_private {
         anyhow::ensure!(
             addresses.iter().all(|a| public_ip(a.ip())),
             "private webhook address refused"
         );
     }
-    // Pin validated DNS results, disable redirects and proxies to prevent DNS rebinding and redirect SSRF.
-    let client = reqwest::Client::builder()
-        .no_proxy()
+    // Connect directly by default (matching ssrf_filter 1.6.0 #16929); opt-in proxy only via SAFE_FETCH_ALLOW_PRIVATE_NETWORK=true.
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()?;
+        .timeout(Duration::from_secs(timeout_secs));
+    if !allow_private_safe_fetch() {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build()?;
     Ok((url, client))
 }
 
@@ -317,9 +339,14 @@ mod tests {
             "::1",
             "::ffff:127.0.0.1",
             "fc00::1",
+            "2001:db8::1",
+            "64:ff9b::1.2.3.4",
+            "2002:c000:0201::1",
+            "2001::1",
         ] {
             assert!(!public_ip(ip.parse().unwrap()), "{ip}");
         }
         assert!(public_ip("1.1.1.1".parse().unwrap()));
+        assert!(public_ip("2606:4700:4700::1111".parse().unwrap()));
     }
 }

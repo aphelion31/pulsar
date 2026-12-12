@@ -526,13 +526,14 @@ async fn wa_call_initiate(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "https://graph.facebook.com".into());
         let url = format!("{}/{}/calls", base.trim_end_matches('/'), phone_id);
-        let bytes = serde_json::to_vec(&json!({
+        let mut call_payload = json!({
             "messaging_product": "whatsapp",
             "to": contact_phone.trim_start_matches('+'),
             "action": "connect",
             "session": { "sdp_type": "offer", "sdp": sdp },
-        }))
-        .unwrap_or_default();
+        });
+        crate::channels::whatsapp::insert_messaging_account_id(&mut call_payload, &cfg);
+        let bytes = serde_json::to_vec(&call_payload).unwrap_or_default();
         if let Ok(client) = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()

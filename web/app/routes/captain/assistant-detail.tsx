@@ -1,8 +1,10 @@
 import { ArrowLeft, Plus, Send, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useOutletContext, useParams } from "react-router";
+import { MetricHint } from "~/components/next/captain/MetricHint";
 import { Button } from "~/components/ui";
 import { acct, api } from "~/lib/api";
+import { t } from "~/lib/i18n";
 import type { ShellCtx } from "../shell";
 import { CaptainNav } from "./nav";
 
@@ -44,6 +46,7 @@ export default function CaptainAssistantDetailRoute() {
   const [allInboxes, setAllInboxes] = useState<InboxItem[]>([]);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [featureDocumentAutoSync, setFeatureDocumentAutoSync] = useState(true);
   const [chatHistory, setChatHistory] = useState<{ role: "user" | "assistant"; content: string }[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
@@ -66,6 +69,7 @@ export default function CaptainAssistantDetailRoute() {
       setAssistant(a);
       setName(a.name);
       setDescription(a.description || "");
+      setFeatureDocumentAutoSync(a.config?.feature_document_auto_sync !== false);
       setStats(ov);
       setScenarios(sc.payload ?? []);
       setConnectedInboxes(ci.payload ?? []);
@@ -87,7 +91,13 @@ export default function CaptainAssistantDetailRoute() {
     try {
       const updated = await api<AssistantDetail>(`${acct(accountId)}/captain/assistants/${assistantId}`, {
         method: "PATCH",
-        json: { assistant: { name: name.trim(), description: description.trim() || null } },
+        json: {
+          assistant: {
+            name: name.trim(),
+            description: description.trim() || null,
+            config: { feature_document_auto_sync: featureDocumentAutoSync },
+          },
+        },
       });
       setAssistant(updated);
     } catch (err) {
@@ -197,13 +207,36 @@ export default function CaptainAssistantDetailRoute() {
             {stats && (
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 {[
-                  { label: "Conversations", val: stats.total_conversations },
-                  { label: "Resolved", val: stats.resolved_conversations },
-                  { label: "Resolution Rate", val: `${stats.resolution_rate.toFixed(1)}%` },
-                  { label: "FAQs / Docs", val: `${stats.faq_count} / ${stats.documents_count}` },
+                  {
+                    label: "Conversations",
+                    val: stats.total_conversations,
+                    desc: "Total conversations handled by this assistant in the selected range.",
+                    note: "Counts distinct conversations with at least one Captain session during the period.",
+                  },
+                  {
+                    label: "Resolved",
+                    val: stats.resolved_conversations,
+                    desc: "Conversations marked resolved without human handoff.",
+                    note: "Divides resolved Captain conversations against total handled conversations in the window.",
+                  },
+                  {
+                    label: "Resolution Rate",
+                    val: `${stats.resolution_rate.toFixed(1)}%`,
+                    desc: "Share of handled conversations resolved by Captain. Higher is better.",
+                    note: "Resolved conversations divided by total conversations handled in the selected period.",
+                  },
+                  {
+                    label: "FAQs / Docs",
+                    val: `${stats.faq_count} / ${stats.documents_count}`,
+                    desc: "Knowledge base responses and synced documents available to this assistant.",
+                    note: "Includes approved and pending FAQs alongside uploaded or crawled documents.",
+                  },
                 ].map((card) => (
                   <div key={card.label} className="rounded-xl border border-line bg-surface p-4">
-                    <div className="text-xs text-ink-3">{card.label}</div>
+                    <div className="flex items-center gap-1.5 text-xs text-ink-3">
+                      <span>{card.label}</span>
+                      <MetricHint label={card.label} description={card.desc} note={card.note} />
+                    </div>
                     <div className="mt-1 font-mono text-2xl font-semibold text-ink">{card.val}</div>
                   </div>
                 ))}
@@ -217,6 +250,14 @@ export default function CaptainAssistantDetailRoute() {
               <label className="flex flex-col gap-1 text-sm font-medium text-ink">
                 Description
                 <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} className="rounded-lg border border-line bg-bg p-3 text-sm" />
+              </label>
+              <label className="flex items-center gap-2 text-sm text-ink">
+                <input
+                  type="checkbox"
+                  checked={featureDocumentAutoSync}
+                  onChange={(e) => setFeatureDocumentAutoSync(e.target.checked)}
+                />
+                <span>{t("CAPTAIN.ASSISTANTS.FORM.FEATURES.ALLOW_DOCUMENT_AUTO_SYNC")}</span>
               </label>
               <div className="flex justify-end">
                 <Button type="submit">Save Settings</Button>

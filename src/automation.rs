@@ -316,7 +316,9 @@ async fn rules_create(
             "Delayed automations are not enabled for this account.",
         ));
     }
-    let id:i64=sqlx::query_scalar("INSERT INTO automation_rules(account_id,name,description,event_name,conditions,actions,active,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()) RETURNING id").bind(a).bind(string(&v,"name")?).bind(v["description"].as_str()).bind(string(&v,"event_name")?).bind(array(&v,"conditions")?).bind(array(&v,"actions")?).bind(v["active"].as_bool().unwrap_or(true)).fetch_one(&st.db).await?;
+    let acts = array(&v, "actions")?;
+    validate_automation_actions(&st.db, a, &acts).await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO automation_rules(account_id,name,description,event_name,conditions,actions,active,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()) RETURNING id").bind(a).bind(string(&v,"name")?).bind(v["description"].as_str()).bind(string(&v,"event_name")?).bind(array(&v,"conditions")?).bind(acts).bind(v["active"].as_bool().unwrap_or(true)).fetch_one(&st.db).await?;
     Ok(Json(rule(&st.db, a, id).await?))
 }
 async fn rules_update(
@@ -352,6 +354,7 @@ async fn rules_update(
     } else {
         old["actions"].clone()
     };
+    validate_automation_actions(&st.db, a, &acts).await?;
     sqlx::query("UPDATE automation_rules SET name=$3,description=$4,event_name=$5,conditions=$6,actions=$7,active=$8,updated_at=now() WHERE account_id=$1 AND id=$2").bind(a).bind(id).bind(name).bind(v.get("description").unwrap_or(&old["description"]).as_str()).bind(event).bind(conditions).bind(acts).bind(v.get("active").unwrap_or(&old["active"]).as_bool().unwrap_or(true)).execute(&st.db).await?;
     Ok(Json(json!({"payload":rule(&st.db,a,id).await?})))
 }
@@ -565,4 +568,185 @@ async fn macros_execute(
         crate::conversations::emit_conv(&st, conv.id, "conversation.updated").await?;
     }
     Ok(Json(json!({})))
+}
+
+fn whatsapp_template_err() -> ApiError {
+    ApiError::bad("WhatsApp template actions need a WhatsApp inbox, a template and its message.")
+}
+
+fn whatsapp_variables(component: Option<&Value>) -> Vec<String> {
+    let Some(text) = component.and_then(|c| c.get("text")).and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let key = after[..end].trim();
+        if !key.is_empty() && !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+        rest = &after[end + 2..];
+    }
+    keys
+}
+
+fn whatsapp_values_present(values: Option<&Value>, keys: &[String]) -> bool {
+    if keys.is_empty() {
+        return true;
+    }
+    let Some(map) = values.and_then(Value::as_object) else {
+        return false;
+    };
+    keys.iter().all(|k| {
+        map.get(k)
+            .and_then(|v| match v {
+                Value::String(s) => (!s.trim().is_empty()).then_some(()),
+                Value::Number(_) => Some(()),
+                _ => None,
+            })
+            .is_some()
+    })
+}
+
+pub(crate) fn whatsapp_template_values_filled(
+    components: &[Value],
+    processed_params: &Value,
+) -> bool {
+    let body = components
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("BODY"));
+    let header = components
+        .iter()
+        .find(|c| c.get("type").and_then(Value::as_str) == Some("HEADER"));
+    let header_format = header
+        .and_then(|c| c.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let header_keys = if matches!(header_format, "IMAGE" | "VIDEO" | "DOCUMENT") {
+        vec!["media_url".to_string(), "media_type".to_string()]
+    } else {
+        whatsapp_variables(header)
+    };
+    whatsapp_values_present(processed_params.get("body"), &whatsapp_variables(body))
+        && whatsapp_values_present(processed_params.get("header"), &header_keys)
+}
+
+async fn validate_automation_actions(
+    db: &sqlx::PgPool,
+    account_id: i64,
+    actions: &Value,
+) -> Result<(), ApiError> {
+    let Some(list) = actions.as_array() else {
+        return Ok(());
+    };
+    for action in list {
+        if action.get("action_name").and_then(Value::as_str) != Some("send_whatsapp_template") {
+            continue;
+        }
+        let Some(params) = action
+            .get("action_params")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(Value::as_object)
+        else {
+            return Err(whatsapp_template_err());
+        };
+        let content_ok = params
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let Some(inbox_id) = params.get("inbox_id").and_then(Value::as_i64) else {
+            return Err(whatsapp_template_err());
+        };
+        let Some(tp) = params.get("template_params").and_then(Value::as_object) else {
+            return Err(whatsapp_template_err());
+        };
+        if !content_ok {
+            return Err(whatsapp_template_err());
+        }
+        let tp_name = tp.get("name").and_then(Value::as_str).unwrap_or("");
+        let tp_lang = tp.get("language").and_then(Value::as_str).unwrap_or("");
+        let processed_params = match tp.get("processed_params") {
+            None => Value::Object(serde_json::Map::new()),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => return Err(whatsapp_template_err()),
+        };
+
+        let templates: Option<Value> = sqlx::query_scalar(
+            "SELECT w.message_templates
+             FROM inboxes i
+             JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id
+             WHERE i.id = $1 AND i.account_id = $2 AND i.channel_type = 'Channel::Whatsapp'",
+        )
+        .bind(inbox_id)
+        .bind(account_id)
+        .fetch_optional(db)
+        .await?
+        .flatten();
+
+        let Some(templates_arr) = templates.as_ref().and_then(Value::as_array) else {
+            return Err(whatsapp_template_err());
+        };
+        let approved = templates_arr.iter().find(|cand| {
+            cand.get("name").and_then(Value::as_str) == Some(tp_name)
+                && cand
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("approved"))
+                && cand
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tp_lang))
+        });
+        let Some(approved) = approved else {
+            return Err(whatsapp_template_err());
+        };
+        let components = approved
+            .get("components")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if !whatsapp_template_values_filled(components, &processed_params) {
+            return Err(whatsapp_template_err());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whatsapp_template_validation_checks_body_and_media_header() {
+        let components = vec![
+            json!({ "type": "HEADER", "format": "IMAGE" }),
+            json!({ "type": "BODY", "text": "Hi {{ 1 }}, order {{2}} is ready." }),
+        ];
+        assert!(whatsapp_template_values_filled(
+            &components,
+            &json!({
+                "header": { "media_url": "https://example.com/a.png", "media_type": "image" },
+                "body": { "1": "Priya", "2": "ORD-9" }
+            })
+        ));
+        assert!(!whatsapp_template_values_filled(
+            &components,
+            &json!({
+                "header": { "media_url": "https://example.com/a.png" },
+                "body": { "1": "Priya", "2": "ORD-9" }
+            })
+        ));
+        assert!(!whatsapp_template_values_filled(
+            &components,
+            &json!({
+                "header": { "media_url": "https://example.com/a.png", "media_type": "image" },
+                "body": { "1": "Priya", "2": "   " }
+            })
+        ));
+    }
 }

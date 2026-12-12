@@ -946,6 +946,13 @@ pub async fn sign_in(
             "Too many login attempts. Please try again later.".into(),
         ));
     }
+    // Reject non-string email params (array, object, null) with 401 before header fallback (#17025).
+    if query_email.is_none() && body.get("email").is_some_and(|v| !v.is_string()) {
+        if let Some(tkey) = throttle_email.as_deref() {
+            check_login_failures(&db, tkey, true).await;
+        }
+        return Err(bad());
+    }
     if email.is_empty() || password.is_empty() {
         if let Some(tkey) = throttle_email.as_deref() {
             check_login_failures(&db, tkey, true).await;
@@ -2002,5 +2009,8 @@ mod tests {
             normalized_auth_email(None, Some(&json!("")), Some("hdr@example.com"), false),
             None
         );
+        assert!(json!(["a@b.com"]).as_str().is_none());
+        assert!(json!({"a": 1}).as_str().is_none());
+        assert!(Value::Null.as_str().is_none());
     }
 }
