@@ -14,7 +14,7 @@ const SHOT = process.env.SHOT || 'e2e.png';
   await p.goto(BASE + '/app/login');
   await p.getByLabel('Email').fill('admin@example.com');
   await p.getByLabel('Password').fill(process.env.PASSWORD || 'Password123!');
-  await p.getByRole('button', { name: 'Sign in' }).click();
+  await p.locator('form button[type=submit]').last().click();
   await p.waitForURL(/\/app\/accounts\/\d+\/conversations/, { timeout: 15000 });
 
   await p.goto(BASE + '/app/accounts/1/conversations/1');
@@ -22,7 +22,7 @@ const SHOT = process.env.SHOT || 'e2e.png';
   await p.getByRole('textbox', { name: 'Reply' }).fill(reply);
   await p.getByRole('button', { name: 'Send' }).click();
   await p.getByText(reply).first().waitFor({ timeout: 5000 });
-  const sent = (await p.getByRole('textbox', { name: 'Reply' }).inputValue()) === '' ? 1 : 0;
+  const sent = (await p.getByRole('textbox', { name: 'Reply' }).innerText()).trim() === '' ? 1 : 0;
 
   const live = `live via ws ${Date.now()}`;
   await p.evaluate(async (live) => {

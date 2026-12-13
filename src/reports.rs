@@ -1,5 +1,6 @@
 //! OWNED BY A WORKER. See WORKERS.md for the contract.
 //! Routes here are mounted at /api/v2/accounts/{account_id} (reports), see main.rs.
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -9,7 +10,7 @@ use axum::{
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, require_account};
 
@@ -90,7 +91,7 @@ pub fn routes() -> Router<AppState> {
 /// Chatwoot gates reports, summary_reports and live_reports with `authorize :report, :view?`:
 /// administrators, or custom roles with report_manage.
 async fn require_report_viewer(
-    db: &sqlx::PgPool,
+    db: &Db,
     user: &CurrentUser,
     account_id: i64,
 ) -> Result<crate::common::AccountUser, ApiError> {
@@ -253,7 +254,7 @@ async fn reports_index(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_conversations_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     dim_type: &str,
     dim_id: Option<i64>,
@@ -315,7 +316,7 @@ async fn query_conversations_timeseries(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_messages_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     message_type: i32,
     dim_type: &str,
@@ -381,7 +382,7 @@ async fn query_messages_timeseries(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_avg_first_response_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     dim_type: &str,
     dim_id: Option<i64>,
@@ -447,7 +448,7 @@ async fn query_avg_first_response_timeseries(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_avg_resolution_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     dim_type: &str,
     dim_id: Option<i64>,
@@ -514,7 +515,7 @@ async fn query_avg_resolution_timeseries(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_reply_time_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     dim_type: &str,
     dim_id: Option<i64>,
@@ -534,7 +535,7 @@ async fn query_reply_time_timeseries(
 // GET /reports/summary?type=...&id=...&since=...&until=...
 // ---------------------------------------------------------------------------
 async fn calculate_summary_metrics(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     dim_type: &str,
     dim_id: Option<i64>,
@@ -829,7 +830,7 @@ async fn reports_conversations(
 }
 
 async fn get_account_conversation_metrics(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     team_id: Option<i64>,
 ) -> Result<Value, ApiError> {
@@ -864,7 +865,7 @@ async fn get_account_conversation_metrics(
 }
 
 async fn get_agent_conversation_counts(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     user_id: i64,
 ) -> Result<Value, ApiError> {
@@ -998,7 +999,7 @@ async fn reports_conversations_summary(
 // GET /reports/agents, /reports/inboxes, /reports/labels, /reports/teams
 // ---------------------------------------------------------------------------
 async fn build_agents_summary(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
@@ -1077,7 +1078,7 @@ async fn reports_agents(
 }
 
 async fn build_inboxes_summary(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
@@ -1155,7 +1156,7 @@ async fn reports_inboxes(
 }
 
 async fn build_teams_summary(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
@@ -1231,7 +1232,7 @@ async fn reports_teams(
 }
 
 async fn build_labels_summary(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     since: Option<NaiveDateTime>,
     until: Option<NaiveDateTime>,
@@ -1354,7 +1355,7 @@ async fn summary_reports_label(
 
 #[allow(clippy::too_many_arguments)]
 async fn query_reporting_events_timeseries(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     event_name: &str,
     dim_type: &str,

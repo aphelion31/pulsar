@@ -1,5 +1,6 @@
 //! Conversation Monitors (AI quality / rule monitoring over conversations).
 //! Mirrors chatwoot/enterprise/app/controllers/api/v1/accounts/monitors_controller.rb.
+use crate::tenant::Db;
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
@@ -13,7 +14,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::*;
 
@@ -50,7 +51,7 @@ fn sopt(v: &Value, k: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn usage_snapshot(db: &PgPool, account_id: i64) -> Value {
+async fn usage_snapshot(db: &Db, account_id: i64) -> Value {
     let used: i64 = sqlx::query_scalar(
         "SELECT COALESCE(calls_count, 0)::bigint FROM conversation_monitor_daily_usages
          WHERE account_id = $1 AND usage_date = CURRENT_DATE",
@@ -69,7 +70,7 @@ async fn usage_snapshot(db: &PgPool, account_id: i64) -> Value {
     })
 }
 
-async fn monitor_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn monitor_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id, name, condition, icon, icon_color, slack_channel_id,
                 data_revision, collection_version,
@@ -99,18 +100,20 @@ async fn monitor_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, Ap
     .unwrap_or(0);
 
     let pending_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM conversation_monitor_evaluations WHERE monitor_id = $1 AND status = 'pending'",
+        "SELECT COUNT(*) FROM conversation_monitor_evaluations WHERE monitor_id = $1 AND account_id = $2 AND status = 'pending'",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_one(db)
     .await
     .unwrap_or(0);
 
     let error_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM conversation_monitor_evaluations
-         WHERE monitor_id = $1 AND status = 'error' AND COALESCE(error_code, '') <> 'no_text'",
+         WHERE monitor_id = $1 AND account_id = $2 AND status = 'error' AND COALESCE(error_code, '') <> 'no_text'",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_one(db)
     .await
     .unwrap_or(0);

@@ -1,4 +1,5 @@
 //! devise_token_auth compatible auth + profile + account endpoints.
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use axum::{
@@ -10,7 +11,6 @@ use axum::{
 use base64::Engine;
 use rand::Rng;
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
 
 use crate::common::*;
 
@@ -18,7 +18,7 @@ const TOKEN_LIFESPAN_SECS: i64 = 60 * 24 * 3600; // devise_token_auth: 2.months
 const MAX_DEVICES: usize = 25;
 
 pub async fn notification_subscription_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     req: Request,
 ) -> ApiResult<StatusCode> {
@@ -80,7 +80,7 @@ pub async fn notification_subscription_destroy(
 
 /// POST /api/v1/notification_subscriptions
 pub async fn notification_subscription_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -160,7 +160,7 @@ pub async fn notification_subscription_create(
 }
 
 /// GET /api/v1/profile/sessions
-pub async fn sessions_index(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn sessions_index(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     let tokens: Option<Value> = sqlx::query_scalar("SELECT tokens::jsonb FROM users WHERE id = $1")
         .bind(user.id)
         .fetch_optional(&db)
@@ -250,7 +250,7 @@ pub async fn sessions_index(State(db): State<PgPool>, user: CurrentUser) -> ApiR
 
 /// DELETE /api/v1/profile/trusted_devices
 pub async fn trusted_devices_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
 ) -> ApiResult<StatusCode> {
     sqlx::query(
@@ -471,7 +471,7 @@ pub fn availability_name(a: i32) -> &'static str {
 }
 
 /// Mirrors api/v1/models/_user.json.jbuilder for the authenticated user.
-pub async fn user_json(db: &PgPool, user_id: i64) -> Result<Value, ApiError> {
+pub async fn user_json(db: &Db, user_id: i64) -> Result<Value, ApiError> {
     let u: (i64, String, Option<String>, Option<String>, Option<String>, String, Option<String>, Option<Value>, Option<Value>, String, Option<String>, Option<chrono::NaiveDateTime>) =
         sqlx::query_as(
             "SELECT id::bigint, name, display_name, email, message_signature, provider, pubsub_token,
@@ -554,7 +554,7 @@ pub(crate) fn auth_headers(uid: &str, client: &str, token: &str, expiry: i64) ->
 /// Uses in-memory tracking on single-node deployments, and PostgreSQL (`pulsar_rate_limits`)
 /// when `PULSAR_MULTI_NODE=1`.
 /// Generic 15-minute sliding/bucket rate limit check backed by in-memory map or `pulsar_rate_limits`.
-pub(crate) async fn check_rate_limit(db: &PgPool, key: &str, record_hit: bool) -> usize {
+pub(crate) async fn check_rate_limit(db: &Db, key: &str, record_hit: bool) -> usize {
     if std::env::var("PULSAR_MULTI_NODE").as_deref() == Ok("1") {
         if record_hit {
             let hits: i32 = sqlx::query_scalar(
@@ -583,13 +583,13 @@ pub(crate) async fn check_rate_limit(db: &PgPool, key: &str, record_hit: bool) -
     mem_login_failures(key, record_hit)
 }
 
-async fn check_login_failures(db: &PgPool, key: &str, record_failure: bool) -> usize {
+async fn check_login_failures(db: &Db, key: &str, record_failure: bool) -> usize {
     check_rate_limit(db, key, record_failure).await
 }
 
 /// Fixed-window rate limiter (returns `Some(retry_after_secs)` when `limit` is exceeded).
 pub(crate) async fn check_window_rate_limit(
-    db: &PgPool,
+    db: &Db,
     key: &str,
     window_secs: i64,
     limit: usize,
@@ -779,7 +779,7 @@ pub(crate) fn normalized_auth_email(
 }
 
 pub async fn request_password_reset(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     OptionalPeerIp(peer): OptionalPeerIp,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
@@ -842,7 +842,7 @@ pub async fn request_password_reset(
 }
 
 pub async fn reset_password(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let invalid = || {
@@ -882,7 +882,7 @@ pub async fn reset_password(
 
 /// POST /auth/sign_in {email, password}
 pub async fn sign_in(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     OptionalPeerIp(peer): OptionalPeerIp,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
@@ -1026,7 +1026,7 @@ pub async fn sign_in(
 
 /// Second sign-in step. Throttles per remote_ip and per decoded MFA token user (#16820).
 async fn sign_in_mfa(
-    db: &PgPool,
+    db: &Db,
     remote_ip: &str,
     mfa_token: &str,
     body: &Value,
@@ -1083,7 +1083,7 @@ async fn sign_in_mfa(
 }
 
 pub(crate) async fn issue_token(
-    db: &PgPool,
+    db: &Db,
     user_id: i64,
     tokens: Option<Value>,
 ) -> Result<(String, String, i64), ApiError> {
@@ -1127,7 +1127,7 @@ pub(crate) async fn issue_token(
 }
 
 /// GET /auth/validate_token
-pub async fn validate_token(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn validate_token(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     let data = user_json(&db, user.id).await?;
     Ok(Json(
         json!({ "payload": { "success": true, "data": data } }),
@@ -1135,7 +1135,7 @@ pub async fn validate_token(State(db): State<PgPool>, user: CurrentUser) -> ApiR
 }
 
 /// DELETE /auth/sign_out
-pub async fn sign_out(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn sign_out(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     if let Some(client) = user.client {
         sqlx::query("UPDATE users SET tokens = (tokens::jsonb - $1)::json WHERE id = $2")
             .bind(&client)
@@ -1152,14 +1152,14 @@ pub async fn sign_out(State(db): State<PgPool>, user: CurrentUser) -> ApiResult 
 }
 
 /// GET /api/v1/profile
-pub async fn profile_show(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn profile_show(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     Ok(Json(user_json(&db, user.id).await?))
 }
 
 /// PUT /api/v1/profile  {profile: {name, display_name, email, message_signature, ui_settings, password, current_password}}
 /// Or multipart/form-data with `profile[...]` text fields and a `profile[avatar]` image file.
 pub async fn profile_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     req: Request,
 ) -> ApiResult {
@@ -1260,14 +1260,14 @@ pub async fn profile_update(
 }
 
 /// DELETE /api/v1/profile/avatar
-pub async fn profile_avatar_destroy(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn profile_avatar_destroy(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     crate::storage::remove_avatar(&db, "User", user.id).await?;
     Ok(Json(user_json(&db, user.id).await?))
 }
 
 /// POST /api/v1/profile/resend_confirmation: generates a fresh confirmation token and sends the confirmation email if unconfirmed.
 pub async fn resend_confirmation(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     OptionalPeerIp(peer): OptionalPeerIp,
     headers: HeaderMap,
     user: CurrentUser,
@@ -1302,7 +1302,7 @@ pub async fn resend_confirmation(
 }
 
 /// POST /api/v1/profile/reset_access_token: regenerates the user's API access token.
-pub async fn reset_access_token(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
+pub async fn reset_access_token(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     let token = random_token(16);
     let updated = sqlx::query("UPDATE access_tokens SET token=$1, updated_at=now() WHERE owner_type='User' AND owner_id=$2")
         .bind(&token)
@@ -1321,7 +1321,7 @@ pub async fn reset_access_token(State(db): State<PgPool>, user: CurrentUser) -> 
 
 /// PUT /api/v1/profile/set_active_account {profile: {account_id}}
 pub async fn set_active_account(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Json(body): Json<Value>,
 ) -> ApiResult<StatusCode> {
@@ -1372,7 +1372,7 @@ pub async fn availability(
 
 /// POST /api/v1/profile/auto_offline and /work_preferences: toggles on account_users.
 pub async fn auto_offline(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1401,7 +1401,7 @@ pub async fn auto_offline(
 }
 
 /// Mirrors api/v1/models/_account.json.jbuilder + accounts/show.
-pub async fn account_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+pub async fn account_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     let a: (i64, String, i32, Option<String>, Option<String>, i32, i64, i64, Option<Value>, Option<Value>, Option<chrono::NaiveDateTime>, Option<i32>) =
         sqlx::query_as(
             "SELECT id::bigint, name, COALESCE(locale,0), domain, support_email, COALESCE(status,0), feature_flags, feature_flags_ext_1,
@@ -1439,7 +1439,7 @@ pub fn locale_code(i: i32) -> &'static str {
 
 /// GET /api/v1/accounts/{id}
 pub async fn account_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1497,7 +1497,7 @@ pub(crate) fn validate_and_merge_copilot_settings(
 
 /// PATCH /api/v1/accounts/{id} (admin)
 pub async fn account_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
     Json(b): Json<Value>,
@@ -1552,7 +1552,7 @@ pub async fn account_update(
 /// Self-host path of Chatwoot OnboardingsController. `account_details` completes onboarding here. Cloud `inbox_setup` is not ported.
 /// Each step only acts while the stored cursor points at it, so replays are no-ops.
 pub async fn onboarding_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
     Json(b): Json<Value>,
@@ -1619,7 +1619,7 @@ pub async fn onboarding_update(
 
 /// GET /api/v1/accounts/{id}/onboarding/help_center_generation (Chatwoot returns an empty status when no generation exists)
 pub async fn help_center_generation(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1631,7 +1631,7 @@ pub async fn help_center_generation(
 
 /// POST /api/v1/accounts/{id}/update_active_at
 pub async fn update_active_at(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     user: CurrentUser,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
@@ -1645,7 +1645,7 @@ pub async fn update_active_at(
 }
 
 /// Mint a single-use, 5-minute SSO token stored hashed in `pulsar_sso_tokens`.
-pub(crate) async fn issue_sso_token(db: &PgPool, user_id: i64) -> Result<String, ApiError> {
+pub(crate) async fn issue_sso_token(db: &Db, user_id: i64) -> Result<String, ApiError> {
     let _ = sqlx::query("DELETE FROM pulsar_sso_tokens WHERE expires_at < now()")
         .execute(db)
         .await;
@@ -1661,7 +1661,7 @@ pub(crate) async fn issue_sso_token(db: &PgPool, user_id: i64) -> Result<String,
 }
 
 /// POST /auth/sso_exchange {email?, sso_auth_token}
-pub async fn sso_exchange(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiResult<Response> {
+pub async fn sso_exchange(State(db): State<Db>, Json(body): Json<Value>) -> ApiResult<Response> {
     let raw = body["sso_auth_token"]
         .as_str()
         .or_else(|| body["token"].as_str())

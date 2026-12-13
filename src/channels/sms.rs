@@ -4,6 +4,7 @@
 //! and app/controllers/api/v1/accounts/concerns/bandwidth_configuration.rb.
 //! Outbound sends run in listeners/sms_outbound.rs through `send_text`.
 
+use crate::tenant::Db;
 use std::time::Duration;
 
 use axum::{
@@ -14,7 +15,7 @@ use axum::{
     routing::post,
 };
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 use crate::{
     common::{ApiError, AppState},
@@ -356,7 +357,7 @@ async fn process(st: &AppState, ch: &SmsChannel, event: &Value) -> Result<(), Ap
     }
 }
 
-async fn find_channel(db: &PgPool, phone: &str) -> Result<Option<SmsChannel>, ApiError> {
+async fn find_channel(db: &Db, phone: &str) -> Result<Option<SmsChannel>, ApiError> {
     let row = sqlx::query(
         "SELECT cs.id::bigint AS channel_id, i.id::bigint AS inbox_id, i.account_id::bigint AS account_id,
                 i.lock_to_single_conversation, cs.secret, cs.callback_auth_enforced,
@@ -392,10 +393,11 @@ async fn incoming(st: &AppState, ch: &SmsChannel, msg: &Value) -> Result<(), Api
     let source_id = msg["id"].as_str().unwrap_or_default();
     if !source_id.is_empty() {
         let dup: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 LIMIT 1",
+            "SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 AND account_id = $3 LIMIT 1",
         )
         .bind(ch.inbox_id as i32)
         .bind(source_id)
+        .bind(ch.account_id)
         .fetch_optional(&st.db)
         .await?;
         if dup.is_some() {
@@ -466,7 +468,7 @@ async fn incoming(st: &AppState, ch: &SmsChannel, msg: &Value) -> Result<(), Api
 }
 
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     phone: &str,
 ) -> Result<(i64, i64), ApiError> {
@@ -528,7 +530,7 @@ async fn find_or_create_contact(
 }
 
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     contact_id: i64,
     contact_inbox_id: i64,
@@ -569,7 +571,7 @@ async fn find_or_create_conversation(
 
 /// Sms::DeliveryStatusService. message-failed carries errorCode/description at the top level.
 async fn delivery_status(
-    db: &PgPool,
+    db: &Db,
     ch: &SmsChannel,
     kind: &str,
     event: &Value,
@@ -604,22 +606,27 @@ async fn delivery_status(
                  SET status = $1,
                      content_attributes = COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('external_error', $2::text),
                      updated_at = now()
-                 WHERE inbox_id::bigint = $3 AND source_id = $4",
+                 WHERE inbox_id::bigint = $3 AND source_id = $4 AND account_id = $5",
             )
             .bind(status)
             .bind(err)
             .bind(ch.inbox_id)
             .bind(msg_id)
+            .bind(ch.account_id)
             .execute(db)
             .await?;
         }
         None => {
-            sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id::bigint = $2 AND source_id = $3")
-                .bind(status)
-                .bind(ch.inbox_id)
-                .bind(msg_id)
-                .execute(db)
-                .await?;
+            sqlx::query(
+                "UPDATE messages SET status = $1, updated_at = now()
+                 WHERE inbox_id::bigint = $2 AND source_id = $3 AND account_id = $4",
+            )
+            .bind(status)
+            .bind(ch.inbox_id)
+            .bind(msg_id)
+            .bind(ch.account_id)
+            .execute(db)
+            .await?;
         }
     }
     Ok(())

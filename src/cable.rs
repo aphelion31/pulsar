@@ -1,4 +1,5 @@
 //! ActionCable-compatible websocket at /cable with optional multi-node Postgres LISTEN/NOTIFY fan-out.
+use crate::tenant::Db;
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock, Mutex},
@@ -166,7 +167,7 @@ impl Hub {
     }
 
     /// Pubsub tokens of agents that are members of the inbox, plus account admins.
-    pub async fn inbox_tokens(&self, db: &PgPool, account_id: i64, inbox_id: i64) -> Vec<String> {
+    pub async fn inbox_tokens(&self, db: &Db, account_id: i64, inbox_id: i64) -> Vec<String> {
         sqlx::query_scalar(
             "SELECT DISTINCT u.pubsub_token FROM users u
              WHERE u.pubsub_token IS NOT NULL AND (
@@ -183,7 +184,7 @@ impl Hub {
     /// Conversation/message event to inbox agents + the contact's widget session.
     pub async fn to_inbox(
         &self,
-        db: &PgPool,
+        db: &Db,
         account_id: i64,
         inbox_id: i64,
         contact_inbox_id: Option<i64>,
@@ -209,7 +210,7 @@ impl Hub {
     #[allow(clippy::too_many_arguments)]
     pub async fn to_conversation(
         &self,
-        db: &PgPool,
+        db: &Db,
         account_id: i64,
         conv_id: i64,
         inbox_id: i64,
@@ -236,9 +237,10 @@ impl Hub {
         .unwrap_or_default();
 
         let participant_ids: std::collections::HashSet<i64> = sqlx::query_scalar::<_, i64>(
-            "SELECT user_id::bigint FROM conversation_participants WHERE conversation_id = $1",
+            "SELECT user_id::bigint FROM conversation_participants WHERE conversation_id = $1 AND account_id = $2",
         )
         .bind(conv_id)
+        .bind(account_id)
         .fetch_all(db)
         .await
         .unwrap_or_default()
@@ -321,13 +323,13 @@ impl Hub {
         let Some(contact_data) = contact_event_payload(event, &data) else {
             return;
         };
-        let contact_tokens = contact_session_tokens(db, ci, event).await;
+        let contact_tokens = contact_session_tokens(db, account_id, ci, event).await;
         if !contact_tokens.is_empty() {
             self.broadcast(&contact_tokens, event, contact_data);
         }
     }
 
-    pub async fn presence_payload(db: &PgPool, account_id: i64) -> Value {
+    pub async fn presence_payload(db: &Db, account_id: i64) -> Value {
         let snap = presence_snapshot();
         let rows: Vec<(i64, i32)> =
             sqlx::query_as("SELECT user_id, availability FROM account_users WHERE account_id = $1")
@@ -351,7 +353,7 @@ impl Hub {
         json!({ "account_id": account_id, "users": users, "contacts": contacts })
     }
 
-    pub async fn broadcast_presence(&self, db: &PgPool, account_id: i64) {
+    pub async fn broadcast_presence(&self, db: &Db, account_id: i64) {
         let data = Self::presence_payload(db, account_id).await;
         self.to_account(account_id, "presence.update", data);
     }
@@ -532,7 +534,7 @@ async fn conn(st: AppState, socket: WebSocket) {
     writer.abort();
 }
 
-async fn resolve(db: &PgPool, p: &Value) -> Option<Who> {
+async fn resolve(db: &Db, p: &Value) -> Option<Who> {
     let token = p["pubsub_token"].as_str()?;
     let as_i64 = |v: &Value| {
         v.as_i64()
@@ -696,14 +698,20 @@ pub(crate) fn contact_event_payload(event: &str, data: &Value) -> Option<Value> 
     Some(data.clone())
 }
 
-async fn contact_session_tokens(db: &PgPool, contact_inbox_id: i64, event: &str) -> Vec<String> {
+async fn contact_session_tokens(
+    db: &Db,
+    account_id: i64,
+    contact_inbox_id: i64,
+    event: &str,
+) -> Vec<String> {
     let row: Option<(i64, Option<String>, Option<bool>, Option<String>)> = sqlx::query_as(
         "SELECT ci.contact_id::bigint, ci.pubsub_token, ci.hmac_verified, i.channel_type
          FROM contact_inboxes ci
          JOIN inboxes i ON i.id = ci.inbox_id
-         WHERE ci.id = $1",
+         WHERE ci.id = $1 AND i.account_id = $2",
     )
     .bind(contact_inbox_id)
+    .bind(account_id)
     .fetch_optional(db)
     .await
     .ok()
@@ -719,9 +727,11 @@ async fn contact_session_tokens(db: &PgPool, contact_inbox_id: i64, event: &str)
             "SELECT DISTINCT ci.pubsub_token
              FROM contact_inboxes ci
              JOIN inboxes i ON i.id = ci.inbox_id
-             WHERE ci.contact_id = $1 AND ci.hmac_verified = true AND ci.pubsub_token IS NOT NULL",
+             WHERE ci.contact_id = $1 AND ci.hmac_verified = true AND ci.pubsub_token IS NOT NULL
+               AND i.account_id = $2",
         )
         .bind(contact_id)
+        .bind(account_id)
         .fetch_all(db)
         .await
         .unwrap_or_else(|_| token.into_iter().collect());

@@ -1,6 +1,7 @@
 //! File storage, ActiveStorage-compatible blobs, attachments, and avatars.
 //! `routes()` is merged at the root router (`/rails/active_storage/...`).
 
+use crate::tenant::Db;
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::{
@@ -15,7 +16,6 @@ use chrono::NaiveDateTime;
 use rand::Rng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account};
 use crate::conversations::{CONV_COLS, Conv, MSG_COLS, Msg, emit, msg_json, reload};
@@ -136,7 +136,7 @@ pub(crate) fn generate_blob_key() -> String {
 
 /// Insert file on disk plus `active_storage_blobs` row. Returns (blob_id, key).
 pub(crate) async fn save_blob(
-    db: &PgPool,
+    db: &Db,
     bytes: &[u8],
     filename: &str,
     content_type: &str,
@@ -169,7 +169,7 @@ pub(crate) async fn save_blob(
 
 /// Persist a pre-generated key from a local file into ActiveStorage blobs without buffering into RAM.
 pub(crate) async fn save_blob_from_file(
-    db: &PgPool,
+    db: &Db,
     key: &str,
     src_path: &FsPath,
     filename: &str,
@@ -221,7 +221,7 @@ pub(crate) async fn save_blob_from_file(
 }
 
 /// Remove a disk file and unattached `active_storage_blobs` row by key (no-op if attached).
-pub(crate) async fn purge_unattached_blob_by_key(db: &PgPool, key: &str) -> Result<(), ApiError> {
+pub(crate) async fn purge_unattached_blob_by_key(db: &Db, key: &str) -> Result<(), ApiError> {
     if !valid_key(key) {
         return Ok(());
     }
@@ -253,7 +253,7 @@ pub(crate) async fn purge_unattached_blob_by_key(db: &PgPool, key: &str) -> Resu
 
 /// Look up an attachment's blob `(blob_id, key, filename, service_name)`.
 pub(crate) async fn find_attachment_blob(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
     name: &str,
@@ -275,7 +275,7 @@ pub(crate) async fn find_attachment_blob(
 
 /// Detach an attachment, deleting the underlying disk file & blob row only when no other attachment shares it.
 pub(crate) async fn detach_and_purge_exclusive(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
     name: &str,
@@ -399,7 +399,7 @@ pub(crate) async fn staging_delete_export(export_id: i64) -> Result<(), ApiError
 
 /// Link blob to a record (Rails `attach`). Used for `Attachment#file` and `User#avatar`.
 pub(crate) async fn attach(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
     name: &str,
@@ -421,7 +421,7 @@ pub(crate) async fn attach(
 /// Replace the single attachment `(record_type, record_id, name)` in one transaction.
 /// Returns the blob ids that were detached so the caller can purge them.
 pub(crate) async fn swap_attachment(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
     name: &str,
@@ -451,7 +451,7 @@ pub(crate) async fn swap_attachment(
 }
 
 /// Delete blob rows (and files) that no attachment references anymore.
-async fn purge_blobs(db: &PgPool, ids: &[i64]) {
+async fn purge_blobs(db: &Db, ids: &[i64]) {
     for id in ids {
         let key: Option<String> = sqlx::query_scalar(
             "DELETE FROM active_storage_blobs b WHERE b.id = $1
@@ -720,7 +720,7 @@ pub(crate) fn record_table_for_blob(record_type: &str) -> Option<&'static str> {
 
 /// Resolves a signed blob ID only if the blob is unattached or all of its attachments belong to `account_id` (#16882).
 pub(crate) async fn find_account_blob(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     signed: &str,
 ) -> Result<Option<(i64, String, String)>, ApiError> {
@@ -782,7 +782,7 @@ pub(crate) async fn find_account_blob(
 
 /// Attaches an already-stored blob row to a message.
 pub(crate) async fn attach_existing_blob_to_message(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     message_id: i64,
     blob_id: i64,
@@ -806,7 +806,7 @@ pub(crate) async fn attach_existing_blob_to_message(
 /// Store `bytes` as an attachment of an existing message (channel inbound media). `file_type` overrides the
 /// content-type guess when the channel knows better (e.g. Telegram voice notes).
 pub(crate) async fn attach_to_message(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     message_id: i64,
     fname: &str,
@@ -834,7 +834,7 @@ pub(crate) async fn attach_to_message(
 
 /// Read the first audio attachment bytes of a message for Whisper transcription.
 pub(crate) async fn read_first_audio_blob(
-    db: &PgPool,
+    db: &Db,
     message_id: i64,
 ) -> Result<(String, String, Vec<u8>), ApiError> {
     let row: Option<(String, String, Option<String>)> = sqlx::query_as(
@@ -865,7 +865,7 @@ pub(crate) async fn read_first_audio_blob(
 }
 
 /// Attachment JSON in the shape of `_attachment.json.jbuilder`. Empty when the message has none.
-pub(crate) async fn attachments_json(db: &PgPool, message_id: i64) -> Vec<Value> {
+pub(crate) async fn attachments_json(db: &Db, message_id: i64) -> Vec<Value> {
     attachments_json_batch(db, &[message_id])
         .await
         .remove(&message_id)
@@ -873,7 +873,7 @@ pub(crate) async fn attachments_json(db: &PgPool, message_id: i64) -> Vec<Value>
 }
 
 pub(crate) async fn attachments_json_batch(
-    db: &PgPool,
+    db: &Db,
     message_ids: &[i64],
 ) -> std::collections::HashMap<i64, Vec<Value>> {
     let mut out = std::collections::HashMap::new();
@@ -1029,10 +1029,11 @@ pub(crate) async fn create_with_attachments(
            first_reply_created_at = CASE WHEN NOT $2 THEN COALESCE(first_reply_created_at, now()) ELSE first_reply_created_at END,
            waiting_since = CASE WHEN NOT $2 THEN NULL ELSE waiting_since END,
            last_message_at = CASE WHEN NOT $2 THEN now() ELSE last_message_at END
-         WHERE id = $1",
+         WHERE id = $1 AND account_id = $3",
     )
     .bind(conv.id)
     .bind(private)
+    .bind(conv.account_id)
     .execute(&st.db)
     .await?;
 
@@ -1072,7 +1073,7 @@ pub(crate) async fn create_with_attachments(
 
 /// Store an uploaded image as the record's `avatar`, replacing the previous one. Returns its URL.
 pub(crate) async fn set_avatar(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
     field: Field<'_>,
@@ -1093,7 +1094,7 @@ pub(crate) async fn set_avatar(
 }
 
 /// URL of the record's avatar, or "" when none.
-pub(crate) async fn avatar_url(db: &PgPool, record_type: &str, record_id: i64) -> String {
+pub(crate) async fn avatar_url(db: &Db, record_type: &str, record_id: i64) -> String {
     avatar_urls_batch(db, record_type, &[record_id])
         .await
         .remove(&record_id)
@@ -1101,7 +1102,7 @@ pub(crate) async fn avatar_url(db: &PgPool, record_type: &str, record_id: i64) -
 }
 
 pub(crate) async fn avatar_urls_batch(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_ids: &[i64],
 ) -> std::collections::HashMap<i64, String> {
@@ -1132,7 +1133,7 @@ pub(crate) async fn avatar_urls_batch(
 
 /// Detach and purge the record's avatar.
 pub(crate) async fn remove_avatar(
-    db: &PgPool,
+    db: &Db,
     record_type: &str,
     record_id: i64,
 ) -> Result<(), ApiError> {

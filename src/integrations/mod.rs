@@ -3,12 +3,13 @@ pub mod linear;
 pub mod notion;
 pub mod stripe;
 
+use crate::tenant::Db;
 use crate::{ar_encryption, common::ApiError};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 pub(crate) async fn load_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     app_id: &str,
 ) -> Result<Option<(i64, Option<String>, Option<String>, Value, i32)>, ApiError> {
@@ -37,7 +38,7 @@ pub(crate) async fn load_hook(
 }
 
 pub(crate) async fn upsert_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     app_id: &str,
     access_token: &str,
@@ -57,12 +58,13 @@ pub(crate) async fn upsert_hook(
             "UPDATE integrations_hooks
              SET access_token = $2, status = 1, reference_id = COALESCE($3, reference_id),
                  settings = COALESCE(settings, '{}'::jsonb) || $4::jsonb, updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $5",
         )
         .bind(id)
         .bind(&enc_token)
         .bind(reference_id)
         .bind(&settings)
+        .bind(account_id as i32)
         .execute(db)
         .await?;
         Ok(id)
@@ -83,7 +85,7 @@ pub(crate) async fn upsert_hook(
 }
 
 pub(crate) async fn delete_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     app_id: &str,
 ) -> Result<(), ApiError> {

@@ -4,6 +4,7 @@
 //! 422 `unsupported source`. Rows run in a background task. The raw CSV is kept in
 //! `pulsar_data_import_files` until the import finishes, so failed imports can be retried.
 
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use axum::{
@@ -16,7 +17,6 @@ use axum::{
 use chrono::{NaiveDateTime, SecondsFormat};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account};
 use crate::contacts::parse_csv;
@@ -99,7 +99,7 @@ enum Outcome {
     Failed(&'static str, String),
 }
 
-async fn admin(db: &PgPool, user: &CurrentUser, account_id: i64) -> Result<(), ApiError> {
+async fn admin(db: &Db, user: &CurrentUser, account_id: i64) -> Result<(), ApiError> {
     require_account(db, user, account_id).await?.require_admin()
 }
 
@@ -174,7 +174,7 @@ fn log_json(l: &LogRow, with_kind: bool) -> Value {
 }
 
 /// (non-skip log count, skip log count) per import id.
-async fn log_counts(db: &PgPool, ids: &[i64]) -> Result<HashMap<i64, (i64, i64)>, ApiError> {
+async fn log_counts(db: &Db, ids: &[i64]) -> Result<HashMap<i64, (i64, i64)>, ApiError> {
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(&format!(
         "SELECT data_import_id, COUNT(*) FILTER (WHERE {NON_SKIP}), COUNT(*) FILTER (WHERE {SKIP})
          FROM data_import_errors WHERE data_import_id = ANY($1) GROUP BY data_import_id"
@@ -194,7 +194,7 @@ fn with_counts(mut v: Value, errs: i64, skips: i64) -> Value {
     v
 }
 
-async fn find(db: &PgPool, account_id: i64, id: i64) -> Result<ImportRow, ApiError> {
+async fn find(db: &Db, account_id: i64, id: i64) -> Result<ImportRow, ApiError> {
     sqlx::query_as(&format!(
         "{IMPORT_SELECT} WHERE d.account_id = $1 AND d.id = $2"
     ))
@@ -206,7 +206,7 @@ async fn find(db: &PgPool, account_id: i64, id: i64) -> Result<ImportRow, ApiErr
 }
 
 /// Same payload as data_imports/show.json.jbuilder.
-async fn detail(db: &PgPool, row: &ImportRow, skip_type: Option<&str>) -> Result<Value, ApiError> {
+async fn detail(db: &Db, row: &ImportRow, skip_type: Option<&str>) -> Result<Value, ApiError> {
     let (errs, skips) = log_counts(db, &[row.id])
         .await?
         .get(&row.id)
@@ -292,7 +292,7 @@ async fn show(
     ))
 }
 
-async fn ensure_file_table(db: &PgPool) -> Result<(), ApiError> {
+async fn ensure_file_table(db: &Db) -> Result<(), ApiError> {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS pulsar_data_import_files (
             data_import_id bigint PRIMARY KEY REFERENCES data_imports(id) ON DELETE CASCADE,
@@ -496,7 +496,7 @@ fn csv_response(body: String, filename: String) -> Response {
 }
 
 async fn logs_csv(
-    db: &PgPool,
+    db: &Db,
     id: i64,
     filter: &str,
     filename: String,
@@ -599,7 +599,7 @@ async fn rejected_rows(
 }
 
 /// Background entry point. Failures are recorded on the import row instead of being dropped.
-async fn run_import(db: PgPool, id: i64) {
+async fn run_import(db: Db, id: i64) {
     if let Err(e) = process(&db, id).await {
         let message = e.1;
         tracing::error!(import_id = id, error = %message, "data import failed");
@@ -618,7 +618,7 @@ async fn run_import(db: PgPool, id: i64) {
     }
 }
 
-async fn process(db: &PgPool, id: i64) -> Result<(), ApiError> {
+async fn process(db: &Db, id: i64) -> Result<(), ApiError> {
     // Atomic claim: only one worker moves pending -> processing.
     let claimed = sqlx::query("UPDATE data_imports SET status = $2, started_at = $3, updated_at = $3 WHERE id = $1 AND status = $4")
         .bind(id)
@@ -808,7 +808,7 @@ fn build_rejected_csv(headers: &[String], rows: &[(Vec<String>, String)]) -> Str
 }
 
 async fn log_row(
-    db: &PgPool,
+    db: &Db,
     id: i64,
     line: &str,
     kind: &str,
@@ -832,7 +832,7 @@ async fn log_row(
 
 /// One CSV row. Same matching, normalization, and company linking rules as Chatwoot `DataImports::Csv::ContactWriter` (#16747).
 async fn upsert_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     headers: &[String],
     row: &[String],

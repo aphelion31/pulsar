@@ -2,6 +2,7 @@
 //! Public web widget. `routes()` is merged at the ROOT router: use full paths (/widget, /api/v1/widget/...). No CurrentUser.
 //! Visitor identity = HS256 token (X-Auth-Token header; cw_conversation query on /widget).
 //! HS256 is hand-rolled on sha2 because jsonwebtoken 11 has no crypto backend enabled in Cargo.toml (would panic).
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -13,7 +14,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
 use std::sync::OnceLock;
 
 use crate::{
@@ -288,9 +288,10 @@ async fn events(
     )
     .await?;
     // MessageBuilder#campaign_id stores it in message additional_attributes
-    sqlx::query("UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object('campaign_id', $2::bigint) WHERE id = $1")
+    sqlx::query("UPDATE messages SET additional_attributes = COALESCE(additional_attributes,'{}'::jsonb) || jsonb_build_object('campaign_id', $2::bigint) WHERE id = $1 AND account_id = $3")
         .bind(m["id"].as_i64().unwrap_or_default())
         .bind(campaign_id)
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
     Ok(Json(json!({})))
@@ -449,7 +450,7 @@ pub(crate) async fn check_visitor(
     Ok(())
 }
 
-async fn widget_of(db: &PgPool, website_token: Option<&str>) -> ApiResult<Wd> {
+async fn widget_of(db: &Db, website_token: Option<&str>) -> ApiResult<Wd> {
     let t = website_token.ok_or_else(ApiError::not_found)?;
     let w: Wd = sqlx::query_as(WIDGET_SQL)
         .bind(t)
@@ -465,7 +466,7 @@ async fn widget_of(db: &PgPool, website_token: Option<&str>) -> ApiResult<Wd> {
     Ok(w)
 }
 
-async fn find_contact(db: &PgPool, w: &Wd, source_id: &str) -> ApiResult<Option<Cs>> {
+async fn find_contact(db: &Db, w: &Wd, source_id: &str) -> ApiResult<Option<Cs>> {
     Ok(sqlx::query_as(
         "SELECT ci.id::bigint AS ci_id, ci.source_id, ci.pubsub_token, c.id::bigint AS contact_id,
                 c.name, c.email, c.phone_number, c.identifier
@@ -480,7 +481,7 @@ async fn find_contact(db: &PgPool, w: &Wd, source_id: &str) -> ApiResult<Option<
 }
 
 /// Read-only: resolve visitor from a valid token. No contact is created.
-async fn read_session(db: &PgPool, w: &Wd, tok: Option<&str>) -> ApiResult<Option<Sess>> {
+async fn read_session(db: &Db, w: &Wd, tok: Option<&str>) -> ApiResult<Option<Sess>> {
     let Some(tok) = tok else { return Ok(None) };
     let Some(cl) = decode(tok, w.inbox_id) else {
         return Ok(None);
@@ -510,7 +511,7 @@ async fn read_session(db: &PgPool, w: &Wd, tok: Option<&str>) -> ApiResult<Optio
 /// replaced (and above any previous floor). Otherwise a rotation in the same second as the token was
 /// minted would yield an identical token and the old one would stay valid.
 async fn rotate_token(
-    db: &PgPool,
+    db: &Db,
     w: &Wd,
     ci_id: i64,
     source_id: &str,
@@ -590,7 +591,7 @@ fn presence(c: &Cs) -> Value {
     })
 }
 
-async fn latest_conv(db: &PgPool, w: &Wd, ci_id: i64) -> ApiResult<Option<Conv>> {
+async fn latest_conv(db: &Db, w: &Wd, ci_id: i64) -> ApiResult<Option<Conv>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c
          WHERE c.account_id = $1 AND c.inbox_id = $2 AND c.contact_inbox_id = $3
@@ -660,7 +661,7 @@ async fn create_conv(
 }
 
 /// Widget message shape: sender reduced to type/id/name, no contact details.
-async fn wmsg(db: &PgPool, m: &Msg, display_id: i64) -> Value {
+async fn wmsg(db: &Db, m: &Msg, display_id: i64) -> Value {
     let sender = match (m.sender_type.as_deref(), m.sender_id) {
         (Some("Contact"), _) => json!({ "type": "contact" }),
         (Some("User"), Some(uid)) => {
@@ -692,7 +693,7 @@ async fn wmsg(db: &PgPool, m: &Msg, display_id: i64) -> Value {
 }
 
 /// Public, non-activity messages of a conversation, ascending, 20 per page.
-async fn chat_messages(db: &PgPool, c: &Conv, before: Option<i64>) -> ApiResult<Vec<Value>> {
+async fn chat_messages(db: &Db, c: &Conv, before: Option<i64>) -> ApiResult<Vec<Value>> {
     let mut rows: Vec<Msg> = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages m
          WHERE m.conversation_id = $1 AND m.account_id = $2 AND NOT m.private AND m.message_type <> 2
@@ -756,7 +757,7 @@ fn strip_html(raw: &str) -> String {
 
 /// Safe contact update: name/phone/custom_attributes merge; email only if not taken by another contact.
 /// ponytail: identifier is never set from the client (would allow binding to another visitor's contact).
-async fn apply_contact(db: &PgPool, w: &Wd, cid: i64, src: &Value) -> ApiResult<()> {
+async fn apply_contact(db: &Db, w: &Wd, cid: i64, src: &Value) -> ApiResult<()> {
     let clean = |k: &str| {
         src[k]
             .as_str()
@@ -804,7 +805,7 @@ async fn apply_contact(db: &PgPool, w: &Wd, cid: i64, src: &Value) -> ApiResult<
 // ---------- config ----------
 
 /// Chatwoot `ActiveSupport::TimeZone[tz].now.formatted_offset`, e.g. "+05:30". Unknown zone gives "+00:00".
-async fn utc_offset(db: &PgPool, tz: &str) -> String {
+async fn utc_offset(db: &Db, tz: &str) -> String {
     let secs: i64 = sqlx::query_scalar(
         "SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE $1) - (now() AT TIME ZONE 'UTC')))::bigint",
     )
@@ -846,7 +847,7 @@ fn pre_chat_options(v: Option<Value>) -> Value {
     }
 }
 
-async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
+async fn channel_json(db: &Db, w: &Wd, token: &str) -> Value {
     let working_hours: Value = sqlx::query_scalar(
         "SELECT COALESCE(json_agg(json_build_object('day_of_week', day_of_week, 'open_hour', open_hour,
             'open_minutes', open_minutes, 'close_hour', close_hour, 'close_minutes', close_minutes,
@@ -1018,8 +1019,9 @@ async fn update_last_seen(
         return Ok(Json(json!({})));
     };
     if let Some(c) = latest_conv(&st.db, &w, s.c.ci_id).await? {
-        sqlx::query("UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1")
+        sqlx::query("UPDATE conversations SET contact_last_seen_at = now() WHERE id = $1 AND account_id = $2")
             .bind(c.id as i32)
+            .bind(w.account_id)
             .execute(&st.db)
             .await?;
     }
@@ -1074,8 +1076,9 @@ async fn toggle_status(
         .await?
         .ok_or_else(ApiError::not_found)?;
     if c.status != 1 {
-        sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE conversations SET status = 1, updated_at = now() WHERE id = $1 AND account_id = $2")
             .bind(c.id as i32)
+            .bind(w.account_id)
             .execute(&st.db)
             .await?;
         let c = reload(&st.db, c.id).await?;
@@ -1244,10 +1247,11 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1",
+               updated_at = now() WHERE id = $1 AND account_id = $3",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
         // message_updated drives the CSAT response builder (csat_survey_listener.rb) and webhooks
@@ -1372,7 +1376,7 @@ async fn apply_contact_with_identity(
 
 /// HMAC check for set_user. The hash must be present and match, otherwise the call is refused.
 async fn valid_hmac(
-    db: &PgPool,
+    db: &Db,
     w: &Wd,
     identifier: Option<&str>,
     hash: Option<&str>,
@@ -1437,9 +1441,10 @@ async fn contact_destroy_custom_attributes(
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
     let s = required(&st, &w, &headers).await?;
     let keys = string_list(&b["custom_attributes"]);
-    sqlx::query("UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now() WHERE id = $1::bigint")
+    sqlx::query("UPDATE contacts SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now() WHERE id = $1::bigint AND account_id = $3")
         .bind(s.c.contact_id)
         .bind(&keys)
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
     let fresh = find_contact(&st.db, &w, &s.c.source_id)
@@ -1476,10 +1481,11 @@ async fn conv_set_custom_attributes(
         json!({})
     };
     sqlx::query(
-        "UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1",
+        "UPDATE conversations SET custom_attributes = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
     )
     .bind(c.id)
     .bind(&attrs)
+    .bind(w.account_id)
     .execute(&st.db)
     .await?;
     Ok(Json(json!({ "custom_attributes": attrs })))
@@ -1500,10 +1506,11 @@ async fn conv_destroy_custom_attributes(
     let keys = string_list(&b["custom_attribute"]);
     let attrs: Value = sqlx::query_scalar(
         "UPDATE conversations SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - $2::text[], updated_at = now()
-         WHERE id = $1 RETURNING custom_attributes",
+         WHERE id = $1 AND account_id = $3 RETURNING custom_attributes",
     )
     .bind(c.id)
     .bind(&keys)
+    .bind(w.account_id)
     .fetch_one(&st.db)
     .await?;
     Ok(Json(json!({ "custom_attributes": attrs })))

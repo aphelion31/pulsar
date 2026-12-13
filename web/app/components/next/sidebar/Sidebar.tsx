@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router";
+import type { CableEvent } from "~/lib/cable";
 import { acct, api, type Inbox, type Label, type Profile, type Team } from "~/lib/api";
 import SidebarAccountSwitcher, { Logo } from "./SidebarAccountSwitcher";
 import SidebarGroup from "./SidebarGroup";
@@ -22,6 +23,8 @@ export type SidebarProps = {
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
   onOpenShortcuts?: () => void;
+  /** Realtime events from the shell's cable; used to refetch inboxes, labels and teams when they change. */
+  subscribe?: (fn: (e: CableEvent) => void) => () => void;
 };
 
 const DEFAULT_WIDTH = 240;
@@ -45,6 +48,7 @@ export default function Sidebar({
   mobileOpen = false,
   onCloseMobile,
   onOpenShortcuts,
+  subscribe,
 }: SidebarProps) {
   const location = useLocation();
   const currentAccount =
@@ -62,7 +66,15 @@ export default function Sidebar({
   // Active expanded group: defaults to "Conversation"
   const [expandedGroup, setExpandedGroup] = useState<string | null>("Conversation");
 
-  // Fetch inboxes, labels, teams
+  // Fetch inboxes, labels, teams. `version` bumps when the server announces that one of them changed.
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    if (!subscribe) return;
+    return subscribe((e) => {
+      if (e.event === "account.cache_invalidated") setVersion((v) => v + 1);
+    });
+  }, [subscribe]);
+
   useEffect(() => {
     let active = true;
     const base = acct(accountId);
@@ -91,7 +103,7 @@ export default function Sidebar({
     return () => {
       active = false;
     };
-  }, [accountId]);
+  }, [accountId, version]);
 
   // Resize handling
   const startResize = useCallback(

@@ -1,7 +1,8 @@
 //! Reporting event listener: populates `reporting_events` (`first_response`, `reply_time`,
 //! `conversation_resolved`, `conversation_bot_handoff`, `conversation_bot_resolved`) so v2 reports stay accurate.
+use crate::tenant::Db;
 use chrono::NaiveDateTime;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{common::AppState, events::Event};
 
@@ -51,7 +52,7 @@ pub(crate) fn classify_status_transition(
 
 #[allow(clippy::too_many_arguments)]
 async fn insert_event(
-    db: &PgPool,
+    db: &Db,
     name: &str,
     value: f64,
     account_id: i64,
@@ -80,7 +81,7 @@ async fn insert_event(
     Ok(())
 }
 
-async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
+async fn on_message_created(db: &Db, ev: &Event) -> anyhow::Result<()> {
     let Some(msg_id) = ev.data["id"].as_i64() else {
         return Ok(());
     };
@@ -114,9 +115,10 @@ async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
     let inbox_id: i64 = r.try_get("inbox_id")?;
 
     let has_first: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM reporting_events WHERE conversation_id = $1 AND name = 'first_response')",
+        "SELECT EXISTS(SELECT 1 FROM reporting_events WHERE conversation_id = $1 AND account_id = $2 AND name = 'first_response')",
     )
     .bind(conv_id as i32)
+    .bind(ev.account_id as i32)
     .fetch_one(db)
     .await?;
     if !has_first {
@@ -138,16 +140,17 @@ async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
     // Wait window since oldest unanswered incoming message after any earlier public outgoing message.
     let wait_start: Option<NaiveDateTime> = sqlx::query_scalar(
         "SELECT MIN(created_at) FROM messages
-         WHERE conversation_id = $1 AND message_type = $2 AND id < $3
+         WHERE conversation_id = $1 AND account_id = $5 AND message_type = $2 AND id < $3
            AND id > COALESCE((
              SELECT MAX(id) FROM messages
-             WHERE conversation_id = $1 AND message_type = $4 AND NOT private AND id < $3
+             WHERE conversation_id = $1 AND account_id = $5 AND message_type = $4 AND NOT private AND id < $3
            ), 0)",
     )
     .bind(conv_id as i32)
     .bind(INCOMING)
     .bind(msg_id)
     .bind(OUTGOING)
+    .bind(ev.account_id as i32)
     .fetch_optional(db)
     .await?
     .flatten();
@@ -169,7 +172,7 @@ async fn on_message_created(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn on_status_changed(db: &PgPool, ev: &Event) -> anyhow::Result<()> {
+async fn on_status_changed(db: &Db, ev: &Event) -> anyhow::Result<()> {
     let Some(display_id) = ev.data["id"].as_i64() else {
         return Ok(());
     };

@@ -1,3 +1,4 @@
+use crate::tenant::Db;
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, require_account};
 use axum::{
     Json, Router,
@@ -38,13 +39,13 @@ pub fn routes() -> Router<AppState> {
 const WEBHOOK: &str = "jsonb_build_object('id', w.id, 'name', w.name, 'url', w.url, 'account_id', w.account_id, 'subscriptions', w.subscriptions, 'secret', w.secret) || CASE WHEN i.id IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('inbox', jsonb_build_object('id',i.id,'name',i.name)) END";
 const MACRO: &str = "jsonb_build_object('id',m.id,'name',m.name,'visibility',CASE WHEN m.visibility=1 THEN 'global' ELSE 'personal' END,'account_id',m.account_id,'actions',m.actions,'created_by',CASE WHEN u.id IS NULL THEN NULL ELSE jsonb_build_object('id',u.id,'name',u.name,'email',u.email,'account_id',m.account_id) END,'updated_by',CASE WHEN v.id IS NULL THEN NULL ELSE jsonb_build_object('id',v.id,'name',v.name,'email',v.email,'account_id',m.account_id) END)";
 const RULE: &str = "jsonb_build_object('id',r.id,'account_id',r.account_id,'name',r.name,'description',r.description,'event_name',r.event_name,'conditions',r.conditions,'actions',r.actions,'created_on',extract(epoch from r.created_at)::bigint,'active',r.active,'execution_delay',r.execution_delay)";
-async fn webhook(db: &sqlx::PgPool, account: i64, id: i64) -> Result<Value, ApiError> {
+async fn webhook(db: &Db, account: i64, id: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar(&format!("SELECT {WEBHOOK} FROM webhooks w LEFT JOIN inboxes i ON i.id=w.inbox_id AND i.account_id=w.account_id WHERE w.account_id=$1 AND w.id=$2")).bind(account).bind(id).fetch_one(db).await.map(crate::ar_encryption::reveal_secret)?)
 }
-async fn macro_get(db: &sqlx::PgPool, account: i64, id: i64, user: i64) -> Result<Value, ApiError> {
+async fn macro_get(db: &Db, account: i64, id: i64, user: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar(&format!("SELECT {MACRO} FROM macros m LEFT JOIN users u ON u.id=m.created_by_id LEFT JOIN users v ON v.id=m.updated_by_id WHERE m.account_id=$1 AND m.id=$2 AND (m.visibility=1 OR m.created_by_id=$3)")).bind(account).bind(id).bind(user).fetch_one(db).await?)
 }
-async fn rule(db: &sqlx::PgPool, account: i64, id: i64) -> Result<Value, ApiError> {
+async fn rule(db: &Db, account: i64, id: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar(&format!(
         "SELECT {RULE} FROM automation_rules r WHERE r.account_id=$1 AND r.id=$2"
     ))
@@ -73,7 +74,7 @@ fn validate_url(v: &str) -> Result<(), ApiError> {
     }
     Ok(())
 }
-async fn check_inbox(db: &sqlx::PgPool, account: i64, v: &Value) -> Result<(), ApiError> {
+async fn check_inbox(db: &Db, account: i64, v: &Value) -> Result<(), ApiError> {
     if let Some(id) = v.get("inbox_id").filter(|v| !v.is_null()) {
         let id = id
             .as_i64()
@@ -458,9 +459,10 @@ async fn macros_execute(
                 "mute_conversation" => {
                     if let Some(cid) = conv.contact_id {
                         sqlx::query(
-                            "UPDATE contacts SET blocked=true,updated_at=now() WHERE id=$1",
+                            "UPDATE contacts SET blocked=true,updated_at=now() WHERE id=$1 AND account_id=$2",
                         )
                         .bind(cid)
+                        .bind(a)
                         .execute(&st.db)
                         .await?;
                     }
@@ -636,7 +638,7 @@ pub(crate) fn whatsapp_template_values_filled(
 }
 
 async fn validate_automation_actions(
-    db: &sqlx::PgPool,
+    db: &Db,
     account_id: i64,
     actions: &Value,
 ) -> Result<(), ApiError> {

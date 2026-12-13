@@ -5,6 +5,7 @@
 //! chatwoot/app/helpers/shopify/integration_helper.rb, and
 //! chatwoot/app/services/shopify/{callback_service,shop_domain,uninstallation_service}.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -22,7 +23,6 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::PgPool;
 
 use crate::{
     ar_encryption,
@@ -69,7 +69,7 @@ struct ShopTokenLock {
 }
 
 impl ShopTokenLock {
-    async fn try_acquire(db: &PgPool, shop: &str) -> Result<Option<Self>, sqlx::Error> {
+    async fn try_acquire(db: &Db, shop: &str) -> Result<Option<Self>, sqlx::Error> {
         let mut conn = db.acquire().await?;
         let key = format!("shopify_offline_token:{shop}");
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext($1)::bigint)")
@@ -197,7 +197,7 @@ fn access_token_refresh_due(settings: &Value, now_ts: i64) -> bool {
 }
 
 async fn resolve_shopify_access_token(
-    db: &PgPool,
+    db: &Db,
     hook_id: i64,
 ) -> Result<String, Result<ShopifyTokenError, ApiError>> {
     let row: Option<(
@@ -276,7 +276,7 @@ async fn resolve_shopify_access_token(
 }
 
 async fn refresh_under_lock(
-    db: &PgPool,
+    db: &Db,
     hook_id: i64,
     shop: &str,
     _initial_refresh: Option<&str>,
@@ -473,7 +473,7 @@ fn parse_config_scalar(v: &Value) -> Option<String> {
     Some(line.trim().trim_matches('\'').trim_matches('"').to_string())
 }
 
-async fn config_value(db: &PgPool, key: &str) -> Option<String> {
+async fn config_value(db: &Db, key: &str) -> Option<String> {
     if let Ok(v) = std::env::var(key) {
         if !v.is_empty() {
             return Some(v);
@@ -491,7 +491,7 @@ async fn config_value(db: &PgPool, key: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-async fn shopify_enabled(db: &PgPool) -> bool {
+async fn shopify_enabled(db: &Db) -> bool {
     match config_value(db, "ENABLE_SHOPIFY_INTEGRATION")
         .await
         .as_deref()
@@ -1040,13 +1040,14 @@ async fn callback(
             sqlx::query(
                 "UPDATE integrations_hooks
                  SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now()
-                 WHERE id = $1::bigint",
+                 WHERE id = $1::bigint AND account_id = $6::bigint",
             )
             .bind(id)
             .bind(&encrypted_token)
             .bind(&encrypted_refresh)
             .bind(&norm_shop)
             .bind(&settings)
+            .bind(aid)
             .execute(&st.db)
             .await
         }
@@ -1374,13 +1375,14 @@ async fn complete_install(
     match existing_id {
         Some(id) => {
             sqlx::query(
-                "UPDATE integrations_hooks SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now() WHERE id = $1::bigint",
+                "UPDATE integrations_hooks SET access_token = $2, shopify_refresh_token = $3, status = 1, reference_id = $4, settings = $5, updated_at = now() WHERE id = $1::bigint AND account_id = $6::bigint",
             )
             .bind(id)
             .bind(&enc_token)
             .bind(enc_refresh.as_deref())
             .bind(&shop)
             .bind(&settings)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         }
@@ -1530,7 +1532,7 @@ async fn custom_webhook_events(
 }
 
 async fn shopify_public_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
 ) -> Result<(i64, String, Value), ApiError> {
     let row: Option<(i64, Option<String>, Option<Value>)> = sqlx::query_as(
@@ -1632,10 +1634,11 @@ async fn storefront_widget_update(
     }
     settings["storefront_widget_website_token"] = json!(website_token);
     sqlx::query(
-        "UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint",
+        "UPDATE integrations_hooks SET settings = $2, updated_at = now() WHERE id = $1::bigint AND account_id = $3::bigint",
     )
     .bind(hook_id)
     .bind(settings)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     Ok(Json(json!({

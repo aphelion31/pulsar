@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/app/models/channel/telegram.rb, app/controllers/webhooks/telegram_controller.rb,
 //! and app/services/telegram/incoming_message_service.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -10,7 +11,7 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 use crate::{
     common::{ApiError, AppState},
@@ -410,7 +411,7 @@ async fn attach_media(
 
 #[allow(clippy::too_many_arguments)]
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     source_id: &str,
@@ -478,7 +479,7 @@ async fn find_or_create_contact(
 
 #[allow(clippy::too_many_arguments)]
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,

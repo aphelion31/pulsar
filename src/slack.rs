@@ -1,4 +1,5 @@
 //! CE Slack integration account routes.
+use crate::tenant::Db;
 use crate::common::*;
 use axum::http::StatusCode;
 use axum::{
@@ -12,7 +13,6 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::PgPool;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -33,7 +33,7 @@ pub fn public_routes() -> Router<AppState> {
         .route("/slack_uploads", get(slack_uploads_show))
 }
 
-async fn config(db: &PgPool, name: &str, default: &str) -> Result<String, ApiError> {
+async fn config(db: &Db, name: &str, default: &str) -> Result<String, ApiError> {
     let row: Option<(Value,)> =
         sqlx::query_as("SELECT serialized_value FROM installation_configs WHERE name=$1")
             .bind(name)
@@ -104,7 +104,7 @@ struct Hook {
     settings: Option<Value>,
     access_token: Option<String>,
 }
-async fn hook(db: &PgPool, account: i64) -> Result<Hook, ApiError> {
+async fn hook(db: &Db, account: i64) -> Result<Hook, ApiError> {
     Ok(sqlx::query_as("SELECT id,inbox_id,status,reference_id,settings,access_token FROM integrations_hooks WHERE account_id=$1 AND app_id='slack' ORDER BY id LIMIT 1").bind(account).fetch_one(db).await?)
 }
 fn hook_json(h: &Hook, account: i64, admin: bool) -> Value {
@@ -122,7 +122,7 @@ fn hook_json(h: &Hook, account: i64, admin: bool) -> Value {
     }
     value
 }
-pub(crate) async fn app(db: &PgPool, account: i64, admin: bool) -> Result<Value, ApiError> {
+pub(crate) async fn app(db: &Db, account: i64, admin: bool) -> Result<Value, ApiError> {
     let rows: Vec<Hook> = sqlx::query_as("SELECT id,inbox_id,status,reference_id,settings,access_token FROM integrations_hooks WHERE account_id=$1 AND app_id='slack' ORDER BY id").bind(account).fetch_all(db).await?;
     let mut hooks = Vec::new();
     for h in &rows {
@@ -416,13 +416,18 @@ async fn slack_webhook(
                 .as_str()
                 .or_else(|| ev["ts"].as_str())
                 .unwrap_or("");
-            if !text.is_empty() && !thread_ts.is_empty() {
+            let channel = ev["channel"].as_str().unwrap_or("");
+            if !text.is_empty() && !thread_ts.is_empty() && !channel.is_empty() {
+                // Only accounts whose Slack hook is connected to this channel.
                 let conv_id: Option<i64> = sqlx::query_scalar(
                     "SELECT id::bigint FROM conversations
-                     WHERE identifier = $1 OR additional_attributes->>'slack_thread_ts' = $1
+                     WHERE (identifier = $1 OR additional_attributes->>'slack_thread_ts' = $1)
+                       AND account_id IN (SELECT account_id FROM integrations_hooks
+                                          WHERE app_id = 'slack' AND reference_id = $2)
                      ORDER BY id DESC LIMIT 1",
                 )
                 .bind(thread_ts)
+                .bind(channel)
                 .fetch_optional(&st.db)
                 .await?;
                 if let Some(cid) = conv_id

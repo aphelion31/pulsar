@@ -4,6 +4,7 @@
 //! app/controllers/twilio/{callback,delivery_status}_controller.rb,
 //! and app/services/twilio/{incoming_message,delivery_status}_service.rb.
 
+use crate::tenant::Db;
 use std::collections::BTreeMap;
 
 use axum::{
@@ -18,7 +19,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha1::Sha1;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 use crate::{
     ar_encryption,
@@ -328,7 +329,7 @@ struct TwilioChannelRow {
 }
 
 async fn find_channel_for_number(
-    db: &PgPool,
+    db: &Db,
     messaging_service_sid: Option<&str>,
     account_sid: Option<&str>,
     number: Option<&str>,
@@ -394,7 +395,7 @@ async fn find_channel_for_number(
 }
 
 async fn find_channel_by_message_sid(
-    db: &PgPool,
+    db: &Db,
     message_sid: Option<&str>,
 ) -> Result<Option<TwilioChannelRow>, ApiError> {
     let Some(msid) = message_sid.filter(|s| !s.is_empty()) else {
@@ -551,7 +552,7 @@ async fn process_incoming(
 }
 
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     source_id: &str,
@@ -624,7 +625,7 @@ async fn find_or_create_contact(
 }
 
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,

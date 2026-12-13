@@ -4,9 +4,9 @@
 //!
 //! events::start runs every listener for every event, so `handle` dispatches on `ev.name`.
 
+use crate::tenant::Db;
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::common::AppState;
 use crate::events::Event;
@@ -59,7 +59,7 @@ struct NotifRow {
     pubsub_token: Option<String>,
 }
 
-async fn conv_ref(db: &PgPool, account_id: i64, display_id: i64) -> sqlx::Result<Option<ConvRef>> {
+async fn conv_ref(db: &Db, account_id: i64, display_id: i64) -> sqlx::Result<Option<ConvRef>> {
     sqlx::query_as(
         "SELECT id::bigint AS id, inbox_id::bigint AS inbox_id, team_id::bigint AS team_id,
                 status, assignee_id::bigint AS assignee_id, contact_id::bigint AS contact_id
@@ -252,7 +252,7 @@ pub(crate) fn mention_ids(text: &str, kind: &str) -> Vec<i64> {
 }
 
 async fn already_notified(
-    db: &PgPool,
+    db: &Db,
     conv_id: i64,
     user_id: i64,
     msg_id: i64,
@@ -269,7 +269,7 @@ async fn already_notified(
 }
 
 async fn add_participant(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     user_id: i64,
     conv_id: i64,
@@ -429,18 +429,20 @@ async fn email(st: &AppState, id: i64) -> anyhow::Result<()> {
         return Ok(());
     }
     let snippet: Option<String> = match message_id {
-        Some(m) => sqlx::query_scalar("SELECT content FROM messages WHERE id = $1")
+        Some(m) => sqlx::query_scalar("SELECT content FROM messages WHERE id = $1 AND account_id = $2")
             .bind(m)
+            .bind(account_id)
             .fetch_optional(&st.db)
             .await?
             .flatten(),
         None => sqlx::query_scalar(
             "SELECT content FROM messages
-             WHERE conversation_id = $1::bigint AND message_type IN (0, 1)
+             WHERE conversation_id = $1::bigint AND account_id = $2 AND message_type IN (0, 1)
                AND content IS NOT NULL AND content <> ''
              ORDER BY id DESC LIMIT 1",
         )
         .bind(conv_id)
+        .bind(account_id)
         .fetch_optional(&st.db)
         .await?
         .flatten(),
@@ -601,9 +603,10 @@ async fn broadcast(st: &AppState, account_id: i64, user_id: i64, id: i64) -> sql
          LEFT JOIN inboxes i ON i.id = c.inbox_id
          LEFT JOIN contacts co ON co.id = c.contact_id
          LEFT JOIN messages m ON m.id = n.secondary_actor_id
-         WHERE n.id = $1::bigint",
+         WHERE n.id = $1::bigint AND n.account_id = $2::bigint AND c.account_id = n.account_id",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_optional(db)
     .await?;
     let (display_id, inbox_name, contact_name, snippet) = ctx.unwrap_or((row.primary_actor_id, None, None, None));

@@ -5,6 +5,7 @@
 //! app/controllers/api/v1/accounts/concerns/{inbox_health_management,inbox_secret_management}.rb,
 //! and app/controllers/api/v1/accounts/inbox_csat_templates_controller.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -12,7 +13,7 @@ use axum::{
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 use std::collections::HashMap;
 
 use crate::{
@@ -50,7 +51,7 @@ struct InboxRow {
     csat_config: Option<Value>,
 }
 
-async fn load_inbox(db: &PgPool, account_id: i64, inbox_id: i64) -> Result<InboxRow, ApiError> {
+async fn load_inbox(db: &Db, account_id: i64, inbox_id: i64) -> Result<InboxRow, ApiError> {
     let r = sqlx::query(
         "SELECT id::bigint AS id, channel_type, channel_id::bigint AS channel_id, csat_config
          FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
@@ -69,7 +70,7 @@ async fn load_inbox(db: &PgPool, account_id: i64, inbox_id: i64) -> Result<Inbox
 }
 
 /// Chatwoot `authorize @inbox, :show?`: admins see every inbox, agents only their memberships.
-async fn authorize_show(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
+async fn authorize_show(db: &Db, au: &AccountUser, inbox_id: i64) -> Result<(), ApiError> {
     if au.is_admin() {
         return Ok(());
     }
@@ -87,7 +88,7 @@ async fn authorize_show(db: &PgPool, au: &AccountUser, inbox_id: i64) -> Result<
     }
 }
 
-async fn wa_provider(db: &PgPool, channel_id: i64) -> Result<String, ApiError> {
+async fn wa_provider(db: &Db, channel_id: i64) -> Result<String, ApiError> {
     Ok(sqlx::query_scalar::<_, String>(
         "SELECT provider FROM channel_whatsapp WHERE id::bigint = $1",
     )
@@ -97,7 +98,7 @@ async fn wa_provider(db: &PgPool, channel_id: i64) -> Result<String, ApiError> {
     .unwrap_or_default())
 }
 
-async fn twilio_medium(db: &PgPool, channel_id: i64) -> Result<i32, ApiError> {
+async fn twilio_medium(db: &Db, channel_id: i64) -> Result<i32, ApiError> {
     Ok(sqlx::query_scalar::<_, i32>(
         "SELECT COALESCE(medium, 0) FROM channel_twilio_sms WHERE id::bigint = $1",
     )
@@ -107,12 +108,12 @@ async fn twilio_medium(db: &PgPool, channel_id: i64) -> Result<i32, ApiError> {
     .unwrap_or(0))
 }
 
-async fn is_wa_cloud(db: &PgPool, inbox: &InboxRow) -> Result<bool, ApiError> {
+async fn is_wa_cloud(db: &Db, inbox: &InboxRow) -> Result<bool, ApiError> {
     Ok(inbox.channel_type == "Channel::Whatsapp"
         && wa_provider(db, inbox.channel_id).await? == "whatsapp_cloud")
 }
 
-async fn is_whatsapp(db: &PgPool, inbox: &InboxRow) -> Result<bool, ApiError> {
+async fn is_whatsapp(db: &Db, inbox: &InboxRow) -> Result<bool, ApiError> {
     Ok(inbox.channel_type == "Channel::Whatsapp"
         || (inbox.channel_type == "Channel::TwilioSms"
             && twilio_medium(db, inbox.channel_id).await? == 1))
@@ -209,14 +210,16 @@ async fn rotate_hmac_token(
 }
 
 async fn load_twilio_creds(
-    db: &PgPool,
+    db: &Db,
+    account_id: i64,
     channel_id: i64,
 ) -> Result<(String, String, Option<String>, Option<String>, i32), ApiError> {
     let r = sqlx::query(
         "SELECT account_sid, auth_token, phone_number, messaging_service_sid, COALESCE(medium, 0) AS medium
-         FROM channel_twilio_sms WHERE id::bigint = $1",
+         FROM channel_twilio_sms WHERE id::bigint = $1 AND account_id::bigint = $2",
     )
     .bind(channel_id)
+    .bind(account_id)
     .fetch_optional(db)
     .await?
     .ok_or_else(ApiError::not_found)?;
@@ -244,7 +247,7 @@ async fn health(
         ));
     }
     if inbox.channel_type == "Channel::TwilioSms" {
-        let (sid, tok, phone, msid, medium) = load_twilio_creds(&st.db, inbox.channel_id).await?;
+        let (sid, tok, phone, msid, medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
         let base = crate::channels::twilio::api_base();
         let client = reqwest::Client::new();
         let acc_resp = client
@@ -385,18 +388,20 @@ async fn message_templates(
     let name_filter = q.get("name").map(|s| s.trim()).filter(|s| !s.is_empty());
     let (mut templates, last_sync, name_key) = if inbox.channel_type == "Channel::Whatsapp" {
         let r: (Option<Value>, Option<chrono::NaiveDateTime>) = sqlx::query_as(
-            "SELECT message_templates, message_templates_last_updated FROM channel_whatsapp WHERE id::bigint = $1",
+            "SELECT message_templates, message_templates_last_updated FROM channel_whatsapp WHERE id::bigint = $1 AND account_id::bigint = $2",
         )
         .bind(inbox.channel_id)
+        .bind(account_id)
         .fetch_one(&st.db)
         .await?;
         let arr = r.0.and_then(|v| v.as_array().cloned()).unwrap_or_default();
         (arr, r.1.map(|dt| crate::common::ts(Some(dt))), "name")
     } else {
         let r: (Option<Value>, Option<chrono::NaiveDateTime>) = sqlx::query_as(
-            "SELECT content_templates, content_templates_last_updated FROM channel_twilio_sms WHERE id::bigint = $1",
+            "SELECT content_templates, content_templates_last_updated FROM channel_twilio_sms WHERE id::bigint = $1 AND account_id::bigint = $2",
         )
         .bind(inbox.channel_id)
+        .bind(account_id)
         .fetch_one(&st.db)
         .await?;
         let arr =
@@ -447,10 +452,11 @@ async fn whatsapp_business_management_token(
         "UPDATE channel_whatsapp
          SET provider_config = COALESCE(provider_config, '{}'::jsonb) || jsonb_build_object('business_management_token', $2::text),
              updated_at = now()
-         WHERE id::bigint = $1",
+         WHERE id::bigint = $1 AND account_id::bigint = $3",
     )
     .bind(inbox.channel_id)
     .bind(token)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -468,9 +474,10 @@ async fn register_webhook(
     let inbox = load_inbox(&st.db, account_id, id).await?;
     if is_wa_cloud(&st.db, &inbox).await? {
         let (phone, cfg): (String, Value) = sqlx::query_as(
-            "SELECT phone_number, provider_config FROM channel_whatsapp WHERE id::bigint = $1",
+            "SELECT phone_number, provider_config FROM channel_whatsapp WHERE id::bigint = $1 AND account_id::bigint = $2",
         )
         .bind(inbox.channel_id)
+        .bind(account_id)
         .fetch_one(&st.db)
         .await?;
         let waba_id = cfg["business_account_id"]
@@ -520,7 +527,7 @@ async fn register_webhook(
         ));
     }
     if inbox.channel_type == "Channel::TwilioSms" {
-        let (sid, tok, phone, msid, _medium) = load_twilio_creds(&st.db, inbox.channel_id).await?;
+        let (sid, tok, phone, msid, _medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
         let base = crate::channels::twilio::api_base();
         let client = reqwest::Client::new();
         let cb_url = format!("{}/twilio/callback", st.frontend_url.trim_end_matches('/'));
@@ -600,7 +607,7 @@ async fn register_webhook(
 }
 
 /// Chatwoot CSAT template ops: WhatsApp cloud and Twilio WhatsApp only, else 400.
-async fn csat_guard(db: &PgPool, inbox: &InboxRow) -> Result<(), ApiError> {
+async fn csat_guard(db: &Db, inbox: &InboxRow) -> Result<(), ApiError> {
     if is_whatsapp(db, inbox).await? {
         return Ok(());
     }
@@ -682,9 +689,10 @@ async fn csat_create(
 
     if is_wa_cloud(&st.db, &inbox).await? {
         let cfg: Value = sqlx::query_scalar(
-            "SELECT provider_config FROM channel_whatsapp WHERE id::bigint = $1",
+            "SELECT provider_config FROM channel_whatsapp WHERE id::bigint = $1 AND account_id::bigint = $2",
         )
         .bind(inbox.channel_id)
+        .bind(account_id)
         .fetch_one(&st.db)
         .await?;
         let waba_id = cfg["business_account_id"].as_str().unwrap_or("");
@@ -729,12 +737,13 @@ async fn csat_create(
             "UPDATE inboxes
              SET csat_config = COALESCE(csat_config, '{}'::jsonb) || jsonb_build_object('template', jsonb_build_object('name', $2::text, 'template_id', $3::text, 'status', 'PENDING', 'language', $4::text)),
                  updated_at = now()
-             WHERE id::bigint = $1",
+             WHERE id::bigint = $1 AND account_id::bigint = $5",
         )
         .bind(inbox_id)
         .bind(&saved_name)
         .bind(template_id.as_str().unwrap_or_default())
         .bind(language)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
         return Ok((
@@ -751,7 +760,7 @@ async fn csat_create(
     }
 
     // Twilio WhatsApp Content API
-    let (sid, tok, _phone, _msid, _medium) = load_twilio_creds(&st.db, inbox.channel_id).await?;
+    let (sid, tok, _phone, _msid, _medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
     let twilio_content_url = std::env::var("TWILIO_CONTENT_API_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -794,12 +803,13 @@ async fn csat_create(
         "UPDATE inboxes
          SET csat_config = COALESCE(csat_config, '{}'::jsonb) || jsonb_build_object('template', jsonb_build_object('name', $2::text, 'content_sid', $3::text, 'status', 'pending', 'language', $4::text)),
              updated_at = now()
-         WHERE id::bigint = $1",
+         WHERE id::bigint = $1 AND account_id::bigint = $5",
     )
     .bind(inbox_id)
     .bind(&tpl_name)
     .bind(&content_sid)
     .bind(language)
+    .bind(account_id)
     .execute(&st.db)
     .await?;
 

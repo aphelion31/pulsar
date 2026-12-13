@@ -1,8 +1,9 @@
 //! Keyset batch selection for conversation and contact exports.
 
+use crate::tenant::Db;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
-use sqlx::{PgExecutor, PgPool};
+use sqlx::PgExecutor;
 
 use crate::{
     common::{ApiError, account_feature_enabled},
@@ -220,7 +221,7 @@ pub struct ContactScopeSql {
 }
 
 pub async fn build_contact_scope(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     options: &Value,
 ) -> Result<ContactScopeSql, ApiError> {
@@ -264,7 +265,7 @@ pub async fn build_contact_scope(
 }
 
 pub async fn max_contact_id(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     scope: &ContactScopeSql,
 ) -> Result<Option<i64>, ApiError> {
@@ -280,7 +281,7 @@ pub async fn max_contact_id(
 }
 
 pub async fn select_contact_batch(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     scope: &ContactScopeSql,
     after_id: i64,

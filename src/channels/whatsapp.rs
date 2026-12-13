@@ -1,4 +1,5 @@
 //! WhatsApp Cloud webhooks, provider operations and outbound delivery.
+use crate::tenant::Db;
 use crate::{
     common::{ApiError, ApiResult, AppState, CurrentUser, require_account},
     conversations::{insert_message, reload},
@@ -15,7 +16,7 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 fn base() -> String {
     std::env::var("WHATSAPP_CLOUD_BASE_URL")
@@ -124,7 +125,7 @@ async fn create(
     result["reauthorization_required"] = json!(false);
     Ok(Json(result))
 }
-async fn config(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn config(db: &Db, id: i64) -> Result<Value, ApiError> {
     Ok(sqlx::query_scalar("SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND provider = 'whatsapp_cloud'").bind(id).fetch_optional(db).await?.ok_or_else(ApiError::not_found)?)
 }
 const MESSAGING_ACCOUNT_FIELDS: [&str; 3] = ["messages", "calls", "smb_message_echoes"];
@@ -141,7 +142,7 @@ pub(crate) fn insert_messaging_account_id(payload: &mut Value, cfg: &Value) {
     }
 }
 
-async fn channel(db: &PgPool, phone: &str) -> Result<Option<sqlx::postgres::PgRow>, ApiError> {
+async fn channel(db: &Db, phone: &str) -> Result<Option<sqlx::postgres::PgRow>, ApiError> {
     Ok(sqlx::query("SELECT w.id::bigint AS channel_id, w.provider_config, i.id::bigint AS inbox_id, i.account_id::bigint AS account_id, i.lock_to_single_conversation FROM channel_whatsapp w JOIN inboxes i ON i.channel_id = w.id AND i.account_id = w.account_id AND i.channel_type = 'Channel::Whatsapp' WHERE w.phone_number = $1 AND w.provider = 'whatsapp_cloud'").bind(phone).fetch_optional(db).await?)
 }
 async fn verify_webhook(
@@ -201,7 +202,7 @@ async fn webhook(
         && MESSAGING_ACCOUNT_FIELDS.contains(&field_name)
         && let Some(entry_id) = entry0["id"].as_str().filter(|id| safe_id(id))
     {
-        track_messaging_account(&st.db, channel_id, &cfg, entry_id).await;
+        track_messaging_account(&st.db, account, channel_id, &cfg, entry_id).await;
     }
     for entry in payload["entry"].as_array().into_iter().flatten() {
         for change in entry["changes"].as_array().into_iter().flatten() {
@@ -224,7 +225,7 @@ async fn webhook(
                     Some("failed") => 3,
                     _ => continue,
                 };
-                sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).execute(&st.db).await?;
+                sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND account_id = $4 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).bind(account).execute(&st.db).await?;
             }
             for msg in v["messages"].as_array().into_iter().flatten() {
                 process_message(&st, account, inbox, locked, &cfg, v, msg).await?;
@@ -246,10 +247,11 @@ async fn process_message(
         return Ok(());
     };
     if sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2)",
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2 AND account_id = $3)",
     )
     .bind(inbox as i32)
     .bind(id)
+    .bind(account)
     .fetch_one(&st.db)
     .await?
     {
@@ -452,7 +454,7 @@ fn is_not_messaging_account_err(err_val: Option<&Value>) -> bool {
         == Some(NOT_A_MESSAGING_ACCOUNT_SUBCODE)
 }
 
-async fn whatsapp_config_str(db: &PgPool, name: &str) -> Option<String> {
+async fn whatsapp_config_str(db: &Db, name: &str) -> Option<String> {
     if let Ok(v) = std::env::var(name)
         && !v.trim().is_empty()
     {
@@ -515,7 +517,7 @@ fn mark_denied_cache(key: String, secs: u64) {
 }
 
 async fn check_messaging_scope_access(
-    db: &PgPool,
+    db: &Db,
     channel_id: i64,
     cfg: &Value,
     entry_id: &str,
@@ -628,7 +630,13 @@ async fn check_messaging_scope_access(
     granted
 }
 
-async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entry_id: &str) {
+async fn track_messaging_account(
+    db: &Db,
+    account: i64,
+    channel_id: i64,
+    cfg: &Value,
+    entry_id: &str,
+) {
     let business_id = cfg["business_account_id"].as_str().unwrap_or("");
     let confirmed_id = cfg["messaging_account_id"].as_str().unwrap_or("");
     let webhook_id = cfg["webhook_messaging_account_id"].as_str().unwrap_or("");
@@ -638,9 +646,10 @@ async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entr
             && let Ok(mut tx) = db.begin().await
         {
             if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
-                "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+                "SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND account_id = $2 FOR UPDATE",
             )
             .bind(channel_id)
+            .bind(account)
             .fetch_optional(&mut *tx)
             .await
                 && live_cfg["business_account_id"].as_str() == Some(entry_id)
@@ -649,10 +658,11 @@ async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entr
             {
                 obj.insert("messaging_account_id".into(), json!(entry_id));
                 let _ = sqlx::query(
-                    "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+                    "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
                 )
                 .bind(channel_id)
                 .bind(&live_cfg)
+                .bind(account)
                 .execute(&mut *tx)
                 .await;
             }
@@ -663,9 +673,10 @@ async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entr
         && let Ok(mut tx) = db.begin().await
     {
         if let Ok(Some(mut live_cfg)) = sqlx::query_scalar::<_, Value>(
-            "SELECT provider_config FROM channel_whatsapp WHERE id = $1 FOR UPDATE",
+            "SELECT provider_config FROM channel_whatsapp WHERE id = $1 AND account_id = $2 FOR UPDATE",
         )
         .bind(channel_id)
+        .bind(account)
         .fetch_optional(&mut *tx)
         .await
             && live_cfg["business_account_id"].as_str() != Some(entry_id)
@@ -674,10 +685,11 @@ async fn track_messaging_account(db: &PgPool, channel_id: i64, cfg: &Value, entr
         {
             obj.insert("webhook_messaging_account_id".into(), json!(entry_id));
             let _ = sqlx::query(
-                "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1",
+                "UPDATE channel_whatsapp SET provider_config = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
             )
             .bind(channel_id)
             .bind(&live_cfg)
+            .bind(account)
             .execute(&mut *tx)
             .await;
         }
@@ -717,7 +729,7 @@ async fn phone_number_listed_for_token(token: &str, waba_id: &str, phone_number_
 }
 
 async fn try_adopt_webhook_messaging_account(
-    db: &PgPool,
+    db: &Db,
     channel_id: i64,
     cfg: &Value,
     failed_business: &str,
@@ -796,7 +808,7 @@ async fn try_adopt_webhook_messaging_account(
     true
 }
 
-pub(crate) async fn sync_templates(db: &PgPool, id: i64) -> Result<(), ApiError> {
+pub(crate) async fn sync_templates(db: &Db, id: i64) -> Result<(), ApiError> {
     let mut cfg = config(db, id).await?;
     let mut switched = false;
     loop {
@@ -866,7 +878,7 @@ pub(crate) async fn sync_templates(db: &PgPool, id: i64) -> Result<(), ApiError>
     }
 }
 
-pub(crate) async fn health(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+pub(crate) async fn health(db: &Db, id: i64) -> Result<Value, ApiError> {
     let cfg = config(db, id).await?;
     let phone = field(&cfg, "phone_number_id")?;
     let business = field(&cfg, "business_account_id")?;
@@ -1053,7 +1065,7 @@ async fn subscribe_webhook_meta(
 }
 
 async fn validate_manual_setup(
-    db: &PgPool,
+    db: &Db,
     waba_id: &str,
     phone_number_id: &str,
     access_token: &str,
@@ -1285,11 +1297,12 @@ async fn embedded_authorization(
         let ch_id: i64 = row.try_get("channel_id")?;
         let name: String = row.try_get("name")?;
         sqlx::query(
-            "UPDATE channel_whatsapp SET phone_number = $2, provider_config = $3, updated_at = now() WHERE id::bigint = $1",
+            "UPDATE channel_whatsapp SET phone_number = $2, provider_config = $3, updated_at = now() WHERE id::bigint = $1 AND account_id::bigint = $4",
         )
         .bind(ch_id)
         .bind(&phone_number)
         .bind(&provider_config)
+        .bind(account_id)
         .execute(&st.db)
         .await?;
         (iid, name)
@@ -1458,7 +1471,7 @@ async fn manual_connect(
 }
 
 async fn load_manual_whatsapp_inbox(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
 ) -> Result<(String, Value), ApiError> {

@@ -1,6 +1,7 @@
 //! Contacts endpoints. Owned by this worker.
 //! See WORKERS.md and ../chatwoot/app/controllers/api/v1/accounts/contacts_controller.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -12,7 +13,6 @@ use axum::{
 use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts};
 
@@ -410,15 +410,16 @@ struct ContactInboxRow {
     inbox_channel_type: Option<String>,
 }
 
-async fn fetch_contact_inboxes(db: &PgPool, contact_id: i64) -> Vec<Value> {
+async fn fetch_contact_inboxes(db: &Db, account_id: i64, contact_id: i64) -> Vec<Value> {
     let rows = sqlx::query_as::<_, ContactInboxRow>(
         "SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
          FROM contact_inboxes ci
          JOIN inboxes i ON i.id = ci.inbox_id
-         WHERE ci.contact_id = $1
+         WHERE ci.contact_id = $1 AND i.account_id = $2
          ORDER BY ci.id ASC"
     )
     .bind(contact_id)
+    .bind(account_id as i32)
     .fetch_all(db)
     .await
     .unwrap_or_default();
@@ -480,9 +481,9 @@ fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
     obj
 }
 
-async fn build_contact_json(db: &PgPool, c: &ContactRow, include_inboxes: bool) -> Value {
+async fn build_contact_json(db: &Db, c: &ContactRow, include_inboxes: bool) -> Value {
     let inboxes = if include_inboxes {
-        Some(fetch_contact_inboxes(db, c.id as i64).await)
+        Some(fetch_contact_inboxes(db, c.account_id as i64, c.id as i64).await)
     } else {
         None
     };
@@ -776,7 +777,7 @@ async fn filter_contact_inbox(
 }
 
 pub(crate) async fn build_contact_filter_where(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     filters: &[FilterPayloadItem],
 ) -> Result<(String, Vec<String>), ApiError> {
@@ -1540,6 +1541,7 @@ async fn labels_index(
     State(st): State<AppState>,
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
+    ensure_contact_in_account(&st.db, account_id, id).await?;
 
     let labels: Vec<String> = sqlx::query_scalar(
         "SELECT t.name FROM tags t
@@ -1621,6 +1623,15 @@ async fn labels_create(
     Ok(Json(json!({ "payload": out_labels })))
 }
 
+async fn ensure_contact_in_account(db: &Db, account_id: i64, contact_id: i64) -> Result<(), ApiError> {
+    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2")
+        .bind(account_id as i32)
+        .bind(contact_id as i32)
+        .fetch_optional(db)
+        .await?;
+    found.map(|_| ()).ok_or_else(ApiError::not_found)
+}
+
 // GET /contacts/{id}/contact_inboxes
 async fn contact_inboxes_list(
     Path((account_id, id)): Path<(i64, i64)>,
@@ -1628,7 +1639,8 @@ async fn contact_inboxes_list(
     State(st): State<AppState>,
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
-    let inboxes = fetch_contact_inboxes(&st.db, id).await;
+    ensure_contact_in_account(&st.db, account_id, id).await?;
+    let inboxes = fetch_contact_inboxes(&st.db, account_id, id).await;
     Ok(Json(json!({ "payload": inboxes })))
 }
 

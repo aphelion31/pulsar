@@ -1,5 +1,6 @@
 //! Voice & Calls (Twilio Voice + WhatsApp Calling + Inbox Voice Settings).
 //! Mirrors chatwoot/enterprise/app/controllers/{api/v1/accounts/{calls,conference,whatsapp_calls,inboxes},twilio/voice}_controller.rb.
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use axum::{
@@ -14,7 +15,7 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::*;
 
@@ -111,7 +112,7 @@ fn i64_param(v: &Value, k: &str) -> Option<i64> {
     })
 }
 
-async fn call_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn call_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT ca.id, ca.account_id, ca.inbox_id, ca.conversation_id, ca.contact_id, ca.message_id,
                 ca.accepted_by_agent_id, ca.provider_call_id, ca.provider, ca.direction, ca.status,
@@ -255,7 +256,7 @@ async fn calls_index(
 }
 
 async fn ensure_call_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,
@@ -942,7 +943,7 @@ async fn disable_whatsapp_calling(
 }
 
 async fn merge_inbox_voice_config(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     patch: Value,
@@ -1106,7 +1107,7 @@ fn xml_response(xml: String) -> Response {
         .into_response()
 }
 
-async fn find_twilio_voice_inbox(db: &PgPool, phone: &str) -> Result<(i64, i64), ApiError> {
+async fn find_twilio_voice_inbox(db: &Db, phone: &str) -> Result<(i64, i64), ApiError> {
     let clean = phone.trim();
     let with_plus = if clean.starts_with('+') {
         clean.to_string()
@@ -1364,7 +1365,7 @@ async fn set_whatsapp_callback_permission(
 }
 
 async fn call_whisper_transcribe(
-    db: &PgPool,
+    db: &Db,
     filename: &str,
     content_type: &str,
     audio_bytes: &[u8],

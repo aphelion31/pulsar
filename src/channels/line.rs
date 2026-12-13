@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/app/models/channel/line.rb, app/controllers/webhooks/line_controller.rb,
 //! app/jobs/webhooks/line_events_job.rb, and app/services/line/incoming_message_service.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -13,7 +14,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{Postgres, Row, Transaction};
 
 use crate::{
     common::{ApiError, AppState},
@@ -257,7 +258,7 @@ async fn fetch_profile_name(
 }
 
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     user_id: &str,
@@ -318,7 +319,7 @@ async fn find_or_create_contact(
 }
 
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,

@@ -1,3 +1,4 @@
+use crate::tenant::Db;
 use std::{
     net::{IpAddr, SocketAddr},
     time::Duration,
@@ -6,7 +7,7 @@ use std::{
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{common::AppState, events::Event};
 
@@ -158,7 +159,7 @@ pub(crate) async fn deliver_with_headers(
 }
 
 pub(crate) async fn build_event_payload(
-    db: &PgPool,
+    db: &Db,
     ev: &Event,
 ) -> anyhow::Result<Option<(Option<i64>, Value)>> {
     let event = ev.name.replace('.', "_");

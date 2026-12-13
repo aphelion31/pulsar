@@ -5,6 +5,7 @@
 //! - app/builders/account_builder.rb
 //! - app/controllers/devise_overrides/confirmations_controller.rb#create
 //! - app/controllers/auth/resend_confirmations_controller.rb#create
+use crate::tenant::Db;
 use axum::{
     Json,
     extract::{FromRef, FromRequestParts, State},
@@ -14,7 +15,6 @@ use axum::{
 use base64::Engine;
 use rand::Rng;
 use serde_json::{Value, json};
-use sqlx::PgPool;
 
 use crate::common::*;
 
@@ -26,7 +26,7 @@ pub struct OptionalUser(pub Option<CurrentUser>);
 
 impl<S: Send + Sync> FromRequestParts<S> for OptionalUser
 where
-    PgPool: FromRef<S>,
+    crate::tenant::Db: FromRef<S>,
 {
     type Rejection = std::convert::Infallible;
 
@@ -57,7 +57,7 @@ fn auth_headers(uid: &str, client: &str, token: &str, expiry: i64) -> HeaderMap 
 }
 
 async fn issue_token(
-    db: &PgPool,
+    db: &Db,
     user_id: i64,
     tokens: Option<Value>,
 ) -> Result<(String, String, i64), ApiError> {
@@ -114,7 +114,7 @@ fn parse_config_scalar(v: &Value) -> Option<String> {
 }
 
 /// Mirrors `GlobalConfigService.load(key, default)`.
-async fn load_config(db: &PgPool, key: &str, default: &str) -> String {
+async fn load_config(db: &Db, key: &str, default: &str) -> String {
     let row: Option<(Value,)> = sqlx::query_as(
         "SELECT serialized_value FROM installation_configs WHERE name = $1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -134,7 +134,7 @@ async fn load_config(db: &PgPool, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
-async fn signup_enabled(db: &PgPool) -> (bool, String) {
+async fn signup_enabled(db: &Db) -> (bool, String) {
     let raw = load_config(db, "ENABLE_ACCOUNT_SIGNUP", "false").await;
     let enabled = !raw.eq_ignore_ascii_case("false");
     (enabled, raw)
@@ -148,7 +148,7 @@ fn api_only_signup(raw_signup_cfg: &str) -> bool {
 }
 
 /// Mirrors `ChatwootCaptcha#valid?`: skips when `HCAPTCHA_SERVER_KEY` is blank.
-async fn verify_captcha(db: &PgPool, client_response: Option<&str>) -> bool {
+async fn verify_captcha(db: &Db, client_response: Option<&str>) -> bool {
     let server_key = load_config(db, "HCAPTCHA_SERVER_KEY", "").await;
     if server_key.trim().is_empty() {
         return true;
@@ -261,7 +261,7 @@ fn msg_err(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn create_account_inner(
-    db: &PgPool,
+    db: &Db,
     current_user: Option<CurrentUser>,
     body: Value,
     is_v2: bool,
@@ -418,7 +418,7 @@ async fn create_account_inner(
 
 /// POST /api/v1/accounts
 pub async fn v1_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     OptionalUser(user): OptionalUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
@@ -427,7 +427,7 @@ pub async fn v1_create(
 
 /// POST /api/v2/accounts
 pub async fn v2_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     OptionalUser(user): OptionalUser,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
@@ -435,7 +435,7 @@ pub async fn v2_create(
 }
 
 /// POST /auth/confirmation {confirmation_token}
-pub async fn confirm(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiResult<Response> {
+pub async fn confirm(State(db): State<Db>, Json(body): Json<Value>) -> ApiResult<Response> {
     let token = body["confirmation_token"].as_str().unwrap_or("").trim();
     if token.is_empty() {
         return Ok(msg_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token"));
@@ -475,7 +475,7 @@ pub async fn confirm(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiRe
 
 /// POST /resend_confirmation {email, h_captcha_client_response?}
 pub async fn resend_confirmation(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     crate::common::OptionalPeerIp(peer): crate::common::OptionalPeerIp,
     headers: axum::http::HeaderMap,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,

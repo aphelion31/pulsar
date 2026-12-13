@@ -2,6 +2,7 @@
 //! documents, assistant responses, FAQ suggestions, bulk actions, message reports,
 //! agent sessions, copilot threads/messages/runs, custom tools, MCP servers,
 //! tools manifest, and AI writing tasks.
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -12,7 +13,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2_compat::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::*;
 
@@ -301,7 +302,7 @@ fn parse_yaml_or_json_str(v: &Value) -> Option<String> {
     }
 }
 
-async fn installation_config_str(db: &PgPool, name: &str) -> Option<String> {
+async fn installation_config_str(db: &Db, name: &str) -> Option<String> {
     let val: Option<Value> = sqlx::query_scalar(
         "SELECT serialized_value FROM installation_configs WHERE name = $1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -320,7 +321,7 @@ pub(crate) struct LlmConfig {
 }
 
 pub(crate) async fn resolve_llm_config(
-    db: &PgPool,
+    db: &Db,
     model_override: Option<&str>,
 ) -> Result<LlmConfig, ApiError> {
     let env_url = std::env::var("CAPTAIN_LLM_API_URL")
@@ -416,7 +417,7 @@ pub(crate) async fn call_llm_chat(
 }
 
 async fn resolve_llm_model_for_feature(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     feature: &str,
 ) -> Option<String> {
@@ -468,7 +469,7 @@ fn feature_title(feature: &str) -> &'static str {
     }
 }
 
-async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiError> {
+async fn preferences_payload(db: &Db, account_id: i64) -> Result<Value, ApiError> {
     let attrs: Value = sqlx::query_scalar(
         "SELECT COALESCE(custom_attributes, '{}'::jsonb) FROM accounts WHERE id = $1::bigint",
     )
@@ -606,7 +607,7 @@ async fn preferences_update(
 // Assistants
 // ============================================================================
 
-async fn assistant_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn assistant_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let row = sqlx::query(
         "SELECT id, name, description, account_id, config, response_guidelines, guardrails,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at,
@@ -658,7 +659,7 @@ async fn assistant_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, 
     }))
 }
 
-async fn ensure_assistant(db: &PgPool, account_id: i64, assistant_id: i64) -> Result<(), ApiError> {
+async fn ensure_assistant(db: &Db, account_id: i64, assistant_id: i64) -> Result<(), ApiError> {
     let exists: Option<i64> =
         sqlx::query_scalar("SELECT id FROM captain_assistants WHERE id = $1 AND account_id = $2")
             .bind(assistant_id)
@@ -1074,7 +1075,7 @@ fn range_days(range: Option<&str>) -> i64 {
 }
 
 async fn assistant_stats_payload(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     id: i64,
     days: i64,
@@ -1477,7 +1478,7 @@ async fn inboxes_destroy(
 // ============================================================================
 
 async fn scenario_json(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     assistant_id: i64,
     id: i64,
@@ -1746,7 +1747,7 @@ async fn scenarios_tool_suggestions(
 // Documents
 // ============================================================================
 
-async fn document_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn document_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT d.id, d.name, d.external_link, d.content, d.assistant_id, d.account_id,
                 d.status, d.metadata, d.sync_status,
@@ -1885,7 +1886,7 @@ async fn documents_index(
 
 #[allow(dead_code)]
 pub(crate) async fn due_auto_sync_document_ids(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     due_before_secs: i64,
     stuck_before_secs: i64,
@@ -2068,7 +2069,7 @@ async fn documents_destroy(
 // Assistant Responses (FAQs) & FAQ Suggestions
 // ============================================================================
 
-async fn response_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn response_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT ar.id, ar.question, ar.answer, ar.assistant_id, ar.account_id, ar.status,
                 ar.documentable_type, ar.documentable_id, ar.edited,
@@ -2328,7 +2329,7 @@ async fn responses_drilldown(
     ))
 }
 
-async fn suggestion_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn suggestion_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT s.id, s.question, s.answer, s.assistant_id, s.account_id, s.language, s.source_count, s.status,
                 EXTRACT(EPOCH FROM s.created_at)::bigint AS created_at,
@@ -2811,7 +2812,7 @@ async fn agent_session_show(
 // Copilot Threads, Messages, Runs
 // ============================================================================
 
-async fn copilot_thread_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn copilot_thread_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id, title, user_id, account_id, assistant_id,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at,
@@ -2835,7 +2836,7 @@ async fn copilot_thread_json(db: &PgPool, account_id: i64, id: i64) -> Result<Va
     }))
 }
 
-async fn copilot_message_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn copilot_message_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id, copilot_thread_id, account_id, message, message_type,
                 EXTRACT(EPOCH FROM created_at)::bigint AS created_at
@@ -2906,7 +2907,7 @@ async fn copilot_threads_index(
 }
 
 async fn generate_copilot_reply(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     thread_id: i64,
     assistant_id: Option<i64>,
@@ -3199,7 +3200,7 @@ async fn copilot_runs_reject(
 // Custom Tools
 // ============================================================================
 
-async fn custom_tool_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn custom_tool_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id, account_id, assistant_id, slug, title, description, http_method, endpoint_url,
                 request_template, response_template, auth_type, param_schema, enabled, headers,
@@ -3539,7 +3540,7 @@ fn mcp_definition_digest(def: &Value) -> String {
 }
 
 async fn record_mcp_live_tools(
-    db: &PgPool,
+    db: &Db,
     mcp_server_id: i64,
     account_id: i64,
     live_defs: &[Value],
@@ -3568,9 +3569,10 @@ async fn record_mcp_live_tools(
             None => "missing",
         };
         if new_state != old_state {
-            sqlx::query("UPDATE captain_mcp_tools SET review_state = $1 WHERE id = $2")
+            sqlx::query("UPDATE captain_mcp_tools SET review_state = $1 WHERE id = $2 AND account_id = $3")
                 .bind(new_state)
                 .bind(tid)
+                .bind(account_id)
                 .execute(db)
                 .await?;
         }
@@ -3578,7 +3580,7 @@ async fn record_mcp_live_tools(
     Ok(())
 }
 
-async fn mcp_server_json(db: &PgPool, account_id: i64, id: i64) -> Result<Value, ApiError> {
+async fn mcp_server_json(db: &Db, account_id: i64, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id, account_id, assistant_id, url, name, auth_type, auth_header, status,
                 last_error, enabled,
@@ -4214,7 +4216,7 @@ pub(crate) fn channel_formatting_rule(
 }
 
 async fn load_conversation_formatting_rule(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     display_id: Option<i64>,
     private_note: bool,
@@ -4277,7 +4279,7 @@ pub(crate) fn parse_language_detection(payload: &Value, raw_text: &str) -> (Opti
 }
 
 pub(crate) async fn captain_translate_message(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     conv_id: i64,
     msg_id: i64,
@@ -4366,7 +4368,7 @@ Return JSON with keys: verbatim_spans (array of strings), translation (string)."
 }
 
 async fn load_conversation_transcript(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     display_id: i64,
 ) -> Result<(i64, String), ApiError> {

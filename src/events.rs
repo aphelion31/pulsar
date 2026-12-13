@@ -10,6 +10,7 @@
 //! listeners finished, so events in flight survive a restart (at-least-once, like Sidekiq retries).
 //! Rows left by a crash are replayed on startup; after MAX_ATTEMPTS they are dropped with an error log.
 
+use crate::tenant::Db;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -90,7 +91,7 @@ pub fn start(st: AppState, listeners: Vec<(&'static str, Handler)>) {
 }
 
 /// Re-dispatch events a previous process left behind (crash or restart mid-delivery).
-async fn replay(db: &sqlx::PgPool, out: &UnboundedSender<(i64, Event)>) {
+async fn replay(db: &Db, out: &UnboundedSender<(i64, Event)>) {
     let dropped = sqlx::query("DELETE FROM pulsar_events WHERE attempts >= $1")
         .bind(MAX_ATTEMPTS)
         .execute(db)

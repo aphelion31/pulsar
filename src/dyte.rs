@@ -3,6 +3,7 @@
 //! chatwoot/app/controllers/api/v1/widget/integrations/dyte_controller.rb,
 //! chatwoot/lib/integrations/dyte/processor_service.rb, and chatwoot/lib/dyte.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -15,7 +16,6 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::PgPool;
 use std::sync::OnceLock;
 
 use crate::{
@@ -63,7 +63,7 @@ struct DyteCreds {
     api_token: String,
 }
 
-async fn load_dyte_creds(db: &PgPool, account_id: i64) -> Result<Option<DyteCreds>, ApiError> {
+async fn load_dyte_creds(db: &Db, account_id: i64) -> Result<Option<DyteCreds>, ApiError> {
     let settings: Option<Value> = sqlx::query_scalar(
         "SELECT settings FROM integrations_hooks WHERE account_id = $1::bigint AND app_id = 'dyte' ORDER BY id LIMIT 1",
     )
@@ -90,7 +90,7 @@ async fn load_dyte_creds(db: &PgPool, account_id: i64) -> Result<Option<DyteCred
     }
 }
 
-async fn authorize_conv(db: &PgPool, au: &AccountUser, c: &Conv) -> Result<(), ApiError> {
+async fn authorize_conv(db: &Db, au: &AccountUser, c: &Conv) -> Result<(), ApiError> {
     if !au.is_admin() {
         let member: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2)",
@@ -255,7 +255,7 @@ async fn dyte_fetch_participants(
 // ---------- ProcessorService logic ----------
 
 async fn store_participant_id(
-    db: &PgPool,
+    db: &Db,
     message_id: i64,
     attrs: &Value,
     client_id: &str,
@@ -299,7 +299,7 @@ async fn store_participant_id(
 }
 
 async fn add_participant_flow(
-    db: &PgPool,
+    db: &Db,
     creds: &DyteCreds,
     message_id: i64,
     attrs: &Value,
