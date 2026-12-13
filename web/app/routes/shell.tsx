@@ -74,6 +74,7 @@ export default function Shell() {
         mobileOpen={mobileOpen}
         onCloseMobile={() => setMobileOpen(false)}
         onOpenShortcuts={() => setShortcutsOpen(true)}
+        subscribe={subscribe}
       />
       <main className="relative flex min-w-0 flex-1 flex-col bg-n-surface-1">
         <button
