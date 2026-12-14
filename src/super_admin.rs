@@ -1148,14 +1148,18 @@ async fn account_users_destroy(
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let n = sqlx::query("DELETE FROM account_users WHERE id = $1")
-        .bind(id)
-        .execute(&db)
-        .await?
-        .rows_affected();
-    if n == 0 {
+    let mut tx = db.begin().await?;
+    let removed: Option<(i64, i64)> = sqlx::query_as(
+        "DELETE FROM account_users WHERE id = $1 RETURNING account_id::bigint, user_id::bigint",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((account_id, user_id)) = removed else {
         return Err(ApiError::not_found());
-    }
+    };
+    crate::settings::remove_personal_canned_responses(&mut tx, account_id, user_id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

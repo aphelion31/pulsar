@@ -4,6 +4,7 @@ import { useOutletContext } from "react-router";
 import Button from "~/components/next/Button";
 import { RichTextEditor } from "~/components/next/RichTextEditor";
 import { acct, api, type Canned, type CannedFile } from "~/lib/api";
+import { CANNED_VISIBILITY } from "~/lib/cannedResponseHelper";
 import { bytes } from "~/lib/format";
 import { t } from "~/lib/i18n";
 import { renderSafeMarkdown } from "~/lib/markdown";
@@ -17,11 +18,13 @@ export default function CannedSettings() {
   const [items, setItems] = useState<Canned[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [activeTab, setActiveTab] = useState<"personal" | "shared" | "all">("all");
   const [descending, setDescending] = useState(false);
   const [mode, setMode] = useState<"add" | "edit" | "delete" | null>(null);
   const [selected, setSelected] = useState<Canned | null>(null);
   const [code, setCode] = useState("");
   const [content, setContent] = useState("");
+  const [visibility, setVisibility] = useState<"personal" | "shared">(CANNED_VISIBILITY.PERSONAL);
   const [attachedFiles, setAttachedFiles] = useState<CannedFile[]>([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +46,13 @@ export default function CannedSettings() {
     setSelected(item ?? null);
     setCode(item?.short_code ?? "");
     setContent(item?.content ?? "");
+    setVisibility(
+      item
+        ? (item.visibility ?? CANNED_VISIBILITY.SHARED)
+        : activeTab === CANNED_VISIBILITY.SHARED
+          ? CANNED_VISIBILITY.SHARED
+          : CANNED_VISIBILITY.PERSONAL
+    );
     setAttachedFiles(item?.files ?? []);
     setError("");
     setMode(item ? "edit" : "add");
@@ -93,6 +103,7 @@ export default function CannedSettings() {
         json: {
           short_code: code,
           content,
+          visibility,
           files: attachedFiles.map((f) => f.signed_id),
         },
       });
@@ -120,9 +131,23 @@ export default function CannedSettings() {
     }
   }
 
-  const filtered = items
+  const personalItems = items.filter((item) => item.visibility === CANNED_VISIBILITY.PERSONAL);
+  const sharedItems = items.filter((item) => item.visibility !== CANNED_VISIBILITY.PERSONAL);
+  const tabItems =
+    activeTab === CANNED_VISIBILITY.PERSONAL
+      ? personalItems
+      : activeTab === CANNED_VISIBILITY.SHARED
+        ? sharedItems
+        : items;
+  const filtered = tabItems
     .filter((item) => `${item.short_code} ${item.content}`.toLowerCase().includes(search.trim().toLowerCase()))
     .sort((a, b) => (descending ? -1 : 1) * a.short_code.localeCompare(b.short_code));
+  const emptyTabMessage =
+    activeTab === CANNED_VISIBILITY.PERSONAL
+      ? t("CANNED_MGMT.LIST.NO_PERSONAL")
+      : activeTab === CANNED_VISIBILITY.SHARED
+        ? t("CANNED_MGMT.LIST.NO_SHARED")
+        : t("CANNED_MGMT.LIST.404");
   const section = mode === "edit" ? "EDIT" : "ADD";
 
   return (
@@ -142,7 +167,32 @@ export default function CannedSettings() {
         </div>
         <Button sm label={t("CANNED_MGMT.HEADER_BTN_TXT")} onClick={() => open()} />
       </header>
-      <div className="mb-4 flex justify-end">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div role="tablist" className="inline-flex rounded-lg border border-n-weak bg-n-solid-1 p-1 text-xs">
+          {(
+            [
+              { key: "personal", label: t("CANNED_MGMT.TABS.PERSONAL"), count: personalItems.length },
+              { key: "shared", label: t("CANNED_MGMT.TABS.SHARED"), count: sharedItems.length },
+              { key: "all", label: t("CANNED_MGMT.TABS.ALL"), count: items.length },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
+                activeTab === tab.key
+                  ? "bg-n-background text-n-slate-12 shadow-xs"
+                  : "text-n-slate-11 hover:text-n-slate-12"
+              }`}
+            >
+              <span>{tab.label}</span>
+              <span className="rounded bg-n-alpha-2 px-1.5 py-0.5 text-[11px]">{tab.count}</span>
+            </button>
+          ))}
+        </div>
         <input
           aria-label={t("CANNED_MGMT.SEARCH_PLACEHOLDER")}
           placeholder={t("CANNED_MGMT.SEARCH_PLACEHOLDER")}
@@ -158,8 +208,8 @@ export default function CannedSettings() {
       )}
       {loading ? (
         <p>{t("CANNED_MGMT.LOADING")}</p>
-      ) : !items.length ? (
-        <p>{t("CANNED_MGMT.LIST.404")}</p>
+      ) : !tabItems.length ? (
+        <p>{emptyTabMessage}</p>
       ) : (
         <table className="w-full text-left text-sm">
           <thead>
@@ -178,6 +228,17 @@ export default function CannedSettings() {
                 <td className="p-3">
                   <div className="flex items-center gap-2">
                     <strong className="font-medium">{item.short_code}</strong>
+                    <span
+                      className={`inline-flex items-center rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                        item.visibility === CANNED_VISIBILITY.PERSONAL
+                          ? "bg-n-blue-3 text-n-blue-11"
+                          : "bg-n-alpha-2 text-n-slate-11"
+                      }`}
+                    >
+                      {item.visibility === CANNED_VISIBILITY.PERSONAL
+                        ? t("CANNED_MGMT.VISIBILITY.PERSONAL.BADGE")
+                        : t("CANNED_MGMT.VISIBILITY.SHARED.BADGE")}
+                    </span>
                     {(item.files?.length ?? 0) > 0 && (
                       <span className="inline-flex items-center gap-1 rounded bg-n-alpha-2 px-1.5 py-0.5 text-xs text-n-slate-11">
                         <Paperclip className="size-3" />
@@ -216,7 +277,7 @@ export default function CannedSettings() {
           </tbody>
         </table>
       )}
-      {!!items.length && !filtered.length && <p>{t("CANNED_MGMT.NO_RESULTS")}</p>}
+      {!!tabItems.length && !filtered.length && <p>{t("CANNED_MGMT.NO_RESULTS")}</p>}
       {mode && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div
@@ -274,6 +335,44 @@ export default function CannedSettings() {
                         className="rounded-lg border border-n-weak bg-n-background px-3 py-2"
                       />
                     </label>
+                    <div className="grid gap-1.5 text-sm">
+                      <span id="canned-visibility-label">{t("CANNED_MGMT.VISIBILITY.LABEL")}</span>
+                      <div
+                        role="radiogroup"
+                        aria-labelledby="canned-visibility-label"
+                        className="grid grid-cols-2 gap-2"
+                      >
+                        {(
+                          [
+                            {
+                              value: CANNED_VISIBILITY.PERSONAL,
+                              label: t("CANNED_MGMT.VISIBILITY.PERSONAL.LABEL"),
+                              description: t("CANNED_MGMT.VISIBILITY.PERSONAL.DESCRIPTION"),
+                            },
+                            {
+                              value: CANNED_VISIBILITY.SHARED,
+                              label: t("CANNED_MGMT.VISIBILITY.SHARED.LABEL"),
+                              description: t("CANNED_MGMT.VISIBILITY.SHARED.DESCRIPTION"),
+                            },
+                          ] as const
+                        ).map((opt) => (
+                          <label key={opt.value} className="relative cursor-pointer">
+                            <input
+                              type="radio"
+                              name="canned-visibility"
+                              value={opt.value}
+                              checked={visibility === opt.value}
+                              onChange={() => setVisibility(opt.value)}
+                              className="peer sr-only"
+                            />
+                            <span className="flex h-full flex-col gap-0.5 rounded-lg border border-n-weak px-3 py-2 text-left transition-colors peer-checked:border-n-brand peer-checked:bg-n-blue-2">
+                              <span className="text-xs font-medium text-n-slate-12">{opt.label}</span>
+                              <span className="text-[11px] leading-snug text-n-slate-11">{opt.description}</span>
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
                     <div className="grid gap-1 text-sm">
                       <span>{t(`CANNED_MGMT.${section}.FORM.CONTENT.LABEL`)}</span>
                       <RichTextEditor

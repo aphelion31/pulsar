@@ -669,6 +669,12 @@ async fn main() -> anyhow::Result<()> {
     .execute(&db)
     .await
     .map_err(|e| anyhow::anyhow!("applying chatwoot exports and shopify schema delta: {e}"))?;
+    sqlx::raw_sql(include_str!(
+        "../migrations/0011_canned_response_visibility.sql"
+    ))
+    .execute(&db)
+    .await
+    .map_err(|e| anyhow::anyhow!("applying personal canned responses schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
