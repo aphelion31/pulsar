@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { adaptCannedResponse, getCannedAttachments, uniqueBySignedId } from "./cannedResponseHelper";
+import {
+  adaptCannedResponse,
+  getCannedAttachments,
+  groupCannedResponses,
+  uniqueBySignedId,
+} from "./cannedResponseHelper";
 import type { CannedFile } from "./api";
 
 const pdfFile: CannedFile = {
@@ -56,5 +61,27 @@ describe("cannedResponseHelper", () => {
     const adapted = adaptCannedResponse({ content: "Hi", files: [pdfFile] }, null);
     expect(adapted.attachments.length).toBe(0);
     expect(uniqueBySignedId([pdfFile, pdfFile]).length).toBe(1);
+  });
+
+  test("groups personal responses before shared and picks exact shortcode index (#16985)", () => {
+    const { items, defaultSelectedIndex } = groupCannedResponses(
+      [
+        { short_code: "thanks-shared", visibility: "shared" },
+        { short_code: "thanks", visibility: "personal" },
+        { short_code: "hello", visibility: "shared" },
+      ],
+      "thanks",
+    );
+    expect(items.map((i) => i.short_code)).toEqual(["thanks", "thanks-shared", "hello"]);
+    expect(defaultSelectedIndex).toBe(0);
+
+    const exactShared = groupCannedResponses(
+      [
+        { short_code: "mine", visibility: "personal" },
+        { short_code: "hello", visibility: "shared" },
+      ],
+      "HELLO",
+    );
+    expect(exactShared.defaultSelectedIndex).toBe(1);
   });
 });

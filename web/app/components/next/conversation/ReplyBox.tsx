@@ -20,7 +20,9 @@ import { RichTextEditor } from "~/components/next/RichTextEditor";
 import { acct, api, type Agent, type Canned, type CannedFile, type Conversation, type Inbox, type Message } from "~/lib/api";
 import {
   adaptCannedResponse,
+  CANNED_VISIBILITY,
   getCannedAttachments,
+  groupCannedResponses,
   type AttachmentChannel,
   type CannedPreviewFile,
 } from "~/lib/cannedResponseHelper";
@@ -332,8 +334,8 @@ export function ReplyBox({
     }
   }
 
-  const filteredCanned = useMemo(() => {
-    return cannedList
+  const { items: filteredCanned, defaultSelectedIndex } = useMemo(() => {
+    const matched = cannedList
       .filter(
         (c) =>
           !cannedFilter ||
@@ -353,11 +355,16 @@ export function ReplyBox({
             })();
         return { ...c, previewFiles };
       });
+    return groupCannedResponses(matched, cannedFilter);
   }, [cannedList, cannedFilter, attachmentChannel]);
 
   const activeCanned = useMemo(
-    () => filteredCanned.find((c) => c.id === hoveredCannedId) ?? filteredCanned[0] ?? null,
-    [filteredCanned, hoveredCannedId]
+    () =>
+      filteredCanned.find((c) => c.id === hoveredCannedId) ??
+      filteredCanned[defaultSelectedIndex] ??
+      filteredCanned[0] ??
+      null,
+    [filteredCanned, hoveredCannedId, defaultSelectedIndex]
   );
 
   const filteredAgents = useMemo(
@@ -396,26 +403,38 @@ export function ReplyBox({
               <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">
                 Canned Responses
               </div>
-              {filteredCanned.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onMouseEnter={() => setHoveredCannedId(c.id)}
-                  onFocus={() => setHoveredCannedId(c.id)}
-                  onClick={() => pickCanned(c)}
-                  className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left ${
-                    activeCanned?.id === c.id ? "bg-n-alpha-2" : "hover:bg-n-alpha-2"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
-                    {c.previewFiles.some((file) => !file.isBlocked) && (
-                      <Paperclip className="size-3 shrink-0 text-n-slate-10" />
+              {filteredCanned.map((c, idx) => {
+                const prev = idx > 0 ? filteredCanned[idx - 1] : null;
+                const isPersonal = c.visibility === CANNED_VISIBILITY.PERSONAL;
+                const prevPersonal = prev?.visibility === CANNED_VISIBILITY.PERSONAL;
+                const showGroup = idx === 0 || isPersonal !== prevPersonal;
+                return (
+                  <div key={c.id}>
+                    {showGroup && (
+                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-n-slate-10">
+                        {isPersonal ? t("CANNED_MGMT.TABS.PERSONAL") : t("CANNED_MGMT.TABS.SHARED")}
+                      </div>
                     )}
+                    <button
+                      type="button"
+                      onMouseEnter={() => setHoveredCannedId(c.id)}
+                      onFocus={() => setHoveredCannedId(c.id)}
+                      onClick={() => pickCanned(c)}
+                      className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left ${
+                        activeCanned?.id === c.id ? "bg-n-alpha-2" : "hover:bg-n-alpha-2"
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
+                        {c.previewFiles.some((file) => !file.isBlocked) && (
+                          <Paperclip className="size-3 shrink-0 text-n-slate-10" />
+                        )}
+                      </div>
+                      <span className="truncate text-xs text-n-slate-11">{c.content}</span>
+                    </button>
                   </div>
-                  <span className="truncate text-xs text-n-slate-11">{c.content}</span>
-                </button>
-              ))}
+                );
+              })}
             </div>
             {activeCanned && (
               <div className="flex min-w-0 flex-1 flex-col justify-between max-h-64 overflow-y-auto p-3">

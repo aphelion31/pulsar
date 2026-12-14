@@ -415,8 +415,13 @@ struct Canned {
     account_id: i64,
     short_code: Option<String>,
     content: Option<String>,
+    visibility: i32,
+    created_by_id: Option<i64>,
     created_at: NaiveDateTime,
     updated_at: NaiveDateTime,
+}
+fn canned_visibility_name(v: i32) -> &'static str {
+    if v == 1 { "personal" } else { "shared" }
 }
 impl Canned {
     fn json_with_files(&self, files: Vec<Value>) -> Value {
@@ -425,6 +430,7 @@ impl Canned {
             "account_id": self.account_id,
             "short_code": self.short_code,
             "content": self.content,
+            "visibility": canned_visibility_name(self.visibility),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "files": files,
@@ -432,7 +438,7 @@ impl Canned {
     }
 }
 const CANNED_COLS: &str =
-    "id::bigint AS id, account_id::bigint AS account_id, short_code, content, created_at, updated_at";
+    "id::bigint AS id, account_id::bigint AS account_id, short_code, content, visibility, created_by_id, created_at, updated_at";
 
 async fn canned_files_batch(
     db: &sqlx::PgPool,
@@ -534,6 +540,53 @@ async fn sync_canned_files(
     Ok(())
 }
 
+pub(crate) fn parse_canned_visibility(body: &Value) -> Result<Option<i32>, ApiError> {
+    let b = if body["canned_response"].is_object() {
+        &body["canned_response"]
+    } else {
+        body
+    };
+    let Some(val) = b.get("visibility") else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) if s == "shared" => Ok(Some(0)),
+        Value::String(s) if s == "personal" => Ok(Some(1)),
+        Value::Number(n) if n.as_i64() == Some(0) => Ok(Some(0)),
+        Value::Number(n) if n.as_i64() == Some(1) => Ok(Some(1)),
+        _ => Err(ApiError::bad("Visibility is not included in the list")),
+    }
+}
+
+pub(crate) async fn remove_personal_canned_responses(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    user_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM active_storage_attachments
+         WHERE record_type = 'CannedResponse'
+           AND record_id IN (
+             SELECT id FROM canned_responses
+             WHERE account_id = $1 AND visibility = 1 AND created_by_id = $2
+           )",
+    )
+    .bind(account_id as i32)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM canned_responses
+         WHERE account_id = $1 AND visibility = 1 AND created_by_id = $2",
+    )
+    .bind(account_id as i32)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 async fn canned_index(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -541,17 +594,29 @@ async fn canned_index(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     require_account(&st.db, &user, account_id).await?;
-    let pat = q
+    let clean = q
         .get("search")
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{s}%"));
+        .map(|s| s.replace('\0', ""))
+        .filter(|s| !s.is_empty());
+    let pat = clean.as_ref().map(|s| format!("%{s}%"));
+    let prefix = clean.as_ref().map(|s| format!("{s}%"));
     let rows: Vec<Canned> = sqlx::query_as(&format!(
-        "SELECT {CANNED_COLS} FROM canned_responses WHERE account_id = $1
-           AND ($2::text IS NULL OR short_code ILIKE $2 OR content ILIKE $2)
-         ORDER BY (short_code ILIKE $2) DESC NULLS LAST, short_code"
+        "SELECT {CANNED_COLS} FROM canned_responses
+         WHERE account_id = $1
+           AND (visibility = 0 OR (visibility = 1 AND created_by_id = $2))
+           AND ($3::text IS NULL OR short_code ILIKE $3 OR content ILIKE $3)
+         ORDER BY CASE
+             WHEN $3::text IS NULL THEN 0
+             WHEN short_code ILIKE $4 THEN 3
+             WHEN short_code ILIKE $3 THEN 2
+             WHEN content ILIKE $3 THEN 1
+             ELSE 0
+           END DESC, short_code"
     ))
     .bind(account_id)
+    .bind(user.id)
     .bind(pat)
+    .bind(prefix)
     .fetch_all(&st.db)
     .await?;
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
@@ -586,6 +651,7 @@ async fn canned_create(
     ) else {
         return Err(ApiError::bad("Short code and content can't be blank"));
     };
+    let visibility = parse_canned_visibility(&b)?.unwrap_or(0);
     let blob_ids = parse_canned_files(&st.db, account_id, &b).await?;
     let taken: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM canned_responses WHERE account_id = $1 AND short_code = $2",
@@ -599,11 +665,14 @@ async fn canned_create(
     }
     let mut tx = st.db.begin().await?;
     let c: Canned = sqlx::query_as(&format!(
-        "INSERT INTO canned_responses (account_id, short_code, content, created_at, updated_at) VALUES ($1, $2, $3, now(), now()) RETURNING {CANNED_COLS}"
+        "INSERT INTO canned_responses (account_id, short_code, content, visibility, created_by_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now(), now()) RETURNING {CANNED_COLS}"
     ))
     .bind(account_id as i32)
     .bind(code)
     .bind(content)
+    .bind(visibility)
+    .bind(user.id)
     .fetch_one(&mut *tx)
     .await?;
     if let Some(ref bids) = blob_ids {
@@ -625,7 +694,21 @@ async fn canned_update(
 ) -> ApiResult {
     require_account(&st.db, &user, account_id).await?;
     let (code, content) = canned_fields(&b);
+    let next_vis = parse_canned_visibility(&b)?;
     let blob_ids = parse_canned_files(&st.db, account_id, &b).await?;
+    let mut tx = st.db.begin().await?;
+    let existing: Canned = sqlx::query_as(&format!(
+        "SELECT {CANNED_COLS} FROM canned_responses
+         WHERE id = $1 AND account_id = $2
+           AND (visibility = 0 OR (visibility = 1 AND created_by_id = $3))
+         FOR UPDATE"
+    ))
+    .bind(id as i32)
+    .bind(account_id as i32)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
     if let Some(ref c_code) = code {
         let taken: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM canned_responses WHERE account_id = $1 AND short_code = $2 AND id <> $3",
@@ -633,24 +716,35 @@ async fn canned_update(
         .bind(account_id as i32)
         .bind(c_code)
         .bind(id as i32)
-        .fetch_optional(&st.db)
+        .fetch_optional(&mut *tx)
         .await?;
         if taken.is_some() {
             return Err(ApiError::bad("Short code has already been taken"));
         }
     }
-    let mut tx = st.db.begin().await?;
+    let final_vis = next_vis.unwrap_or(existing.visibility);
+    let final_created_by = if final_vis != existing.visibility {
+        Some(user.id)
+    } else {
+        existing.created_by_id
+    };
     let c: Canned = sqlx::query_as(&format!(
-        "UPDATE canned_responses SET short_code = COALESCE($1, short_code), content = COALESCE($2, content), updated_at = now()
-         WHERE id = $3 AND account_id = $4 RETURNING {CANNED_COLS}"
+        "UPDATE canned_responses
+         SET short_code = COALESCE($1, short_code),
+             content = COALESCE($2, content),
+             visibility = $3,
+             created_by_id = $4,
+             updated_at = now()
+         WHERE id = $5 AND account_id = $6 RETURNING {CANNED_COLS}"
     ))
     .bind(code)
     .bind(content)
+    .bind(final_vis)
+    .bind(final_created_by)
     .bind(id as i32)
     .bind(account_id as i32)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    .fetch_one(&mut *tx)
+    .await?;
     if let Some(ref bids) = blob_ids {
         sync_canned_files(&mut tx, c.id, bids).await?;
     }
@@ -667,15 +761,18 @@ async fn canned_destroy(
     user: CurrentUser,
     Path((account_id, id)): Path<(i64, i64)>,
 ) -> ApiResult {
-    require_account(&st.db, &user, account_id)
-        .await?
-        .require_admin()?;
+    require_account(&st.db, &user, account_id).await?;
     let mut tx = st.db.begin().await?;
-    let n = sqlx::query("DELETE FROM canned_responses WHERE id = $1 AND account_id = $2")
-        .bind(id as i32)
-        .bind(account_id as i32)
-        .execute(&mut *tx)
-        .await?;
+    let n = sqlx::query(
+        "DELETE FROM canned_responses
+         WHERE id = $1 AND account_id = $2
+           AND (visibility = 0 OR (visibility = 1 AND created_by_id = $3))",
+    )
+    .bind(id as i32)
+    .bind(account_id as i32)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
     if n.rows_affected() == 0 {
         return Err(ApiError::not_found());
     }
@@ -2052,5 +2149,22 @@ mod tests {
         assert_eq!(names_to_flags("email", &json!(names)), Some(0b101));
         assert_eq!(enum_val(&json!("contact_attribute"), &ATTR_MODELS), Some(1));
         assert_eq!(enum_val(&json!("1"), &ATTR_MODELS), Some(1));
+    }
+
+    #[test]
+    fn canned_visibility_parsing() {
+        assert_eq!(parse_canned_visibility(&json!({})).unwrap(), None);
+        assert_eq!(parse_canned_visibility(&json!({ "visibility": null })).unwrap(), None);
+        assert_eq!(parse_canned_visibility(&json!({ "visibility": "shared" })).unwrap(), Some(0));
+        assert_eq!(parse_canned_visibility(&json!({ "visibility": "personal" })).unwrap(), Some(1));
+        assert_eq!(
+            parse_canned_visibility(&json!({ "canned_response": { "visibility": "personal" } })).unwrap(),
+            Some(1)
+        );
+        assert_eq!(parse_canned_visibility(&json!({ "visibility": 0 })).unwrap(), Some(0));
+        assert_eq!(parse_canned_visibility(&json!({ "visibility": 1 })).unwrap(), Some(1));
+        assert!(parse_canned_visibility(&json!({ "visibility": "team" })).is_err());
+        assert!(parse_canned_visibility(&json!({ "visibility": 2 })).is_err());
+        assert!(parse_canned_visibility(&json!({ "visibility": true })).is_err());
     }
 }

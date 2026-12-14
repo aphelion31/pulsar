@@ -404,6 +404,8 @@ CREATE TABLE "canned_responses" (
   "account_id" integer NOT NULL,
   "short_code" varchar,
   "content" text,
+  "visibility" integer DEFAULT 0 NOT NULL,
+  "created_by_id" bigint,
   "created_at" timestamp NOT NULL,
   "updated_at" timestamp NOT NULL
 );

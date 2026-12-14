@@ -1,6 +1,6 @@
 # Chatwoot -> Pulsar Parity Audit & TODO
 
-> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`f2f360b049`, post-`v4.20.3`, schema `20261202172547`).
+> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`dfe7458ae8`, post-`v4.20.3`, schema `20261207084607`).
 > Shipped frontend verification via REA CLI (`rea analyze-javascript-application web/build/client --json`).
 
 ---
@@ -224,3 +224,8 @@
 - [x] **Captain Channel Formatting, Verbatim Translation, Auto-Sync Toggle & Two-Layer Metric Hints (`src/captain.rs`, `src/conversations.rs`, `web/app/components/next/captain/MetricHint.tsx`, `web/app/components/next/conversation/UnverifiedVisitorBadge.tsx`, `web/app/routes/captain/assistant-detail.tsx`)**: Enforced channel-specific Copilot formatting rules including `private_note` (`#16926`), preserved verbatim entities/spans in language detection & translation (`#16984`), added per-assistant `feature_document_auto_sync` (`#16963`), and added two-layer hover/click-to-pin `MetricHint` + `UnverifiedVisitorBadge` (`#17029`).
 - [x] **Inbound Email, Auth & SSRF Hardening (`src/email_inbound.rs`, `src/auth.rs`, `src/listeners/webhooks.rs`)**: Selected topmost header on repeated `X-Forwarded-For`/`X-Original-From`/`Auto-Submitted`/`X-Autoreply`/`X-Failed-Recipients` (`#17050`), returned `401` for non-string sign-in `email` before header fallback (`#17025`), connected directly by default unless `SAFE_FETCH_ALLOW_PRIVATE_NETWORK=true`, and blocked reserved IPv6 ranges (`#16929`).
 - [x] **Audited N/A Upstream Commits (`829c3ab282..f2f360b049`)**: `#16704` (legacy Vue `@chatwoot/ninja-keys` removal — Pulsar already uses a custom React `CommandBar`), `#16924` (Ruby `addressable` gem bump — Pulsar uses Rust `url`).
+
+### P12 — Personal Canned Responses (`dfe7458ae8`, schema `20261207084607`)
+
+- [x] **Canned Response Visibility Schema & API (`migrations/0011_canned_response_visibility.sql`, `src/settings.rs`, `src/inboxes.rs`, `src/platform.rs`, `src/super_admin.rs`)**: Added `visibility` (`shared=0`, `personal=1`) and `created_by_id` to `canned_responses`, scoped `index`/`update`/`destroy` to `shared` or creator's `personal` items (returning `404` for other users' personal items and updating `created_by_id` on visibility changes), preserved account-wide `short_code` uniqueness, and cleaned up personal canned responses + attachments when removing an `account_user` (`#16985`, `wave17-canned-visibility.sh`).
+- [x] **Personal Canned Responses UI & `/` Picker (`web/app/routes/settings/canned.tsx`, `web/app/components/next/conversation/ReplyBox.tsx`, `web/app/lib/cannedResponseHelper.ts`, `web/app/i18n/en/cannedMgmt.json`)**: Added `My responses` / `Shared` / `All` tabs, visibility radio selector in dialog, table visibility badges, and personal-first grouping with exact-shortcode default highlight in ReplyBox `/` picker.
