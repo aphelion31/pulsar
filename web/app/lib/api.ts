@@ -188,6 +188,6 @@ export type CannedFile = {
   byte_size: number;
   file_url: string;
 };
-export type Canned = { id: number; short_code: string; content: string; files?: CannedFile[] };
+export type Canned = { id: number; short_code: string; content: string; visibility?: "shared" | "personal"; files?: CannedFile[] };
 
 export const acct = (id: string | number) => `/api/v1/accounts/${id}`;

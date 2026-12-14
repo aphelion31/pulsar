@@ -1,5 +1,27 @@
 import type { Canned, CannedFile } from "~/lib/api";
 
+export const CANNED_VISIBILITY = {
+  PERSONAL: "personal",
+  SHARED: "shared",
+} as const;
+
+export function groupCannedResponses<
+  T extends Pick<Canned, "short_code" | "visibility">,
+>(items: T[], query: string): { items: T[]; defaultSelectedIndex: number } {
+  const grouped = [
+    ...items.filter((item) => item.visibility === CANNED_VISIBILITY.PERSONAL),
+    ...items.filter((item) => item.visibility !== CANNED_VISIBILITY.PERSONAL),
+  ];
+  const term = query.trim().toLowerCase();
+  const idx = term
+    ? grouped.findIndex((item) => item.short_code.toLowerCase() === term)
+    : -1;
+  return {
+    items: grouped,
+    defaultSelectedIndex: idx >= 0 ? idx : 0,
+  };
+}
+
 export type AttachmentChannel = {
   channelType: string;
   medium?: string;

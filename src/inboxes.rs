@@ -2067,6 +2067,7 @@ async fn agent_destroy(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    crate::settings::remove_personal_canned_responses(&mut tx, account_id, id).await?;
     sqlx::query(
         "UPDATE conversations SET assignee_id = NULL, updated_at = now()
          WHERE account_id::bigint = $1 AND assignee_id::bigint = $2",

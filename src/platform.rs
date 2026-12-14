@@ -546,11 +546,14 @@ async fn account_user_delete(
         .as_i64()
         .ok_or_else(|| ApiError::bad("user_id is required"))?;
     permit(&db, app, "User", uid).await?;
+    let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM account_users WHERE account_id=$1 AND user_id=$2")
         .bind(id)
         .bind(uid)
-        .execute(&db)
+        .execute(&mut *tx)
         .await?;
+    crate::settings::remove_personal_canned_responses(&mut tx, id, uid).await?;
+    tx.commit().await?;
     Ok(StatusCode::OK)
 }
 async fn bots(State(db): State<PgPool>, Platform(app): Platform) -> ApiResult {
