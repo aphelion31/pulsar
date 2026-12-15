@@ -86,6 +86,18 @@ pub fn routes() -> Router<AppState> {
             get(article_preview_token),
         )
         .route("/portals/{portal}/articles/{id}/edit", get(article_show))
+        .route(
+            "/portals/{portal}/articles/{id}/versions",
+            get(article_versions_index),
+        )
+        .route(
+            "/portals/{portal}/articles/{id}/versions/{version_id}",
+            get(article_versions_show),
+        )
+        .route(
+            "/portals/{portal}/articles/{id}/versions/{version_id}/restore",
+            post(article_versions_restore),
+        )
 }
 pub fn public_routes() -> Router<AppState> {
     Router::new()
@@ -539,6 +551,10 @@ async fn portal_delete(
     let mut tx = st.db.begin().await?;
     let pid = id(&p);
     sqlx::query("DELETE FROM related_categories WHERE category_id IN (SELECT id FROM categories WHERE portal_id=$1) OR related_category_id IN (SELECT id FROM categories WHERE portal_id=$1)").bind(pid).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1)")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM articles WHERE portal_id=$1")
         .bind(pid)
         .execute(&mut *tx)
@@ -627,6 +643,11 @@ async fn portal_remove_locale(
         arr.retain(|v| v.as_str() != Some(locale.as_str()));
     }
     let mut tx = st.db.begin().await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1 AND locale=$2)")
+        .bind(pid)
+        .bind(&locale)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2")
         .bind(pid)
         .bind(&locale)
@@ -1183,6 +1204,23 @@ async fn article_create(
     let p = portal(&st.db, account, &slug).await?;
     let b = validate_article(&st.db, &p, data(&body, "article")?, None, account).await?;
     let a:Value=sqlx::query_scalar("INSERT INTO articles (account_id,portal_id,title,slug,content,description,status,category_id,author_id,locale,position,views,meta,draft_title,draft_content,associated_article_id,created_at,updated_at) SELECT $2,$3,x.title,x.slug,x.content,x.description,x.status,x.category_id,x.author_id,x.locale,COALESCE(x.position,(SELECT COALESCE(max(position),0)+10 FROM articles WHERE account_id=$2 AND category_id IS NOT DISTINCT FROM x.category_id)),0,COALESCE(x.meta,'{}'::jsonb),x.draft_title,x.draft_content,x.associated_article_id,now(),now() FROM jsonb_populate_record(NULL::articles,$1) x RETURNING to_jsonb(articles.*)").bind(&b).bind(account).bind(id(&p)).fetch_one(&st.db).await?;
+    if a["status"].as_i64() == Some(1) {
+        let mut conn = st.db.acquire().await?;
+        record_article_version(
+            &mut conn,
+            account,
+            Some(u.id),
+            id(&a),
+            0,
+            None,
+            None,
+            None,
+            1,
+            a["title"].as_str().map(str::to_owned),
+            a["content"].as_str().map(str::to_owned),
+        )
+        .await?;
+    }
     if let Ok(wh) = article_webhook_data(&st.db, account, &p, &a).await {
         crate::events::publish("article.created", account, wh, None);
     }
@@ -1260,6 +1298,26 @@ async fn article_update(
         .keys()
         .any(|k| k != "draft_title" && k != "draft_content");
     let a = update(&st.db, "articles", id(&p), aid, &b, ARTICLE_FIELDS, touch).await?;
+    {
+        let mut conn = st.db.acquire().await?;
+        let old_ts = old["updated_at"]
+            .as_str()
+            .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok());
+        record_article_version(
+            &mut conn,
+            account,
+            Some(u.id),
+            aid,
+            old["status"].as_i64().unwrap_or(0) as i32,
+            old["title"].as_str().map(str::to_owned),
+            old["content"].as_str().map(str::to_owned),
+            old_ts,
+            a["status"].as_i64().unwrap_or(0) as i32,
+            a["title"].as_str().map(str::to_owned),
+            a["content"].as_str().map(str::to_owned),
+        )
+        .await?;
+    }
     let mut changed = serde_json::Map::new();
     for k in [
         "title",
@@ -1297,6 +1355,10 @@ async fn article_delete(
     let p = portal(&st.db, account, &slug).await?;
     let old = article_row(&st.db, id(&p), aid).await.ok();
     let mut tx = st.db.begin().await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id=$1")
+        .bind(aid)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE articles SET associated_article_id=NULL WHERE associated_article_id=$1 AND portal_id=$2").bind(aid).bind(id(&p)).execute(&mut *tx).await?;
     let n = sqlx::query("DELETE FROM articles WHERE id=$1 AND portal_id=$2")
         .bind(aid)
@@ -1420,22 +1482,30 @@ async fn run_article_bulk_action(
     let mut tx = db.begin().await?;
     match action {
         ArticleBulkAction::UpdateStatus(status_num) => {
-            let rows: Vec<(i64, i32, Option<String>, Option<String>, Option<String>, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT id, status, title, content, draft_title, draft_content
-                     FROM articles WHERE portal_id=$1 AND id = ANY($2)",
-                )
-                .bind(portal_id)
-                .bind(matched_ids)
-                .fetch_all(&mut *tx)
-                .await?;
-            for (aid, cur_status, title, content, draft_title, draft_content) in rows {
+            let rows: Vec<(
+                i64,
+                i32,
+                i32,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                chrono::NaiveDateTime,
+            )> = sqlx::query_as(
+                "SELECT id, account_id, status, title, content, draft_title, draft_content, updated_at
+                 FROM articles WHERE portal_id=$1 AND id = ANY($2)",
+            )
+            .bind(portal_id)
+            .bind(matched_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (aid, acc_id, cur_status, title, content, draft_title, draft_content, updated_at) in rows {
                 let has_unpublished =
                     cur_status == 1 && (draft_title.is_some() || draft_content.is_some());
                 if has_unpublished {
                     if status_num == 1 {
-                        let next_title = draft_title.or(title);
-                        let next_content = draft_content.or(content);
+                        let next_title = draft_title.or_else(|| title.clone());
+                        let next_content = draft_content.or_else(|| content.clone());
                         if next_content.as_deref().map(str::trim).is_none_or(str::is_empty) {
                             if skip_invalid {
                                 continue;
@@ -1446,11 +1516,25 @@ async fn run_article_bulk_action(
                             "UPDATE articles SET title=$1, content=$2, draft_title=NULL, draft_content=NULL, updated_at=now()
                              WHERE portal_id=$3 AND id=$4",
                         )
-                        .bind(next_title)
-                        .bind(next_content)
+                        .bind(&next_title)
+                        .bind(&next_content)
                         .bind(portal_id)
                         .bind(aid)
                         .execute(&mut *tx)
+                        .await?;
+                        record_article_version(
+                            &mut tx,
+                            i64::from(acc_id),
+                            None,
+                            aid,
+                            cur_status,
+                            title,
+                            content,
+                            Some(updated_at),
+                            1,
+                            next_title,
+                            next_content,
+                        )
                         .await?;
                     }
                     continue;
@@ -1469,6 +1553,20 @@ async fn run_article_bulk_action(
                 .bind(aid)
                 .execute(&mut *tx)
                 .await?;
+                record_article_version(
+                    &mut tx,
+                    i64::from(acc_id),
+                    None,
+                    aid,
+                    cur_status,
+                    title.clone(),
+                    content.clone(),
+                    Some(updated_at),
+                    status_num,
+                    title,
+                    content,
+                )
+                .await?;
             }
         }
         ArticleBulkAction::UpdateCategory(cid) => {
@@ -1482,6 +1580,10 @@ async fn run_article_bulk_action(
             .await?;
         }
         ArticleBulkAction::Delete => {
+            sqlx::query("DELETE FROM article_versions WHERE article_id = ANY($1)")
+                .bind(matched_ids)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "UPDATE articles SET associated_article_id=NULL WHERE portal_id=$1 AND associated_article_id = ANY($2)",
             )
@@ -2374,9 +2476,322 @@ fn validate_portal_footer_config(cfg: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+const MAX_ARTICLE_VERSIONS: i64 = 20;
+
+fn should_record_article_version(
+    old_status: i32,
+    new_status: i32,
+    old_title: Option<&str>,
+    new_title: Option<&str>,
+    old_content: Option<&str>,
+    new_content: Option<&str>,
+) -> bool {
+    let published_text_changed =
+        new_status == 1 && (old_status != 1 || old_title != new_title || old_content != new_content);
+    let left_published = old_status == 1 && new_status != 1;
+    published_text_changed || left_published
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_article_version(
+    conn: &mut sqlx::PgConnection,
+    account_id: i64,
+    user_id: Option<i64>,
+    article_id: i64,
+    old_status: i32,
+    old_title: Option<String>,
+    old_content: Option<String>,
+    old_updated_at: Option<chrono::NaiveDateTime>,
+    new_status: i32,
+    new_title: Option<String>,
+    new_content: Option<String>,
+) -> Result<(), sqlx::Error> {
+    if !should_record_article_version(
+        old_status,
+        new_status,
+        old_title.as_deref(),
+        new_title.as_deref(),
+        old_content.as_deref(),
+        new_content.as_deref(),
+    ) {
+        return Ok(());
+    }
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM article_versions WHERE article_id=$1")
+            .bind(article_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if existing_count == 0 && old_status == 1 {
+        sqlx::query(
+            "INSERT INTO article_versions (account_id, article_id, user_id, title, content, created_at, updated_at)
+             VALUES ($1, $2, NULL, $3, $4, COALESCE($5, now()), COALESCE($5, now()))",
+        )
+        .bind(account_id)
+        .bind(article_id)
+        .bind(old_title)
+        .bind(old_content)
+        .bind(old_updated_at)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if new_status != 1 {
+        return Ok(());
+    }
+    let latest: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT title, content FROM article_versions WHERE article_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(article_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if latest
+        .as_ref()
+        .is_some_and(|(lt, lc)| lt.as_deref() == new_title.as_deref() && lc.as_deref() == new_content.as_deref())
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO article_versions (account_id, article_id, user_id, title, content, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now(), now())",
+    )
+    .bind(account_id)
+    .bind(article_id)
+    .bind(user_id)
+    .bind(new_title)
+    .bind(new_content)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM article_versions WHERE id IN (
+            SELECT id FROM article_versions WHERE article_id=$1 ORDER BY created_at DESC, id DESC OFFSET $2
+        )",
+    )
+    .bind(article_id)
+    .bind(MAX_ARTICLE_VERSIONS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn ensure_article_version_history_enabled(
+    db: &PgPool,
+    account_id: i64,
+) -> Result<(), ApiError> {
+    if !crate::common::account_feature_enabled(db, account_id, "article_version_history").await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
+fn version_json(
+    id: i64,
+    article_id: i64,
+    title: Option<String>,
+    created_at: i64,
+    user: Option<(i64, Option<String>, Option<String>, Option<String>)>,
+) -> Value {
+    let user_val = match user {
+        Some((uid, name, display_name, _avatar)) => json!({
+            "id": uid,
+            "name": name,
+            "available_name": display_name.or(name),
+            "thumbnail": "",
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "id": id,
+        "article_id": article_id,
+        "title": title,
+        "created_at": created_at,
+        "user": user_val,
+    })
+}
+
+async fn article_versions_index(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid)): Path<(i64, String, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account).await?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let _ = article_row(&st.db, id(&p), aid).await?;
+    let rows: Vec<(
+        i64,
+        i64,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT v.id::bigint, v.article_id::bigint, v.title,
+                EXTRACT(EPOCH FROM v.created_at)::bigint,
+                u.id::bigint, u.name, u.display_name
+         FROM article_versions v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.article_id = $1 AND v.account_id = $2
+         ORDER BY v.created_at DESC, v.id DESC",
+    )
+    .bind(aid)
+    .bind(account)
+    .fetch_all(&st.db)
+    .await?;
+    let payload: Vec<Value> = rows
+        .into_iter()
+        .map(|(vid, art_id, title, created_at, uid, uname, dname)| {
+            let user = uid.map(|id| (id, uname, dname, None));
+            version_json(vid, art_id, title, created_at, user)
+        })
+        .collect();
+    Ok(Json(json!({ "payload": payload })))
+}
+
+async fn article_versions_show(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid, version_id)): Path<(i64, String, i64, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account).await?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let _ = article_row(&st.db, id(&p), aid).await?;
+    let row: (
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT v.id::bigint, v.article_id::bigint, v.title, v.content,
+                EXTRACT(EPOCH FROM v.created_at)::bigint,
+                u.id::bigint, u.name, u.display_name
+         FROM article_versions v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.id = $1 AND v.article_id = $2 AND v.account_id = $3",
+    )
+    .bind(version_id)
+    .bind(aid)
+    .bind(account)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let (vid, art_id, title, content, created_at, uid, uname, dname) = row;
+    let user = uid.map(|id| (id, uname, dname, None));
+    let mut obj = version_json(vid, art_id, title, created_at, user);
+    obj["content"] = json!(content);
+    Ok(Json(json!({ "payload": obj })))
+}
+
+async fn article_versions_restore(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid, version_id)): Path<(i64, String, i64, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account)
+        .await?
+        .require_admin()?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let pid = id(&p);
+    let art = article_row(&st.db, pid, aid).await?;
+    let (v_title, v_content): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT title, content FROM article_versions WHERE id=$1 AND article_id=$2 AND account_id=$3",
+    )
+    .bind(version_id)
+    .bind(aid)
+    .bind(account)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let updated: Value = if art["status"].as_i64() == Some(1) {
+        let same = art["title"].as_str() == v_title.as_deref()
+            && art["content"].as_str() == v_content.as_deref();
+        if same {
+            sqlx::query_scalar(
+                "UPDATE articles SET draft_title=NULL, draft_content=NULL WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+            )
+            .bind(aid)
+            .bind(pid)
+            .fetch_one(&st.db)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "UPDATE articles SET draft_title=$3, draft_content=$4 WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+            )
+            .bind(aid)
+            .bind(pid)
+            .bind(v_title)
+            .bind(v_content)
+            .fetch_one(&st.db)
+            .await?
+        }
+    } else {
+        sqlx::query_scalar(
+            "UPDATE articles SET title=$3, content=$4, draft_title=NULL, draft_content=NULL, updated_at=now() WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+        )
+        .bind(aid)
+        .bind(pid)
+        .bind(v_title)
+        .bind(v_content)
+        .fetch_one(&st.db)
+        .await?
+    };
+    Ok(Json(json!({
+        "payload": article_json(&st.db, &updated, false).await?
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn article_version_recording_rules() {
+        assert!(should_record_article_version(
+            0,
+            1,
+            Some("Draft"),
+            Some("Live"),
+            Some("A"),
+            Some("A")
+        ));
+        assert!(should_record_article_version(
+            1,
+            1,
+            Some("Live"),
+            Some("Live"),
+            Some("Old"),
+            Some("New")
+        ));
+        assert!(should_record_article_version(
+            1,
+            0,
+            Some("Live"),
+            Some("Live"),
+            Some("A"),
+            Some("A")
+        ));
+        assert!(!should_record_article_version(
+            1,
+            1,
+            Some("Live"),
+            Some("Live"),
+            Some("Same"),
+            Some("Same")
+        ));
+        assert!(!should_record_article_version(
+            0,
+            0,
+            Some("Draft 1"),
+            Some("Draft 2"),
+            Some("A"),
+            Some("B")
+        ));
+    }
 
     #[test]
     fn portal_footer_validation() {

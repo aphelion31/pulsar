@@ -10,8 +10,14 @@ import { formatTime } from "./reports";
 type YearInReviewData = {
   year: number;
   total_conversations: number;
+  replies_sent?: number | null;
+  private_notes_sent?: number | null;
+  resolved_conversations?: number | null;
   busiest_day: { date: string; count: number } | null;
-  support_personality: { avg_response_time_seconds: number };
+  busiest_hour?: number | null;
+  avg_first_response_seconds?: number | null;
+  csat?: { total: number; average_rating: number; five_star_count: number } | null;
+  support_personality?: { avg_response_time_seconds: number };
 };
 
 function volumeComparison(total: number): string {
@@ -73,11 +79,12 @@ export default function YearInReviewReport() {
 
   async function shareSummary() {
     if (!data) return;
+    const avgSec = data.avg_first_response_seconds ?? data.support_personality?.avg_response_time_seconds ?? 0;
     const summary = [
       t("YEAR_IN_REVIEW.SHARE_MODAL.SHARE_TITLE", { year: data.year }),
       `${t("YEAR_IN_REVIEW.CONVERSATIONS.TITLE")} ${data.total_conversations} ${t("YEAR_IN_REVIEW.CONVERSATIONS.SUBTITLE")}`,
       data.busiest_day ? `${t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE")} ${data.busiest_day.date} (${data.busiest_day.count})` : "",
-      personalityCopy(data.support_personality.avg_response_time_seconds),
+      personalityCopy(avgSec),
     ]
       .filter(Boolean)
       .join("\n");
@@ -90,6 +97,8 @@ export default function YearInReviewReport() {
     }
   }
 
+  const avgSec = data?.avg_first_response_seconds ?? data?.support_personality?.avg_response_time_seconds ?? null;
+
   const cards = data
     ? [
         {
@@ -100,24 +109,57 @@ export default function YearInReviewReport() {
           body: data.total_conversations === 0 ? t("YEAR_IN_REVIEW.CONVERSATIONS.FALLBACK") : volumeComparison(data.total_conversations),
           accent: "from-blue-600 to-indigo-700",
         },
-        {
-          id: "busiest",
-          icon: Flame,
-          eyebrow: t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE"),
-          headline: data.busiest_day ? data.busiest_day.date : "No traffic recorded yet",
-          body: data.busiest_day
-            ? `${t("YEAR_IN_REVIEW.BUSIEST_DAY.MESSAGE", { count: data.busiest_day.count })} ${busiestComparison(data.busiest_day.count)}`
-            : t("YEAR_IN_REVIEW.CONVERSATIONS.FALLBACK"),
-          accent: "from-amber-500 to-rose-600",
-        },
-        {
-          id: "personality",
-          icon: Sparkles,
-          eyebrow: t("YEAR_IN_REVIEW.PERSONALITY.TITLE"),
-          headline: formatTime(data.support_personality.avg_response_time_seconds),
-          body: personalityCopy(data.support_personality.avg_response_time_seconds),
-          accent: "from-teal-500 to-emerald-700",
-        },
+        ...(data.replies_sent != null
+          ? [
+              {
+                id: "replies",
+                icon: MessageSquare,
+                eyebrow: "Replies sent",
+                headline: `${data.replies_sent.toLocaleString()} replies`,
+                body:
+                  data.private_notes_sent != null
+                    ? `${data.private_notes_sent.toLocaleString()} private notes & ${data.resolved_conversations ?? 0} resolved conversations`
+                    : "Outgoing customer replies in UTC",
+                accent: "from-cyan-600 to-blue-700",
+              },
+            ]
+          : []),
+        ...(data.busiest_day
+          ? [
+              {
+                id: "busiest",
+                icon: Flame,
+                eyebrow: t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE"),
+                headline: data.busiest_day.date,
+                body: `${t("YEAR_IN_REVIEW.BUSIEST_DAY.MESSAGE", { count: data.busiest_day.count })} ${busiestComparison(data.busiest_day.count)}${data.busiest_hour != null ? ` · Peak hour ${String(data.busiest_hour).padStart(2, "0")}:00 UTC` : ""}`,
+                accent: "from-amber-500 to-rose-600",
+              },
+            ]
+          : []),
+        ...(avgSec != null
+          ? [
+              {
+                id: "personality",
+                icon: Sparkles,
+                eyebrow: t("YEAR_IN_REVIEW.PERSONALITY.TITLE"),
+                headline: formatTime(avgSec),
+                body: personalityCopy(avgSec),
+                accent: "from-teal-500 to-emerald-700",
+              },
+            ]
+          : []),
+        ...(data.csat
+          ? [
+              {
+                id: "csat",
+                icon: Sparkles,
+                eyebrow: "CSAT",
+                headline: `${data.csat.average_rating} / 5.0`,
+                body: `${data.csat.total} ratings (${data.csat.five_star_count} five-star)`,
+                accent: "from-emerald-500 to-teal-700",
+              },
+            ]
+          : []),
         {
           id: "thankyou",
           icon: Calendar,
@@ -238,7 +280,7 @@ export default function YearInReviewReport() {
               </div>
               <div className="rounded-xl border border-n-weak bg-n-solid-1 p-4">
                 <div className="text-xs text-n-slate-11">{t("YEAR_IN_REVIEW.PERSONALITY.TITLE")}</div>
-                <div className="mt-1 text-2xl font-semibold">{formatTime(data.support_personality.avg_response_time_seconds)}</div>
+                <div className="mt-1 text-2xl font-semibold">{formatTime(avgSec ?? 0)}</div>
               </div>
             </div>
           </div>

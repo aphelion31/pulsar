@@ -1,6 +1,6 @@
 # Chatwoot -> Pulsar Parity Audit & TODO
 
-> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`dfe7458ae8`, post-`v4.20.3`, schema `20261207084607`).
+> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`2cb744ae27`, post-`v4.20.3`, schema `20261208064609`).
 > Shipped frontend verification via REA CLI (`rea analyze-javascript-application web/build/client --json`).
 
 ---
@@ -229,3 +229,12 @@
 
 - [x] **Canned Response Visibility Schema & API (`migrations/0011_canned_response_visibility.sql`, `src/settings.rs`, `src/inboxes.rs`, `src/platform.rs`, `src/super_admin.rs`)**: Added `visibility` (`shared=0`, `personal=1`) and `created_by_id` to `canned_responses`, scoped `index`/`update`/`destroy` to `shared` or creator's `personal` items (returning `404` for other users' personal items and updating `created_by_id` on visibility changes), preserved account-wide `short_code` uniqueness, and cleaned up personal canned responses + attachments when removing an `account_user` (`#16985`, `wave17-canned-visibility.sh`).
 - [x] **Personal Canned Responses UI & `/` Picker (`web/app/routes/settings/canned.tsx`, `web/app/components/next/conversation/ReplyBox.tsx`, `web/app/lib/cannedResponseHelper.ts`, `web/app/i18n/en/cannedMgmt.json`)**: Added `My responses` / `Shared` / `All` tabs, visibility radio selector in dialog, table visibility badges, and personal-first grouping with exact-shortcode default highlight in ReplyBox `/` picker.
+
+### P13 — Article Version History, Slack OAuth State, Email Check, WhatsApp Mutex Fallback & 2026 Wrapped (`dfe7458ae8..2cb744ae27`, schema `20261208064609`)
+
+- [x] **Help Center Article Version History & Version Diff (`migrations/0012_article_versions.sql`, `features.json`, `src/help_center.rs`, `web/app/routes/help-center/article-editor.tsx`, `web/app/lib/articleVersionDiff.ts`)**: Added `article_versions` table (`MAX_VERSIONS = 20`), `article_version_history` premium feature flag, `GET .../versions`, `GET .../versions/{id}`, `POST .../versions/{id}/restore` (draft restore on published articles without touching `updated_at`), and slide-over UI comparing each version against the immediately preceding version (`#17015`, `#17076`).
+- [x] **Slack OAuth State Validation & Parameter Redaction (`src/slack.rs`, `src/events.rs`, `web/app/routes/settings/integrations/slack.tsx`)**: Replaced static `integrations/apps/slack` authorize URL with `POST /integrations/slack/auth` issuing a single-use 64-hex `state` (15-min TTL, scoped to account & user), validated/consumed in `POST /integrations/slack`, and filtered `code`/`state`/`files` in `redact_sensitive_value` (`#17023`).
+- [x] **Email Inbox Pre-Save Connection Check (`src/inboxes.rs`)**: Validated IMAP/SMTP connections before opening DB transactions on `PATCH /inboxes/:id` so failed checks preserve existing inbox/channel settings, and disabled STARTTLS when both `smtp_enable_ssl_tls` and `smtp_enable_starttls_auto` are false (`#16913`).
+- [x] **WhatsApp Webhook Sender Mutex Exhaustion Fallback (`src/channels/whatsapp.rs`)**: Added per-`(inbox, sender)` mutex with bounded timeout falling back to `existing_conversation_only` processing instead of dropping webhooks, releasing the in-flight dedup guard if conversation creation needs the lock (`#17062`).
+- [x] **2026 Wrapped Pre-Build & Timeout Resilience (`src/reports.rs`, `web/app/routes/reports.year-in-review.tsx`)**: Added UTC 2026 Wrapped metrics (`replies_sent`, `private_notes_sent`, `resolved_conversations`, `busiest_day`, `busiest_hour`, `avg_first_response_seconds`, `csat`), `POST /year_in_review/build` background pre-builder with `FOR UPDATE` locking, and PostgreSQL `57014` query-canceled timeout skipping (`#17075`, `#17077`, `wave18-chatwoot-article-versions-slack-wrapped.sh`).
+- [x] **Audited N/A Upstream Commit (`dfe7458ae8..2cb744ae27`)**: `#17074` (`INSTAGRAM_API_VERSION` Ruby spec cleanup — Pulsar has no Rails test suite).

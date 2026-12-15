@@ -851,6 +851,22 @@
         "DESCRIPTION": "Compare your draft against the version that's currently live.",
         "TITLE_LABEL": "Title"
       },
+      "VERSION_HISTORY": {
+        "TITLE": "Version history",
+        "TOOLTIP": "Version history",
+        "EMPTY": "Versions are saved each time you publish changes.",
+        "LOAD_ERROR": "Could not load version history.",
+        "PUBLISHED_BY": "Published by {name}",
+        "SAVED_BEFORE_HISTORY": "Saved before version history",
+        "RESTORE": "Restore this version",
+        "RESTORE_HINT": "Opens as a draft. Nothing goes live until you publish.",
+        "REPLACES_DRAFT": "Replaces your unpublished changes. Nothing goes live until you publish.",
+        "RESTORE_ERROR": "Could not restore this version.",
+        "RESTORE_SUCCESS": "Version loaded as draft. Publish to make it live.",
+        "UPGRADE_TITLE": "Upgrade to view version history",
+        "UPGRADE_DESCRIPTION": "Every published version is saved automatically. Enable Article Version History to compare and restore earlier versions.",
+        "BACK": "Back to versions"
+      },
       "EDIT_ARTICLE": {
         "MORE_PROPERTIES": "More properties",
         "UNCATEGORIZED": "Uncategorized",

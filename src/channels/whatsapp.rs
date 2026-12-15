@@ -12,10 +12,73 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
 use sqlx::{PgPool, Row};
+use std::sync::{Arc, OnceLock};
+
+static WHATSAPP_DEDUP: OnceLock<DashMap<(i64, String), ()>> = OnceLock::new();
+static WHATSAPP_SENDER_LOCKS: OnceLock<DashMap<(i64, String), Arc<tokio::sync::Mutex<()>>>> =
+    OnceLock::new();
+
+fn whatsapp_dedup() -> &'static DashMap<(i64, String), ()> {
+    WHATSAPP_DEDUP.get_or_init(DashMap::new)
+}
+
+fn whatsapp_sender_lock(inbox: i64, from: &str) -> Arc<tokio::sync::Mutex<()>> {
+    whatsapp_sender_locks()
+        .entry((inbox, from.to_owned()))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn whatsapp_sender_locks() -> &'static DashMap<(i64, String), Arc<tokio::sync::Mutex<()>>> {
+    WHATSAPP_SENDER_LOCKS.get_or_init(DashMap::new)
+}
+
+fn whatsapp_sender_lock_timeout() -> std::time::Duration {
+    let ms = std::env::var("WHATSAPP_SENDER_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30_000);
+    std::time::Duration::from_millis(ms)
+}
+
+struct DedupGuard {
+    key: (i64, String),
+    released: bool,
+}
+
+impl DedupGuard {
+    fn acquire(inbox: i64, source_id: &str) -> Option<Self> {
+        let key = (inbox, source_id.to_owned());
+        match whatsapp_dedup().entry(key.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => None,
+            dashmap::mapref::entry::Entry::Vacant(v) => {
+                v.insert(());
+                Some(Self {
+                    key,
+                    released: false,
+                })
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if !self.released {
+            whatsapp_dedup().remove(&self.key);
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for DedupGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
 
 fn base() -> String {
     std::env::var("WHATSAPP_CLOUD_BASE_URL")
@@ -227,12 +290,53 @@ async fn webhook(
                 sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).execute(&st.db).await?;
             }
             for msg in v["messages"].as_array().into_iter().flatten() {
-                process_message(&st, account, inbox, locked, &cfg, v, msg).await?;
+                let (Some(msg_id), Some(from)) = (msg["id"].as_str(), msg["from"].as_str()) else {
+                    continue;
+                };
+                let Some(mut dedup) = DedupGuard::acquire(inbox, msg_id) else {
+                    continue;
+                };
+                let lock_arc = whatsapp_sender_lock(inbox, from);
+                let mut _sender_guard = None;
+                let existing_conversation_only = match tokio::time::timeout(
+                    whatsapp_sender_lock_timeout(),
+                    lock_arc.clone().lock_owned(),
+                )
+                .await
+                {
+                    Ok(guard) => {
+                        _sender_guard = Some(guard);
+                        false
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            inbox,
+                            from,
+                            msg_id,
+                            "whatsapp sender mutex exhausted; processing without lock"
+                        );
+                        true
+                    }
+                };
+                process_message(
+                    &st,
+                    account,
+                    inbox,
+                    locked,
+                    &cfg,
+                    v,
+                    msg,
+                    existing_conversation_only,
+                    &mut dedup,
+                    &lock_arc,
+                )
+                .await?;
             }
         }
     }
     Ok(StatusCode::OK.into_response())
 }
+#[allow(clippy::too_many_arguments)]
 async fn process_message(
     st: &AppState,
     account: i64,
@@ -241,6 +345,9 @@ async fn process_message(
     cfg: &Value,
     value: &Value,
     msg: &Value,
+    existing_conversation_only: bool,
+    dedup: &mut DedupGuard,
+    lock_arc: &Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(), ApiError> {
     let (Some(id), Some(from)) = (msg["id"].as_str(), msg["from"].as_str()) else {
         return Ok(());
@@ -272,7 +379,22 @@ async fn process_message(
         (ci, c)
     };
     let conv: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM conversations WHERE contact_inbox_id = $1 AND account_id = $2 AND ($3 OR status <> 1) ORDER BY id DESC LIMIT 1").bind(ci).bind(account as i32).bind(locked).fetch_optional(&st.db).await?;
-    let conv = match conv { Some(id) => id, None => sqlx::query_scalar("INSERT INTO conversations (account_id, inbox_id, status, contact_id, contact_inbox_id, additional_attributes, custom_attributes, last_activity_at, created_at, updated_at) VALUES ($1, $2, 0, $3, $4, '{}', '{}', now(), now(), now()) RETURNING id::bigint").bind(account as i32).bind(inbox as i32).bind(contact).bind(ci).fetch_one(&st.db).await? };
+    let mut _fallback_guard = None;
+    let conv = match conv {
+        Some(id) => id,
+        None => {
+            if existing_conversation_only {
+                // Release dedup lock while waiting on sender lock to create conversation cleanly (#17062).
+                dedup.release();
+                _fallback_guard = Some(lock_arc.clone().lock_owned().await);
+            }
+            let recheck: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM conversations WHERE contact_inbox_id = $1 AND account_id = $2 AND ($3 OR status <> 1) ORDER BY id DESC LIMIT 1").bind(ci).bind(account as i32).bind(locked).fetch_optional(&st.db).await?;
+            match recheck {
+                Some(id) => id,
+                None => sqlx::query_scalar("INSERT INTO conversations (account_id, inbox_id, status, contact_id, contact_inbox_id, additional_attributes, custom_attributes, last_activity_at, created_at, updated_at) VALUES ($1, $2, 0, $3, $4, '{}', '{}', now(), now(), now()) RETURNING id::bigint").bind(account as i32).bind(inbox as i32).bind(contact).bind(ci).fetch_one(&st.db).await?,
+            }
+        }
+    };
     let conv = reload(&st.db, conv).await?;
     let kind = msg["type"].as_str().unwrap_or("");
     let content = match kind {
@@ -1577,6 +1699,24 @@ mod tests {
         ));
         assert!(!super::verify("", "sha256=00", b"hello"));
         assert!(!super::verify("key", "sha256=00", b"hello"));
+    }
+
+    #[tokio::test]
+    async fn whatsapp_dedup_guard_and_lock_fallback() {
+        let mut g1 = DedupGuard::acquire(99, "wamid.1").expect("first acquire");
+        assert!(DedupGuard::acquire(99, "wamid.1").is_none());
+        g1.release();
+        let g2 = DedupGuard::acquire(99, "wamid.1").expect("re-acquire after release");
+        drop(g2);
+
+        let lock = whatsapp_sender_lock(99, "15550001");
+        let _held = lock.clone().lock_owned().await;
+        let res = tokio::time::timeout(
+            std::time::Duration::from_millis(15),
+            lock.clone().lock_owned(),
+        )
+        .await;
+        assert!(res.is_err());
     }
 
     #[test]
