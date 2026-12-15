@@ -1,0 +1,27 @@
+{
+  "PULSAR_WHATSAPP": {
+    "WINDOW_OPEN": "La ventana de respuesta se cierra en {time}",
+    "WINDOW_CLOSING": "La ventana de respuesta se cierra en {time}. Después solo se pueden enviar plantillas aprobadas.",
+    "WINDOW_CLOSED": "La ventana de respuesta de 24 horas está cerrada. Enviá una plantilla aprobada para reabrir la conversación.",
+    "WINDOW_NEVER": "El cliente todavía no escribió. Iniciá la conversación con una plantilla aprobada.",
+    "HOURS_MINUTES": "{h} h {m} min",
+    "MINUTES": "{m} min",
+    "SEND_TEMPLATE": "Enviar plantilla",
+    "TEMPLATE_TITLE": "Enviar una plantilla de WhatsApp",
+    "TEMPLATE_SELECT": "Elegí una plantilla",
+    "TEMPLATE_NONE": "No hay plantillas aprobadas. Sincronizalas desde la configuración de la bandeja.",
+    "TEMPLATE_VARIABLE": "Variable {n}",
+    "TEMPLATE_MEDIA_UNSUPPORTED": "Las plantillas con encabezado de imagen, video o documento todavía no se pueden enviar desde aquí.",
+    "TEMPLATE_PREVIEW": "Vista previa",
+    "CANCEL": "Cancelar",
+    "SEND": "Enviar",
+    "OPTIONS_ADD": "Agregar opciones de respuesta",
+    "OPTIONS_TITLE": "Opciones de respuesta",
+    "OPTIONS_HINT": "Hasta 3 opciones se envían como botones; de 4 a 10, como lista.",
+    "OPTIONS_PLACEHOLDER": "Opción {n}",
+    "OPTIONS_ADD_ROW": "Agregar opción",
+    "OPTIONS_LIST_LABEL": "Texto del botón de la lista",
+    "OPTIONS_LIST_LABEL_DEFAULT": "Ver opciones",
+    "REACT": "Reaccionar"
+  }
+}

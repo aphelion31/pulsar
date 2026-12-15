@@ -997,6 +997,9 @@ pub(crate) async fn create_with_attachments(
     if content.is_none() && files.is_empty() && signed_blobs.is_empty() {
         return Err(ApiError::bad("Content or attachments required"));
     }
+    if !private {
+        crate::conversations::ensure_reply_window(&st.db, conv.id).await?;
+    }
     crate::conversations::resolve_in_reply_to(&st.db, conv.id, 1, &mut content_attributes).await?;
 
     // 1. blobs on disk first (orphans are harmless, purge later)

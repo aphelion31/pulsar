@@ -397,6 +397,9 @@ async fn process_message(
     };
     let conv = reload(&st.db, conv).await?;
     let kind = msg["type"].as_str().unwrap_or("");
+    if kind == "reaction" {
+        return store_reaction(st, &conv, contact, id, &msg["reaction"]).await;
+    }
     let content = match kind {
         "text" => msg["text"]["body"].as_str().unwrap_or("").to_owned(),
         "location" => format!(
@@ -432,6 +435,27 @@ async fn process_message(
             tracing::warn!(error = %e, "whatsapp media download failed");
         }
     }
+    Ok(())
+}
+
+/// A customer reaction is stored as a message holding the emoji, flagged `is_reaction` and linked
+/// to the reacted message. Meta sends an empty emoji when the reaction is removed; that is skipped.
+async fn store_reaction(
+    st: &AppState,
+    conv: &crate::conversations::Conv,
+    contact: i64,
+    wamid: &str,
+    reaction: &Value,
+) -> Result<(), ApiError> {
+    let emoji = reaction["emoji"].as_str().map(str::trim).unwrap_or_default();
+    if emoji.is_empty() {
+        return Ok(());
+    }
+    let mut attrs = json!({"__pulsar_source_id": wamid, "is_reaction": true});
+    if let Some(target) = reaction["message_id"].as_str() {
+        attrs["in_reply_to_external_id"] = json!(target);
+    }
+    insert_message(st, conv, Some(("Contact", contact)), emoji, 0, false, 0, attrs, None).await?;
     Ok(())
 }
 
@@ -1028,7 +1052,7 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let Some(id) = ev.data["id"].as_i64() else {
         return Ok(());
     };
-    let Some(row) = sqlx::query("SELECT m.content, m.content_attributes, m.additional_attributes, ci.source_id, w.provider_config FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN contact_inboxes ci ON ci.id = c.contact_inbox_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Whatsapp' JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id AND w.provider = 'whatsapp_cloud' WHERE m.id = $1 AND m.account_id = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false)").bind(id).bind(ev.account_id).fetch_optional(&st.db).await? else { return Ok(()) };
+    let Some(row) = sqlx::query("SELECT m.content, m.content_type, m.content_attributes, m.additional_attributes, ci.source_id, w.provider_config FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN contact_inboxes ci ON ci.id = c.contact_inbox_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Whatsapp' JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id AND w.provider = 'whatsapp_cloud' WHERE m.id = $1 AND m.account_id = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false)").bind(id).bind(ev.account_id).fetch_optional(&st.db).await? else { return Ok(()) };
     let cfg: Value = row.try_get("provider_config")?;
     let phone = cfg["phone_number_id"].as_str().unwrap_or("");
     let token = cfg["api_key"].as_str().unwrap_or("");
@@ -1037,6 +1061,9 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         let to: String = row.try_get("source_id")?; let content: Option<String> = row.try_get("content")?;
         let attrs: Option<Value> = row.try_get("additional_attributes")?; let template = attrs.as_ref().and_then(|v| v.get("template_params")).filter(|v| v.is_object());
         let attachments = crate::storage::attachments_json(&st.db, id).await;
+        let content_type: i32 = row.try_get("content_type")?;
+        let content_attrs: Option<Value> = row.try_get("content_attributes")?;
+        let interactive_version = api_version();
         let mut payload = json!({"messaging_product":"whatsapp", "recipient_type":"individual", "to":to});
         insert_messaging_account_id(&mut payload, &cfg);
         let version;
@@ -1048,15 +1075,18 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
                 .cloned()
                 .unwrap_or_else(|| build_template_components_from_processed_params(&t["processed_params"]));
             payload["type"] = json!("template"); payload["template"] = json!({"name":name,"language":{"policy":"deterministic","code":t["language"].as_str().or_else(|| t["lang_code"].as_str()).unwrap_or("en")},"components":components}); version = "v13.0";
+        } else if let Some(reaction) = reaction_payload(content_attrs.as_ref(), content.as_deref()) {
+            payload["type"] = json!("reaction"); payload["reaction"] = reaction; version = interactive_version.as_str();
         } else if let Some(a) = attachments.first() {
             let kind = a["file_type"].as_str().unwrap_or("file"); let kind = if ["image", "audio", "video"].contains(&kind) { kind } else { "document" };
             let link = a["data_url"].as_str().ok_or_else(|| anyhow::anyhow!("Missing attachment URL"))?;
             let link = if link.starts_with('/') { format!("{}{}", st.frontend_url.trim_end_matches('/'), link) } else { link.to_owned() };
             payload["type"] = json!(kind); payload[kind] = json!({"link":link});
             if kind != "audio" { payload[kind]["caption"] = json!(content.unwrap_or_default()); } version = "v24.0";
+        } else if let Some(interactive) = (content_type == INPUT_SELECT).then(|| interactive_payload(content_attrs.as_ref(), content.as_deref().unwrap_or_default())).flatten() {
+            payload["type"] = json!("interactive"); payload["interactive"] = interactive; version = interactive_version.as_str();
         } else { payload["type"] = json!("text"); payload["text"] = json!({"body":content.unwrap_or_default()}); version = "v13.0"; }
-        let content_attrs: Option<Value> = row.try_get("content_attributes")?;
-        if let Some(reply) = content_attrs.as_ref().and_then(|v| v["in_reply_to_external_id"].as_str()) { payload["context"] = json!({"message_id": reply}); }
+        if payload["type"] != "reaction" && let Some(reply) = content_attrs.as_ref().and_then(|v| v["in_reply_to_external_id"].as_str()) { payload["context"] = json!({"message_id": reply}); }
         let response = reqwest::Client::new().post(format!("{}/{version}/{phone}/messages", base())).bearer_auth(token).header("content-type", "application/json").body(payload.to_string()).send().await?;
         let status = response.status(); let body: Value = serde_json::from_slice(&response.bytes().await?).unwrap_or(Value::Null);
         if !status.is_success() { anyhow::bail!("{}", body["error"]["message"].as_str().unwrap_or("WhatsApp provider request failed")); }
@@ -1071,6 +1101,112 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `input_select` in Chatwoot's content type list.
+const INPUT_SELECT: i32 = 3;
+/// Meta limits: 3 reply buttons of 20 characters; lists take 10 rows of 24 characters and a
+/// 20-character menu button.
+const MAX_BUTTONS: usize = 3;
+const MAX_ROWS: usize = 10;
+const BUTTON_TITLE_LEN: usize = 20;
+const ROW_TITLE_LEN: usize = 24;
+const OPTION_ID_LEN: usize = 200;
+const BODY_LEN: usize = 1024;
+
+fn clip(s: &str, max: usize) -> String {
+    s.trim().chars().take(max).collect()
+}
+
+/// Chatwoot `input_select` → WhatsApp interactive message: up to three options become reply
+/// buttons, more become a list. Option ids fall back to the title so replies can be matched.
+pub(crate) fn interactive_payload(attrs: Option<&Value>, body: &str) -> Option<Value> {
+    let attrs = attrs?;
+    let items: Vec<(String, String)> = attrs["items"]
+        .as_array()?
+        .iter()
+        .filter_map(|i| {
+            let title = i["title"].as_str().map(str::trim).filter(|t| !t.is_empty())?;
+            let value = i["value"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(title);
+            Some((title.to_owned(), clip(value, OPTION_ID_LEN)))
+        })
+        .take(MAX_ROWS)
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let body = clip(body, BODY_LEN);
+    let body = if body.is_empty() { "-".to_owned() } else { body };
+    if items.len() <= MAX_BUTTONS {
+        let buttons: Vec<Value> = items
+            .iter()
+            .map(|(title, id)| json!({"type": "reply", "reply": {"id": id, "title": clip(title, BUTTON_TITLE_LEN)}}))
+            .collect();
+        return Some(json!({"type": "button", "body": {"text": body}, "action": {"buttons": buttons}}));
+    }
+    let rows: Vec<Value> = items
+        .iter()
+        .map(|(title, id)| json!({"id": id, "title": clip(title, ROW_TITLE_LEN)}))
+        .collect();
+    let label = attrs["button_label"].as_str().map(|l| clip(l, BUTTON_TITLE_LEN)).filter(|l| !l.is_empty()).unwrap_or_else(|| "Options".into());
+    Some(json!({"type": "list", "body": {"text": body}, "action": {"button": label, "sections": [{"rows": rows}]}}))
+}
+
+/// An agent reaction is a message whose content is the emoji, flagged `is_reaction` and pointing at
+/// the customer's message through `in_reply_to_external_id`.
+pub(crate) fn reaction_payload(attrs: Option<&Value>, emoji: Option<&str>) -> Option<Value> {
+    let attrs = attrs?;
+    if attrs["is_reaction"].as_bool() != Some(true) {
+        return None;
+    }
+    let target = attrs["in_reply_to_external_id"].as_str().filter(|s| !s.is_empty())?;
+    Some(json!({"message_id": target, "emoji": emoji.unwrap_or_default().trim()}))
+}
+
+/// Shows "typing…" to the customer (and marks their last message read), as WhatsApp Cloud allows
+/// only in reply to a message from the last 24 hours. Meta hides it after 25 seconds or on reply.
+pub async fn send_typing(st: AppState, account_id: i64, conv_id: i64) {
+    let row = sqlx::query(
+        "SELECT m.source_id, w.provider_config FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id
+         JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Whatsapp'
+         JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id AND w.provider = 'whatsapp_cloud'
+         WHERE c.id = $1 AND c.account_id = $2 AND m.message_type = 0 AND m.source_id IS NOT NULL
+           AND m.created_at > now() - make_interval(hours => $3)
+         ORDER BY m.created_at DESC LIMIT 1",
+    )
+    .bind(conv_id)
+    .bind(account_id)
+    .bind(crate::conversations::MESSAGING_WINDOW_HOURS as i32)
+    .fetch_optional(&st.db)
+    .await;
+    let Ok(Some(row)) = row else { return };
+    let (Ok(wamid), Ok(cfg)) = (row.try_get::<String, _>("source_id"), row.try_get::<Value, _>("provider_config")) else {
+        return;
+    };
+    let phone = cfg["phone_number_id"].as_str().unwrap_or("");
+    let token = cfg["api_key"].as_str().unwrap_or("");
+    if !safe_id(phone) || token.is_empty() {
+        return;
+    }
+    let payload = json!({"messaging_product": "whatsapp", "status": "read", "message_id": wamid, "typing_indicator": {"type": "text"}});
+    let sent = reqwest::Client::new()
+        .post(format!("{}/{}/{phone}/messages", base(), api_version()))
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(10))
+        .header("content-type", "application/json")
+        .body(payload.to_string())
+        .send()
+        .await;
+    match sent {
+        Ok(r) if !r.status().is_success() => tracing::debug!(status = %r.status(), "WhatsApp typing indicator refused"),
+        Err(e) => tracing::debug!(error = %e, "WhatsApp typing indicator failed"),
+        _ => {}
+    }
 }
 
 fn normalize_phone_plus(raw: &str) -> String {
@@ -1787,4 +1923,46 @@ pub(crate) fn build_template_components_from_processed_params(processed: &Value)
         }
     }
     components
+}
+
+#[cfg(test)]
+mod interactive_tests {
+    use super::*;
+
+    #[test]
+    fn three_options_become_reply_buttons() {
+        let attrs = json!({"items": [{"title": "Sí", "value": "yes"}, {"title": "No"}, {"title": "Hablar con un asesor humano ya"}]});
+        let p = interactive_payload(Some(&attrs), "¿Confirmás el pedido?").unwrap();
+        assert_eq!(p["type"], "button");
+        assert_eq!(p["body"]["text"], "¿Confirmás el pedido?");
+        let buttons = p["action"]["buttons"].as_array().unwrap();
+        assert_eq!(buttons.len(), 3);
+        assert_eq!(buttons[0]["reply"]["id"], "yes");
+        assert_eq!(buttons[1]["reply"]["id"], "No");
+        assert_eq!(buttons[2]["reply"]["title"].as_str().unwrap().chars().count(), 20);
+    }
+
+    #[test]
+    fn more_options_become_a_list() {
+        let items: Vec<Value> = (1..=12).map(|n| json!({"title": format!("Opción {n}")})).collect();
+        let attrs = json!({"items": items, "button_label": "Ver menú"});
+        let p = interactive_payload(Some(&attrs), "Elegí").unwrap();
+        assert_eq!(p["type"], "list");
+        assert_eq!(p["action"]["button"], "Ver menú");
+        assert_eq!(p["action"]["sections"][0]["rows"].as_array().unwrap().len(), 10);
+    }
+
+    #[test]
+    fn empty_items_send_nothing_interactive() {
+        assert!(interactive_payload(Some(&json!({"items": [{"title": " "}]})), "x").is_none());
+        assert!(interactive_payload(None, "x").is_none());
+    }
+
+    #[test]
+    fn reaction_needs_flag_and_target() {
+        let attrs = json!({"is_reaction": true, "in_reply_to_external_id": "wamid.1"});
+        assert_eq!(reaction_payload(Some(&attrs), Some("👍")).unwrap(), json!({"message_id": "wamid.1", "emoji": "👍"}));
+        assert!(reaction_payload(Some(&json!({"is_reaction": true})), Some("👍")).is_none());
+        assert!(reaction_payload(Some(&json!({"in_reply_to_external_id": "wamid.1"})), Some("👍")).is_none());
+    }
 }
