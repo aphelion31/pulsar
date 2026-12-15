@@ -149,7 +149,7 @@ pub struct SuperAdminUser {
     pub id: i64,
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         let mut kv = part.trim().splitn(2, '=');

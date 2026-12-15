@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use axum::{
     Json,
     extract::{FromRequest, Multipart, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 use base64::Engine;
@@ -1747,6 +1747,24 @@ fn verify_oauth_state(state: &str) -> bool {
     crate::mfa::ct_eq(expected.as_bytes(), sig.as_bytes())
 }
 
+/// Browser binding for the Google sign in state (OmniAuth's session-stored `state`, as upstream #16878).
+/// The start request sets this cookie and the callback must present the same value, so a `code` minted
+/// for another browser's sign in is rejected.
+const GOOGLE_STATE_COOKIE: &str = "pulsar_google_oauth_state";
+const GOOGLE_STATE_TTL_SECS: i64 = 600;
+
+fn google_state_cookie(value: &str, max_age: i64) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{GOOGLE_STATE_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/omniauth/google_oauth2; Max-Age={max_age}"
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+fn google_state_bound(headers: &HeaderMap, state: &str) -> bool {
+    crate::super_admin::cookie_value(headers, GOOGLE_STATE_COOKIE)
+        .is_some_and(|bound| !bound.is_empty() && crate::mfa::ct_eq(bound.as_bytes(), state.as_bytes()))
+}
+
 fn google_redirect_uri(st: &AppState) -> String {
     std::env::var("GOOGLE_OAUTH_REDIRECT_URI")
         .ok()
@@ -1788,13 +1806,29 @@ pub async fn google_omniauth_start(State(st): State<AppState>) -> Response {
         .append_pair("access_type", "online")
         .finish();
     let sep = if auth_url.contains('?') { "&" } else { "?" };
-    Redirect::to(&format!("{auth_url}{sep}{qs}")).into_response()
+    let mut resp = Redirect::to(&format!("{auth_url}{sep}{qs}")).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, google_state_cookie(&state, GOOGLE_STATE_TTL_SECS));
+    resp
 }
 
 /// GET /omniauth/google_oauth2/callback
 pub async fn google_omniauth_callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let mut resp = google_omniauth_callback_inner(&st, &headers, &params).await;
+    // The sign in attempt is over whatever the outcome, so the binding cookie is single use.
+    resp.headers_mut()
+        .append(header::SET_COOKIE, google_state_cookie("", 0));
+    resp
+}
+
+async fn google_omniauth_callback_inner(
+    st: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
 ) -> Response {
     let base = st.frontend_url.trim_end_matches('/');
     let fail = |code: &str| Redirect::to(&format!("{base}/app/login?error={code}")).into_response();
@@ -1805,7 +1839,7 @@ pub async fn google_omniauth_callback(
     let Some(state) = params.get("state").map(String::as_str) else {
         return fail("omniauth_invalid_state");
     };
-    if !verify_oauth_state(state) {
+    if !verify_oauth_state(state) || !google_state_bound(headers, state) {
         return fail("omniauth_invalid_state");
     }
     let Some(code) = params
@@ -1833,7 +1867,7 @@ pub async fn google_omniauth_callback(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "https://www.googleapis.com/oauth2/v3/userinfo".into());
-    let redirect_uri = google_redirect_uri(&st);
+    let redirect_uri = google_redirect_uri(st);
 
     let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1924,6 +1958,54 @@ mod tests {
         assert!(token_valid(Some(&t), "c_legacy", "tok"));
         assert!(!token_valid(Some(&t), "c_legacy", "bad"));
         assert!(!token_valid(Some(&t), "c2", "tok"));
+    }
+
+    #[test]
+    fn google_oauth_state_must_match_the_starting_browser() {
+        let state = sign_oauth_state(chrono::Utc::now().timestamp(), "nonce123");
+        let mut bound = HeaderMap::new();
+        bound.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("other=1; {GOOGLE_STATE_COOKIE}={state}")).unwrap(),
+        );
+        assert!(google_state_bound(&bound, &state));
+
+        // Another browser's state, or no cookie at all, is rejected even though the signature is valid.
+        let other = sign_oauth_state(chrono::Utc::now().timestamp(), "other456");
+        assert!(!google_state_bound(&bound, &other));
+        assert!(!google_state_bound(&HeaderMap::new(), &state));
+
+        // An empty cookie value never binds.
+        let mut empty = HeaderMap::new();
+        empty.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{GOOGLE_STATE_COOKIE}=")).unwrap(),
+        );
+        assert!(!google_state_bound(&empty, ""));
+    }
+
+    #[test]
+    fn google_oauth_state_rejects_tampering_and_expiry() {
+        let now = chrono::Utc::now().timestamp();
+        let state = sign_oauth_state(now, "nonce123");
+        assert!(verify_oauth_state(&state));
+        let (ts_nonce, sig) = state.rsplit_once('.').unwrap();
+        let flipped = if sig.ends_with('0') { '1' } else { '0' };
+        let tampered = format!("{ts_nonce}.{}{flipped}", &sig[..sig.len() - 1]);
+        assert!(!verify_oauth_state(&tampered));
+        assert!(!verify_oauth_state(&sign_oauth_state(now - 3600, "nonce123")));
+    }
+
+    #[test]
+    fn google_state_cookie_is_http_only_and_scoped_to_the_callback() {
+        let set = google_state_cookie("abc.def.ghi", 600);
+        let set = set.to_str().unwrap();
+        assert!(set.starts_with("pulsar_google_oauth_state=abc.def.ghi;"));
+        assert!(set.contains("HttpOnly"));
+        assert!(set.contains("SameSite=Lax"));
+        assert!(set.contains("Path=/omniauth/google_oauth2"));
+        assert!(set.contains("Max-Age=600"));
+        assert!(google_state_cookie("", 0).to_str().unwrap().contains("Max-Age=0"));
     }
 
     #[test]
