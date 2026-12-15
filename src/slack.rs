@@ -9,10 +9,50 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
 use sqlx::PgPool;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const SLACK_OAUTH_STATE_TTL: Duration = Duration::from_secs(15 * 60);
+static SLACK_OAUTH_STATES: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+
+fn slack_oauth_states() -> &'static DashMap<String, Instant> {
+    SLACK_OAUTH_STATES.get_or_init(DashMap::new)
+}
+
+fn slack_state_key(account_id: i64, user_id: i64, state: &str) -> String {
+    format!("slack:oauth:{account_id}:{user_id}:{state}")
+}
+
+fn issue_slack_state(account_id: i64, user_id: i64) -> String {
+    let store = slack_oauth_states();
+    let now = Instant::now();
+    store.retain(|_, expires_at| *expires_at > now);
+    let state = hex::encode(rand::random::<[u8; 32]>());
+    store.insert(
+        slack_state_key(account_id, user_id, &state),
+        now + SLACK_OAUTH_STATE_TTL,
+    );
+    state
+}
+
+fn consume_slack_state(account_id: i64, user_id: i64, state: Option<&str>) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    if state.len() != 64 || !state.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return false;
+    }
+    let key = slack_state_key(account_id, user_id, state);
+    matches!(
+        slack_oauth_states().remove(&key),
+        Some((_, expires_at)) if expires_at > Instant::now()
+    )
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -20,6 +60,7 @@ pub fn routes() -> Router<AppState> {
             "/integrations/slack",
             post(create).patch(update).put(update).delete(destroy),
         )
+        .route("/integrations/slack/auth", post(auth))
         .route("/integrations/slack/list_all_channels", get(channels))
         .route(
             "/integrations/hooks/{id}/process_event",
@@ -142,28 +183,48 @@ pub(crate) async fn app(db: &PgPool, account: i64, admin: bool) -> Result<Value,
     }
     let mut out = json!({"id":"slack","name":"Slack","description":"Integrate Pulsar with Slack to keep your team in sync. This integration allows you to receive notifications for new conversations and respond to them directly within Slack's interface.","short_description":"Receive notifications and respond to conversations directly in Slack.","enabled":!rows.is_empty(),"hooks":hooks});
     if admin {
-        let redirect = format!(
-            "{}/app/accounts/{account}/settings/integrations/slack",
-            std::env::var("FRONTEND_URL")
-                .unwrap_or_default()
-                .trim_end_matches('/')
-        );
-        let action = format!(
-            "https://slack.com/oauth/v2/authorize?scope=commands,chat:write,channels:read,channels:manage,channels:join,groups:read,groups:write,im:write,mpim:write,users:read,users:read.email,chat:write.customize,channels:history,groups:history,mpim:history,im:history,files:read,files:write&client_id={}&redirect_uri={}",
-            config(db, "SLACK_CLIENT_ID", "").await?,
-            redirect
-        );
         out["logo"] = json!("slack.png");
         out["i18n_key"] = json!("slack");
         out["hook_type"] = json!("account");
         out["allow_multiple_hooks"] = json!(false);
         out["visible_properties"] = json!(["channel_name", "message_mode"]);
         out["settings_json_schema"] = json!({"type":"object","properties":{"channel_name":{"type":"string"},"message_mode":{"type":"string","enum":["two_way","alert"]}}});
-        out["action"] = json!(action);
-        out["button"] = out["action"].clone();
+        out["action"] = Value::Null;
+        out["button"] = Value::Null;
     }
     Ok(out)
 }
+
+async fn auth(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(account): Path<i64>,
+) -> ApiResult {
+    require_account(&st.db, &user, account)
+        .await?
+        .require_admin()?;
+    let client_id = config(&st.db, "SLACK_CLIENT_ID", "").await?;
+    let redirect = format!(
+        "{}/app/accounts/{account}/settings/integrations/slack",
+        std::env::var("FRONTEND_URL")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+    );
+    let state = issue_slack_state(account, user.id);
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair(
+            "scope",
+            "commands,chat:write,channels:read,channels:manage,channels:join,groups:read,groups:write,im:write,mpim:write,users:read,users:read.email,chat:write.customize,channels:history,groups:history,mpim:history,im:history,files:read,files:write",
+        )
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", &redirect)
+        .append_pair("state", &state)
+        .finish();
+    Ok(Json(json!({
+        "url": format!("https://slack.com/oauth/v2/authorize?{query}")
+    })))
+}
+
 async fn create(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -173,6 +234,11 @@ async fn create(
     require_account(&st.db, &user, account)
         .await?
         .require_admin()?;
+    if !consume_slack_state(account, user.id, body["state"].as_str()) {
+        return Err(ApiError::bad(
+            "The Slack connection attempt could not be verified. Click Connect to try again.",
+        ));
+    }
     let code = body["code"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -477,4 +543,20 @@ async fn slack_uploads_show(
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or("agent");
     Redirect::temporary(&format!("/integrations/slack/{sender}.png")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slack_oauth_state_is_single_use_and_scoped() {
+        let state = issue_slack_state(10, 20);
+        assert_eq!(state.len(), 64);
+        assert!(!consume_slack_state(10, 21, Some(&state)));
+        assert!(!consume_slack_state(11, 20, Some(&state)));
+        assert!(!consume_slack_state(10, 20, Some("not-a-64-hex-state")));
+        assert!(consume_slack_state(10, 20, Some(&state)));
+        assert!(!consume_slack_state(10, 20, Some(&state)));
+    }
 }

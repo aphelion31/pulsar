@@ -189,6 +189,18 @@ CREATE TABLE "article_embeddings" (
   "updated_at" timestamp NOT NULL
 );
 CREATE INDEX "index_article_embeddings_on_embedding" ON "article_embeddings" USING ivfflat ("embedding");
+CREATE TABLE "article_versions" (
+  "id" bigserial PRIMARY KEY,
+  "account_id" bigint NOT NULL,
+  "article_id" bigint NOT NULL,
+  "user_id" bigint,
+  "title" varchar,
+  "content" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+CREATE INDEX "index_article_versions_on_account_id" ON "article_versions" ("account_id");
+CREATE INDEX "index_article_versions_on_article_id_and_created_at" ON "article_versions" ("article_id", "created_at");
 CREATE TABLE "articles" (
   "id" bigserial PRIMARY KEY,
   "account_id" integer NOT NULL,
