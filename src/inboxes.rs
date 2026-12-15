@@ -2134,6 +2134,15 @@ async fn insert_account_user(
     Ok(())
 }
 
+/// A user's name is shared by every account they belong to (Chatwoot CW-6818). An admin may rename an agent
+/// only when the agent belongs to no other account; a request that keeps the current name is never blocked.
+fn shared_agent_rename_blocked(current_name: &str, requested: Option<&str>, other_memberships: i64) -> bool {
+    matches!(requested, Some(name) if name != current_name) && other_memberships > 0
+}
+
+const SHARED_AGENT_RENAME_MSG: &str =
+    "This agent belongs to multiple accounts. Their name can only be changed from their profile.";
+
 async fn agent_update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -2143,6 +2152,27 @@ async fn agent_update(
     let au = require_account(&st.db, &user, account_id).await?;
     au.require_admin()?;
     let b = pick(&body, "agent");
+
+    // Checked before any write so a rejected rename leaves the availability and role untouched.
+    let requested_name = ostr(b, "name").filter(|s| !s.trim().is_empty());
+    if let Some(requested) = requested_name.as_deref() {
+        let row = sqlx::query(
+            "SELECT u.name AS name,
+                (SELECT count(*) FROM account_users o
+                  WHERE o.user_id::bigint = u.id::bigint AND o.account_id::bigint <> $1)::bigint AS others
+             FROM users u WHERE u.id::bigint = $2",
+        )
+        .bind(account_id)
+        .bind(id)
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+        let current: String = row.try_get("name")?;
+        let others: i64 = row.try_get("others")?;
+        if shared_agent_rename_blocked(&current, Some(requested), others) {
+            return Err(ApiError::bad(SHARED_AGENT_RENAME_MSG));
+        }
+    }
 
     let avail: Option<i32> = match ostr(b, "availability").as_deref() {
         None => None,
@@ -2178,7 +2208,7 @@ async fn agent_update(
     if n == 0 {
         return Err(ApiError::not_found());
     }
-    if let Some(name) = ostr(b, "name").filter(|s| !s.trim().is_empty()) {
+    if let Some(name) = requested_name {
         sqlx::query("UPDATE users SET name = $2, updated_at = now() WHERE id::bigint = $1")
             .bind(id)
             .bind(name)
@@ -2537,6 +2567,17 @@ async fn team_members_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_agent_rename_rules() {
+        // Renaming an agent who belongs to another account is rejected.
+        assert!(shared_agent_rename_blocked("Ana", Some("Bima"), 1));
+        // Keeping the current name is never blocked, even for shared agents.
+        assert!(!shared_agent_rename_blocked("Ana", Some("Ana"), 2));
+        // Single-account agents can be renamed, and a request without a name is not a rename.
+        assert!(!shared_agent_rename_blocked("Ana", Some("Bima"), 0));
+        assert!(!shared_agent_rename_blocked("Ana", None, 3));
+    }
 
     #[test]
     fn csat_config_validation() {

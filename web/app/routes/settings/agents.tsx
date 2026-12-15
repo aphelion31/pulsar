@@ -31,7 +31,7 @@ export default function AgentsSettings() {
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setBusy(true); setError("");
     try {
-      await api(mode === "add" ? base : `${base}/${selected!.id}`, { method: mode === "add" ? "POST" : "PATCH", json: mode === "add" ? { name: form.name, email: form.email, role: form.role } : { name: form.name, role: form.role, availability: form.availability } });
+      await api(mode === "add" ? base : `${base}/${selected!.id}`, { method: mode === "add" ? "POST" : "PATCH", json: mode === "add" ? { name: form.name, email: form.email, role: form.role } : { ...(form.name !== selected!.name ? { name: form.name } : {}), role: form.role, availability: form.availability } });
       await load(); setMode(null);
     } catch (e) { setError(e instanceof Error ? e.message : t("AGENT_MGMT.ADD.API.ERROR_MESSAGE")); } finally { setBusy(false); }
   }

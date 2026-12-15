@@ -1,6 +1,6 @@
 # Chatwoot -> Pulsar Parity Audit & TODO
 
-> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`2cb744ae27`, post-`v4.20.3`, schema `20261208064609`).
+> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`69a4c3ad06`, post-`v4.20.3`, schema `20261208064609`).
 > Shipped frontend verification via REA CLI (`rea analyze-javascript-application web/build/client --json`).
 
 ---
@@ -238,3 +238,10 @@
 - [x] **WhatsApp Webhook Sender Mutex Exhaustion Fallback (`src/channels/whatsapp.rs`)**: Added per-`(inbox, sender)` mutex with bounded timeout falling back to `existing_conversation_only` processing instead of dropping webhooks, releasing the in-flight dedup guard if conversation creation needs the lock (`#17062`).
 - [x] **2026 Wrapped Pre-Build & Timeout Resilience (`src/reports.rs`, `web/app/routes/reports.year-in-review.tsx`)**: Added UTC 2026 Wrapped metrics (`replies_sent`, `private_notes_sent`, `resolved_conversations`, `busiest_day`, `busiest_hour`, `avg_first_response_seconds`, `csat`), `POST /year_in_review/build` background pre-builder with `FOR UPDATE` locking, and PostgreSQL `57014` query-canceled timeout skipping (`#17075`, `#17077`, `wave18-chatwoot-article-versions-slack-wrapped.sh`).
 - [x] **Audited N/A Upstream Commit (`dfe7458ae8..2cb744ae27`)**: `#17074` (`INSTAGRAM_API_VERSION` Ruby spec cleanup — Pulsar has no Rails test suite).
+
+### P14: Agent Name Lock Across Accounts and Browser-Bound Google Sign In (`2cb744ae27..69a4c3ad06`)
+
+- [x] **Agent Rename Across Shared Accounts (`src/inboxes.rs`, `web/app/routes/settings/agents.tsx`)**: `PATCH/PUT /agents/{id}` returns `422` with Chatwoot's `shared_name_update` message when the request changes the name of an agent who belongs to another account, before any write, so role and availability are not applied either. Unchanged names still update account-user attributes, single-account agents can be renamed, and the agent form only sends `name` when it changed (`#16927`, `69a4c3ad06`).
+- [x] **Google Sign In State Bound To The Starting Browser (`src/auth.rs`, `src/super_admin.rs`)**: The signed `state` from `GET /omniauth/google_oauth2` is also set as an `HttpOnly`, `SameSite=Lax`, path-scoped cookie for ten minutes. The callback accepts a `code` only when the `state` parameter matches that cookie as well as its signature, and always clears the cookie. Pulsar keeps its GET redirect instead of upstream's POST form, so the binding is cookie-based rather than OmniAuth-session-based (`#16878`, `2f3b619555`).
+- [x] **Integration Test (`tools/wave19-chatwoot-agents-google-state.sh`)**: Runs both fixes against a temporary database and binary with 14 HTTP checks (422 rename with nothing applied, unchanged-name update, single-account rename, Google state with missing, foreign and matching cookies).
+- [x] **Audited N/A Upstream Commits (`2cb744ae27..69a4c3ad06`)**: `dcb1e798d2` (frontend Vitest 4 migration) and `3a340816f0` (`cross-spawn`/`shell-quote` pins) touch the Chatwoot Vue app's dev tooling, and Pulsar's `web/` uses `bun test` with no `cross-spawn` or `shell-quote` in its lockfile. `34b59c1fcd` is a Ruby spec cleanup, and `c0f82f3041`, `5d0f055461`, `44afbcd56b`, `a88b10718a`, `39a9ad6dee`, `1aeb07ef98`, `2cb744ae27` were already ported in P13.
