@@ -129,7 +129,10 @@ async fn replay(db: &sqlx::PgPool, out: &UnboundedSender<(i64, Event)>) {
 fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower != "website_token"
-        && (lower.contains("secret") || lower.contains("password") || lower.contains("token"))
+        && (matches!(lower.as_str(), "code" | "state" | "files")
+            || lower.contains("secret")
+            || lower.contains("password")
+            || lower.contains("token"))
 }
 
 /// Redacts sensitive job/event argument keys while preserving `website_token` (#16904).
@@ -192,6 +195,9 @@ mod tests {
             "event": "message_created",
             "secret": "whsec_123",
             "website_token": "pub_widget_tok",
+            "code": "oauth_code_1",
+            "state": "oauth_state_1",
+            "files": ["signed_blob_id"],
             "nested": {
                 "api_token": "tok_abc",
                 "password_hash": "pw",
@@ -204,6 +210,9 @@ mod tests {
         let got = redact_sensitive_value(&input);
         assert_eq!(got["secret"], "[FILTERED]");
         assert_eq!(got["website_token"], "pub_widget_tok");
+        assert_eq!(got["code"], "[FILTERED]");
+        assert_eq!(got["state"], "[FILTERED]");
+        assert_eq!(got["files"], "[FILTERED]");
         assert_eq!(got["nested"]["api_token"], "[FILTERED]");
         assert_eq!(got["nested"]["password_hash"], "[FILTERED]");
         assert_eq!(got["nested"]["delivery_id"], "d-1");

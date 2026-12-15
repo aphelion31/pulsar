@@ -675,6 +675,10 @@ async fn main() -> anyhow::Result<()> {
     .execute(&db)
     .await
     .map_err(|e| anyhow::anyhow!("applying personal canned responses schema delta: {e}"))?;
+    sqlx::raw_sql(include_str!("../migrations/0012_article_versions.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("applying article version history schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
