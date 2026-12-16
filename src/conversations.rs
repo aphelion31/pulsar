@@ -2646,12 +2646,25 @@ async fn messages_create_any(
     messages_create(State(st), user, Path((account_id, id)), Json(b)).await
 }
 
+fn unsupported_message_type_error(raw: Option<&Value>) -> ApiError {
+    let val = match raw {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    ApiError(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        format!("Invalid message_type \"{val}\". Use one of: outgoing, incoming."),
+    )
+}
+
 fn parse_message_type(v: Option<&Value>) -> Result<i32, ApiError> {
     match v {
         None | Some(Value::Null) => Ok(1),
-        Some(Value::String(s)) => idx(&MSG_TYPES, s)
-            .ok_or_else(|| ApiError::bad("Message type is not supported")),
-        _ => Err(ApiError::bad("Message type is not supported")),
+        Some(Value::String(s)) => {
+            idx(&MSG_TYPES, s).ok_or_else(|| unsupported_message_type_error(v))
+        }
+        _ => Err(unsupported_message_type_error(v)),
     }
 }
 
@@ -2699,8 +2712,9 @@ async fn messages_create(
                 .fetch_optional(&st.db)
                 .await?;
         if channel_type.as_deref() != Some("Channel::Api") {
-            return Err(ApiError::bad(
-                "Incoming messages are only allowed in Api inboxes",
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "message_type \"incoming\" is only allowed in API inboxes.".into(),
             ));
         }
     }
@@ -3796,6 +3810,10 @@ mod tests {
         assert_eq!(parse_message_type(Some(&json!("activity"))).unwrap(), 2);
         assert_eq!(parse_message_type(Some(&json!("template"))).unwrap(), 3);
         assert!(parse_message_type(Some(&json!(0))).is_err());
+        assert_eq!(
+            parse_message_type(Some(&json!(0))).unwrap_err().1,
+            "Invalid message_type \"0\". Use one of: outgoing, incoming."
+        );
         assert!(parse_message_type(Some(&json!(1))).is_err());
         assert!(parse_message_type(Some(&json!("unknown"))).is_err());
         assert!(parse_message_type(Some(&json!(true))).is_err());

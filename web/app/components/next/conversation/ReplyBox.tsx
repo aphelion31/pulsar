@@ -72,6 +72,10 @@ export function ReplyBox({
   // Captain AI
   const [aiOpen, setAiOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [agentNote, setAgentNote] = useState("");
+  const [noReplyReason, setNoReplyReason] = useState<string | null>(null);
+  const activeReplyRequestRef = useRef<string | null>(null);
+  const replyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Popups: emoji, canned responses, agent mentions, help center articles
   const [showEmoji, setShowEmoji] = useState(false);
@@ -255,10 +259,60 @@ export function ReplyBox({
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
+  useEffect(() => {
+    const clearPending = () => {
+      if (replyTimeoutRef.current) {
+        clearTimeout(replyTimeoutRef.current);
+        replyTimeoutRef.current = null;
+      }
+      activeReplyRequestRef.current = null;
+    };
+    const onCable = (ev: Event) => {
+      const ce = (ev as CustomEvent<{ event?: string; data?: Record<string, unknown> }>).detail;
+      if (ce?.event !== "captain.reply_suggestion.ready" || !ce.data) return;
+      const data = ce.data;
+      if (data.conversation_id !== conversationDisplayId) return;
+      if (!activeReplyRequestRef.current || data.request_id !== activeReplyRequestRef.current) return;
+      clearPending();
+      setAiBusy(false);
+      if (typeof data.error === "string" && data.error) {
+        setError(data.error);
+        return;
+      }
+      if (typeof data.no_reply_reason === "string") {
+        setNoReplyReason(data.no_reply_reason);
+        setAgentNote("");
+        return;
+      }
+      if (typeof data.message === "string" && data.message) {
+        setText(data.message);
+        setNoReplyReason(null);
+        setAgentNote(typeof data.note_for_agent === "string" ? data.note_for_agent : "");
+      }
+    };
+    const onDisconnect = () => {
+      if (activeReplyRequestRef.current) {
+        clearPending();
+        setAiBusy(false);
+        setError("Connection lost while generating reply suggestion.");
+      }
+    };
+    window.addEventListener("pulsar:cable-event", onCable);
+    window.addEventListener("pulsar:cable-reconnect", onDisconnect);
+    return () => {
+      window.removeEventListener("pulsar:cable-event", onCable);
+      window.removeEventListener("pulsar:cable-reconnect", onDisconnect);
+      clearPending();
+    };
+  }, [conversationDisplayId]);
+
   async function runCaptainTask(kind: "reply_suggestion" | "rewrite" | "summarize") {
     setAiBusy(true);
     setAiOpen(false);
     setError("");
+    setNoReplyReason(null);
+    setAgentNote("");
+    let waitingAsync = false;
     try {
       if (kind === "rewrite") {
         if (!text.trim()) throw new Error("Type a draft first to rewrite");
@@ -273,11 +327,34 @@ export function ReplyBox({
         });
         if (res.message) setText(res.message);
       } else if (kind === "reply_suggestion") {
-        const res = await api<{ message: string }>(`${acct(accountId)}/captain/tasks/reply_suggestion`, {
+        const res = await api<{
+          request_id?: string;
+          message?: string;
+          no_reply_reason?: string;
+          note_for_agent?: string;
+        }>(`${acct(accountId)}/captain/tasks/reply_suggestion`, {
           method: "POST",
-          json: { conversation_display_id: conversationDisplayId, inbox_id: inboxId },
+          json: { conversation_display_id: conversationDisplayId, inbox_id: inboxId, async: true },
         });
-        if (res.message) setText(res.message);
+        if (res.request_id) {
+          waitingAsync = true;
+          activeReplyRequestRef.current = res.request_id;
+          if (replyTimeoutRef.current) clearTimeout(replyTimeoutRef.current);
+          replyTimeoutRef.current = setTimeout(() => {
+            if (activeReplyRequestRef.current === res.request_id) {
+              activeReplyRequestRef.current = null;
+              setAiBusy(false);
+              setError("Captain reply suggestion timed out after 90 seconds.");
+            }
+          }, 90_000);
+          return;
+        }
+        if (res.no_reply_reason !== undefined) {
+          setNoReplyReason(res.no_reply_reason);
+        } else if (res.message) {
+          setText(res.message);
+          if (res.note_for_agent) setAgentNote(res.note_for_agent);
+        }
       } else {
         const res = await api<{ message: string }>(`${acct(accountId)}/captain/tasks/summarize`, {
           method: "POST",
@@ -288,7 +365,7 @@ export function ReplyBox({
     } catch (e) {
       setError(e instanceof Error ? e.message : "Captain AI failed");
     } finally {
-      setAiBusy(false);
+      if (!waitingAsync) setAiBusy(false);
     }
   }
 
@@ -325,6 +402,8 @@ export function ReplyBox({
       onSent(m);
       setFiles([]);
       setSignedAttachments([]);
+      setNoReplyReason(null);
+      setAgentNote("");
       onClearReplyTo?.();
     } catch (e) {
       setText(content);
@@ -657,6 +736,49 @@ export function ReplyBox({
               onClick={onClearReplyTo}
               aria-label="Cancel reply"
               className="shrink-0 text-n-slate-10 hover:text-n-slate-12"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Captain no-reply reason or agent note banner */}
+        {noReplyReason !== null && (
+          <div
+            data-testid="copilot-no-reply-note"
+            className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-lg bg-n-amber-3 px-2.5 py-2 text-xs text-n-amber-11"
+          >
+            <span className="flex-1">
+              <span className="font-medium">
+                {t("INTEGRATION_SETTINGS.OPEN_AI.AGENT_NOTE_LABEL")}{" "}
+              </span>
+              {t("INTEGRATION_SETTINGS.OPEN_AI.NO_REPLY_NEEDED", {
+                reason: noReplyReason,
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() => setNoReplyReason(null)}
+              aria-label="Close"
+              className="shrink-0 text-n-amber-11 hover:opacity-80"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+        {agentNote && noReplyReason === null && (
+          <div className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-lg bg-n-iris-2 px-2.5 py-2 text-xs text-n-iris-11">
+            <span className="flex-1">
+              <span className="font-medium">
+                {t("INTEGRATION_SETTINGS.OPEN_AI.AGENT_NOTE_LABEL")}{" "}
+              </span>
+              {agentNote}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAgentNote("")}
+              aria-label="Close"
+              className="shrink-0 text-n-iris-11 hover:opacity-80"
             >
               <X className="size-3.5" />
             </button>
