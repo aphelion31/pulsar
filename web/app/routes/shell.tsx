@@ -32,6 +32,7 @@ export default function Shell() {
   useEffect(() => {
     const stop = connectCable({ pubsubToken: me.pubsub_token, accountId, userId: me.id }, (e) => {
       if (e.event === "presence.update") setOnline(true);
+      window.dispatchEvent(new CustomEvent("pulsar:cable-event", { detail: e }));
       listeners.current.forEach((fn) => fn(e));
     });
     return stop;

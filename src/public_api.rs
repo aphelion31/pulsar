@@ -73,8 +73,9 @@ async fn csat_json(st: &AppState, m: &Msg, c: &Conv) -> Result<Value, ApiError> 
     .fetch_optional(&st.db)
     .await?;
     let (config, inbox_name, locale) = row.ok_or_else(ApiError::not_found)?;
+    // #17079: public and unauthenticated, expose only what the customer submitted.
     let response: Option<Value> = sqlx::query_scalar(
-        "SELECT row_to_json(r)::jsonb FROM (SELECT id, rating, feedback_message, contact_id, assigned_agent_id, conversation_id, message_id, account_id FROM csat_survey_responses WHERE message_id = $1) r",
+        "SELECT row_to_json(r)::jsonb FROM (SELECT rating, feedback_message FROM csat_survey_responses WHERE message_id = $1) r",
     )
     .bind(m.id as i32)
     .fetch_optional(&st.db)

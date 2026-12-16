@@ -755,8 +755,24 @@ fn strip_html(raw: &str) -> String {
 }
 
 /// Safe contact update: name/phone/custom_attributes merge; email only if not taken by another contact.
-/// ponytail: identifier is never set from the client (would allow binding to another visitor's contact).
+/// #16780: Visitor input cannot overwrite verified attributes.
 async fn apply_contact(db: &PgPool, w: &Wd, cid: i64, src: &Value) -> ApiResult<()> {
+    let existing: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "SELECT name, email, phone_number, verified_attributes
+           FROM contacts WHERE id = $1::bigint AND account_id = $2::bigint",
+    )
+    .bind(cid)
+    .bind(w.account_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or((None, None, None, None));
+    let marks = existing.3.unwrap_or_else(|| json!({}));
+
     let clean = |k: &str| {
         src[k]
             .as_str()
@@ -764,9 +780,26 @@ async fn apply_contact(db: &PgPool, w: &Wd, cid: i64, src: &Value) -> ApiResult<
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let name = clean("name");
-    let phone = clean("phone_number");
-    let mut email = clean("email").map(|e| e.to_lowercase());
+    let name = if crate::contact_identity::attribute_verified(&marks, "name", existing.0.as_deref()) {
+        None
+    } else {
+        clean("name")
+    };
+    let phone = if crate::contact_identity::attribute_verified(
+        &marks,
+        "phone_number",
+        existing.2.as_deref(),
+    ) {
+        None
+    } else {
+        clean("phone_number")
+    };
+    let mut email =
+        if crate::contact_identity::attribute_verified(&marks, "email", existing.1.as_deref()) {
+            None
+        } else {
+            clean("email").map(|e| e.to_lowercase())
+        };
     if let Some(e) = &email {
         let taken: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM contacts WHERE account_id = $1::bigint AND lower(email) = $2 AND id <> $3::bigint",
@@ -875,6 +908,7 @@ async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
             OR (i.channel_type = 'Channel::WebWidget' AND p.channel_web_widget_id = i.channel_id))
             AND p.account_id = i.account_id
          WHERE i.id = $1::bigint AND NOT COALESCE(p.archived, false)
+           AND COALESCE(p.config->>'visibility', 'public') <> 'private_with_password'
          LIMIT 1",
     )
     .bind(w.inbox_id)
@@ -1358,14 +1392,39 @@ async fn apply_contact_with_identity(
     }
     apply_contact(&st.db, w, s.c.contact_id, b).await?;
     if let Some(id) = identifier {
-        // Identifier is unique per account. Only set it when no other contact already owns it.
-        sqlx::query("UPDATE contacts SET identifier = $2 WHERE id = $1::bigint AND account_id = $3::bigint
-            AND NOT EXISTS (SELECT 1 FROM contacts o WHERE o.account_id = $3::bigint AND o.identifier = $2 AND o.id <> $1::bigint)")
-            .bind(s.c.contact_id)
-            .bind(id)
-            .bind(w.account_id)
-            .execute(&st.db)
-            .await?;
+        let cur: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Value>,
+        ) = sqlx::query_as(
+            "SELECT identifier, name, email, phone_number, verified_attributes
+               FROM contacts WHERE id = $1::bigint AND account_id = $2::bigint",
+        )
+        .bind(s.c.contact_id)
+        .bind(w.account_id)
+        .fetch_optional(&st.db)
+        .await?
+        .unwrap_or((None, None, None, None, None));
+        let marks = cur.4.unwrap_or_else(|| json!({}));
+        let any_verified = crate::contact_identity::any_attribute_verified(
+            &marks,
+            cur.0.as_deref(),
+            cur.1.as_deref(),
+            cur.2.as_deref(),
+            cur.3.as_deref(),
+        );
+        if !any_verified {
+            // Identifier is unique per account. Only set it when no other contact already owns it.
+            sqlx::query("UPDATE contacts SET identifier = $2 WHERE id = $1::bigint AND account_id = $3::bigint
+                AND NOT EXISTS (SELECT 1 FROM contacts o WHERE o.account_id = $3::bigint AND o.identifier = $2 AND o.id <> $1::bigint)")
+                .bind(s.c.contact_id)
+                .bind(id)
+                .bind(w.account_id)
+                .execute(&st.db)
+                .await?;
+        }
     }
     contact_response(st, w, &s.c.source_id, s.c.ci_id, s.iat, s.c.contact_id).await
 }

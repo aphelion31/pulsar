@@ -897,12 +897,25 @@ pub(crate) async fn attachments_json_batch(
     });
     for (id, ft, ext, account_id, msg_id, created, blob_id, filename, ct, size) in rows {
         let data_url = blob_url(blob_id, &filename);
-        let is_image = ct.as_deref().is_some_and(|c| c.starts_with("image/"));
+        // #17093: skip TIFF (plus BMP/ICO/PSD) decoding/variants; return empty thumb_url while keeping data_url downloadable.
+        let non_variable_image = matches!(
+            ct.as_deref().map(|c| c.to_ascii_lowercase()).as_deref(),
+            Some(
+                "image/bmp"
+                    | "image/vnd.microsoft.icon"
+                    | "image/x-icon"
+                    | "image/vnd.adobe.photoshop"
+                    | "image/tiff"
+                    | "image/x-tiff"
+            )
+        );
+        let has_thumb =
+            ct.as_deref().is_some_and(|c| c.starts_with("image/")) && !non_variable_image;
         out.entry(msg_id).or_insert_with(Vec::new).push(json!({
             "id": id, "message_id": msg_id, "account_id": account_id,
             "file_type": file_type_name(ft), "extension": ext,
             "data_url": data_url,
-            "thumb_url": if is_image { data_url.clone() } else { String::new() },
+            "thumb_url": if has_thumb { data_url.clone() } else { String::new() },
             "file_size": size, "width": null, "height": null,
             "created_at": created.and_utc().timestamp(),
         }));

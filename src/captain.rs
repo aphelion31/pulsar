@@ -4479,22 +4479,324 @@ async fn task_summarize(
     .await
 }
 
+const CANNED_INDEX_MAX_CHARS: usize = 50_000;
+
+fn strip_markdown_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```json") {
+        rest.trim_end_matches("```").trim()
+    } else if let Some(rest) = trimmed.strip_prefix("```") {
+        rest.trim_end_matches("```").trim()
+    } else {
+        trimmed
+    }
+}
+
+/// Parses structured JSON `{ reply_needed, reply, note_for_agent }` from the agent-draft prompt (#16801).
+fn parse_agent_reply_response(raw: &str) -> (String, Option<String>, Option<String>) {
+    let cleaned = strip_markdown_json_fence(raw);
+    if let Ok(val) = serde_json::from_str::<Value>(cleaned)
+        && val.is_object()
+    {
+        let reply_needed = val
+            .get("reply_needed")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let reply = val
+            .get("reply")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let note = val
+            .get("note_for_agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if !reply_needed {
+            return (
+                String::new(),
+                Some(note.unwrap_or_else(|| "No reply needed right now.".into())),
+                None,
+            );
+        }
+        return (reply, None, note);
+    }
+    (raw.trim().to_string(), None, None)
+}
+
+fn format_canned_response_index(rows: &[(String, String)], max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx_no, (code, content)) in rows.iter().enumerate() {
+        let snippet: String = content.replace('\n', " ").chars().take(240).collect();
+        let line = format!("/{code}: {snippet}\n");
+        if out.len() + line.len() > max_chars {
+            tracing::info!(
+                "[CAPTAIN][AgentReplyDraft] Truncated canned response index after {idx_no} entries (limit {max_chars} chars)"
+            );
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
+async fn run_agent_reply_suggestion(
+    db: &PgPool,
+    account_id: i64,
+    user_id: i64,
+    display_id: i64,
+) -> Result<Value, ApiError> {
+    let conv_row: Option<(i64, Option<String>, String)> = sqlx::query_as(
+        "SELECT c.id::bigint, i.channel_type, COALESCE(a.name, 'Support')
+           FROM conversations c
+           JOIN accounts a ON a.id = c.account_id
+           LEFT JOIN inboxes i ON i.id = c.inbox_id
+          WHERE c.account_id = $1 AND c.display_id = $2",
+    )
+    .bind(account_id)
+    .bind(display_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((conv_id, channel_type, business_name)) = conv_row else {
+        return Err(ApiError::not_found());
+    };
+
+    let msg_rows = sqlx::query(
+        "SELECT message_type, sender_type, content, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS ts
+           FROM messages
+          WHERE conversation_id = $1 AND account_id = $2 AND content IS NOT NULL AND NOT COALESCE(private, false)
+          ORDER BY created_at DESC LIMIT 20",
+    )
+    .bind(conv_id)
+    .bind(account_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut latest_sender = "User";
+    let mut customer_last_wrote = "unknown";
+    let mut latest_customer_query = String::new();
+    let mut transcript_lines = Vec::with_capacity(msg_rows.len());
+    for (i, r) in msg_rows.iter().enumerate() {
+        let mt: i32 = r.try_get("message_type").unwrap_or(0);
+        let sender_type: Option<String> = r.try_get("sender_type").ok().flatten();
+        let ts: String = r.try_get("ts").unwrap_or_default();
+        let c: String = r.try_get("content").unwrap_or_default();
+        let who = if mt == 0 {
+            "User"
+        } else if sender_type.as_deref() == Some("AgentBot") {
+            "Bot"
+        } else {
+            "Support Agent"
+        };
+        if i == 0 {
+            latest_sender = who;
+        }
+        if mt == 0 && customer_last_wrote == "unknown" {
+            customer_last_wrote = Box::leak(ts.clone().into_boxed_str());
+            latest_customer_query = c.clone();
+        }
+        transcript_lines.push(format!("[{ts}] {who}: {c}"));
+    }
+    transcript_lines.reverse();
+
+    let (agent_name, agent_sig): (String, Option<String>) = sqlx::query_as(
+        "SELECT COALESCE(NULLIF(display_name, ''), name), NULLIF(message_signature, '') FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or_else(|| ("Agent".to_string(), None));
+
+    let canned_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT short_code, content FROM canned_responses
+          WHERE account_id = $1 AND (visibility = 0 OR (visibility = 1 AND created_by_id = $2))
+          ORDER BY updated_at DESC LIMIT 200",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    let canned_block = format_canned_response_index(&canned_rows, CANNED_INDEX_MAX_CHARS);
+
+    let keyword: Option<String> = latest_customer_query
+        .split_whitespace()
+        .find(|w| w.len() >= 4)
+        .map(|w| format!("%{}%", w.trim_matches(|c: char| !c.is_alphanumeric())));
+    let past_rows: Vec<(String,)> = if let Some(ref kw) = keyword {
+        sqlx::query_as(
+            "SELECT left(content, 400) FROM messages
+              WHERE account_id = $1 AND conversation_id <> $2 AND message_type = 1
+                AND sender_type = 'User' AND NOT COALESCE(private, false)
+                AND content ILIKE $3
+              ORDER BY created_at DESC LIMIT 5",
+        )
+        .bind(account_id)
+        .bind(conv_id)
+        .bind(kw)
+        .fetch_all(db)
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let formatting_rule = load_conversation_formatting_rule(db, account_id, Some(display_id), false)
+        .await
+        .unwrap_or("");
+    let channel_note = if channel_type.as_deref() == Some("Channel::Email") {
+        let signoff = match agent_sig {
+            Some(sig) => format!("End with agent signature:\n{sig}"),
+            None => format!("Sign off with the agent's name: {agent_name}"),
+        };
+        format!("This is an EMAIL conversation. Write the email body only (never write a subject line). {signoff}")
+    } else {
+        "This is a CHAT conversation. Write a short, conversational reply.".to_string()
+    };
+
+    let sys = format!(
+        "You are drafting the next reply for a support agent at {business_name}. {channel_note}\n\
+         Decide what the conversation needs now:\n\
+         - If latest is from customer or bot after customer: draft a clean customer-ready reply.\n\
+         - If latest is from Support Agent and customer has not waited long, or latest is an automated notification needing no answer: set reply_needed to false.\n\
+         {formatting_rule}\n\
+         Return ONLY valid JSON with keys: reply_needed (boolean), reply (string), note_for_agent (string)."
+    );
+
+    let mut user_prompt = format!(
+        "Current time: {}\nLatest message from: {latest_sender}\nCustomer last wrote: {customer_last_wrote}\n\n<conversation>\n{}\n</conversation>",
+        chrono::Utc::now().format("%Y-%m-%d %H:%M UTC"),
+        transcript_lines.join("\n")
+    );
+    if !canned_block.is_empty() {
+        user_prompt.push_str(&format!("\n\n<saved_replies>\n{canned_block}</saved_replies>"));
+    }
+    if !past_rows.is_empty() {
+        let excerpts: Vec<String> = past_rows.into_iter().map(|(c,)| format!("- {c}")).collect();
+        user_prompt.push_str(&format!("\n\n<past_replies>\n{}\n</past_replies>", excerpts.join("\n")));
+    }
+
+    let model = resolve_llm_model_for_feature(db, account_id, "reply_suggestion").await;
+    let cfg = resolve_llm_config(db, model.as_deref()).await?;
+    let (raw, _) = call_llm_chat(
+        &cfg,
+        vec![
+            json!({ "role": "system", "content": sys }),
+            json!({ "role": "user", "content": user_prompt }),
+        ],
+        0.3,
+    )
+    .await?;
+
+    let (message, no_reply_reason, note_for_agent) = parse_agent_reply_response(&raw);
+    let mut out = json!({ "message": message });
+    if let Some(reason) = no_reply_reason {
+        out["no_reply_reason"] = json!(reason);
+    }
+    if let Some(note) = note_for_agent {
+        out["note_for_agent"] = json!(note);
+    }
+    Ok(out)
+}
+
 async fn task_reply_suggestion(
     State(st): State<AppState>,
     user: CurrentUser,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> Result<Response, ApiError> {
     let display_id = i64_param(&body, "conversation_display_id")
         .or_else(|| i64_param(&body, "conversation_id"))
         .ok_or_else(|| ApiError::bad("conversation_display_id is required"))?;
+
+    require_account(&st.db, &user, account_id).await?;
+    let agent_draft = account_feature_enabled(&st.db, account_id, "captain_agent_reply_draft")
+        .await
+        .unwrap_or(false);
+    let is_async = body
+        .get("async")
+        .and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.as_str().map(|s| s == "true" || s == "1"))
+        })
+        .unwrap_or(false);
+
+    if is_async && agent_draft {
+        let conv_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversations WHERE account_id = $1 AND display_id = $2)",
+        )
+        .bind(account_id)
+        .bind(display_id)
+        .fetch_one(&st.db)
+        .await?;
+        if !conv_exists {
+            return Err(ApiError::not_found());
+        }
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let db = st.db.clone();
+        let hub = st.hub.clone();
+        let uid = user.id;
+        let req_id_clone = request_id.clone();
+        tokio::spawn(async move {
+            tracing::info!(
+                "[CAPTAIN][ReplySuggestionJob] Started account={account_id} conversation={display_id} request={req_id_clone}"
+            );
+            let result = run_agent_reply_suggestion(&db, account_id, uid, display_id).await;
+            let token: Option<String> =
+                sqlx::query_scalar("SELECT pubsub_token FROM users WHERE id = $1")
+                    .bind(uid)
+                    .fetch_optional(&db)
+                    .await
+                    .ok()
+                    .flatten();
+            if let Some(tok) = token {
+                let payload = match &result {
+                    Ok(v) => {
+                        let mut p = json!({
+                            "account_id": account_id,
+                            "conversation_id": display_id,
+                            "request_id": req_id_clone,
+                            "message": v["message"],
+                        });
+                        if !v["no_reply_reason"].is_null() {
+                            p["no_reply_reason"] = v["no_reply_reason"].clone();
+                        }
+                        if !v["note_for_agent"].is_null() {
+                            p["note_for_agent"] = v["note_for_agent"].clone();
+                        }
+                        p
+                    }
+                    Err(err) => json!({
+                        "account_id": account_id,
+                        "conversation_id": display_id,
+                        "request_id": req_id_clone,
+                        "error": err.1,
+                    }),
+                };
+                hub.broadcast(&[tok], "captain.reply_suggestion.ready", payload);
+            }
+        });
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({ "request_id": request_id })),
+        )
+            .into_response());
+    }
+
+    if agent_draft {
+        let out = run_agent_reply_suggestion(&st.db, account_id, user.id, display_id).await?;
+        return Ok(Json(out).into_response());
+    }
+
     let (_, transcript) = load_conversation_transcript(&st.db, account_id, display_id).await?;
     let mut sys = "Draft a polite, direct support reply to the latest customer message. Return only the suggested reply.".to_string();
     if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, Some(display_id), false).await {
         sys.push('\n');
         sys.push_str(rule);
     }
-    run_task(
+    let resp = run_task(
         &st,
         &user,
         account_id,
@@ -4503,7 +4805,8 @@ async fn task_reply_suggestion(
         transcript,
         None,
     )
-    .await
+    .await?;
+    Ok(resp.into_response())
 }
 
 async fn task_follow_up(
@@ -4759,5 +5062,36 @@ mod tests {
             parse_language_detection(&json!({ "translatable_text": "Bonjour", "language": "fr" }), "Bonjour"),
             (Some("fr".into()), true)
         );
+    }
+
+    #[test]
+    fn agent_reply_draft_parser_and_canned_index() {
+        let draft_json = "```json\n{\"reply_needed\":true,\"reply\":\"Hi! Your refund is processed.\",\"note_for_agent\":\"Verified order #123.\"}\n```";
+        assert_eq!(
+            parse_agent_reply_response(draft_json),
+            (
+                "Hi! Your refund is processed.".into(),
+                None,
+                Some("Verified order #123.".into())
+            )
+        );
+
+        let no_reply_json = "{\"reply_needed\":false,\"reply\":\"ignored\",\"note_for_agent\":\"Agent replied 2 minutes ago.\"}";
+        assert_eq!(
+            parse_agent_reply_response(no_reply_json),
+            (
+                String::new(),
+                Some("Agent replied 2 minutes ago.".into()),
+                None
+            )
+        );
+
+        let rows = vec![
+            ("hello".to_string(), "Hi there!\nHow can I help?".to_string()),
+            ("long".to_string(), "x".repeat(100)),
+        ];
+        let small = format_canned_response_index(&rows, 40);
+        assert!(small.contains("/hello: Hi there! How can I help?"));
+        assert!(!small.contains("/long:"));
     }
 }

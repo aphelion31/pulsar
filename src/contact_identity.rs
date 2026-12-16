@@ -6,14 +6,17 @@ use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use serde_json::{Map, Value};
-use sha2_compat::Sha256;
+use serde_json::{Map, Value, json};
+use sha2_compat::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::common::{ApiError, now};
 
 pub const MAX_KEYS_PER_INBOX: i64 = 2;
 pub const JWT_ALGORITHM: &str = "HS256";
+pub const VERIFIABLE_ATTRIBUTES: &[&str] = &["identifier", "name", "email", "phone_number"];
+pub const VERIFICATION_SOURCES: &[&str] = &["jwt"];
+pub const IDENTITY_LOCK_NAMESPACE: i32 = -2;
 pub const ATTRIBUTE_CLAIMS: &[&str] = &[
     "name",
     "email",
@@ -356,6 +359,428 @@ pub async fn create_signing_key(
     Ok((id, raw_secret))
 }
 
+pub fn verified_value_digest(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+pub fn attribute_verified(marks: &Value, attribute: &str, current_value: Option<&str>) -> bool {
+    let Some(mark) = marks.get(attribute).and_then(Value::as_object) else {
+        return false;
+    };
+    let Some(digest) = mark.get("digest").and_then(Value::as_str) else {
+        return false;
+    };
+    digest == verified_value_digest(current_value.unwrap_or(""))
+}
+
+pub fn any_attribute_verified(
+    marks: &Value,
+    identifier: Option<&str>,
+    name: Option<&str>,
+    email: Option<&str>,
+    phone_number: Option<&str>,
+) -> bool {
+    attribute_verified(marks, "identifier", identifier)
+        || attribute_verified(marks, "name", name)
+        || attribute_verified(marks, "email", email)
+        || attribute_verified(marks, "phone_number", phone_number)
+}
+
+pub fn identity_verified(marks: &Value, identifier: Option<&str>) -> bool {
+    identifier.is_some_and(|s| !s.is_empty()) && attribute_verified(marks, "identifier", identifier)
+}
+
+pub fn drop_stale_marks(
+    marks: &Value,
+    identifier: Option<&str>,
+    name: Option<&str>,
+    email: Option<&str>,
+    phone_number: Option<&str>,
+) -> Value {
+    let Some(obj) = marks.as_object() else {
+        return json!({});
+    };
+    let mut kept = Map::new();
+    for (attr, current) in [
+        ("identifier", identifier),
+        ("name", name),
+        ("email", email),
+        ("phone_number", phone_number),
+    ] {
+        if attribute_verified(marks, attr, current)
+            && let Some(entry) = obj.get(attr)
+        {
+            kept.insert(attr.into(), entry.clone());
+        }
+    }
+    Value::Object(kept)
+}
+
+pub fn merge_verified_marks(
+    existing: &Value,
+    updates: &[(&str, &str)],
+    source: &str,
+) -> Result<Value, ApiError> {
+    if !VERIFICATION_SOURCES.contains(&source) {
+        return Err(ApiError::bad(format!(
+            "Unknown verification source: {source}"
+        )));
+    }
+    let mut out = existing.as_object().cloned().unwrap_or_default();
+    for (attr, val) in updates {
+        if VERIFIABLE_ATTRIBUTES.contains(attr) && !val.trim().is_empty() {
+            out.insert(
+                (*attr).into(),
+                json!({
+                    "source": source,
+                    "digest": verified_value_digest(val),
+                }),
+            );
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+pub async fn clear_verified_sessions_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    contact_id: i64,
+    keep_ci_id: Option<i64>,
+) -> Result<(), ApiError> {
+    sqlx::query(
+        "UPDATE contact_inboxes
+            SET hmac_verified = false, updated_at = now()
+          WHERE contact_id = $1::bigint
+            AND hmac_verified = true
+            AND ($2::bigint IS NULL OR id::bigint <> $2::bigint)",
+    )
+    .bind(contact_id)
+    .bind(keep_ci_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub fn advisory_lock_key(account_id: i64, identifier: &str) -> i32 {
+    let json_key = serde_json::to_string(&(account_id, identifier))
+        .unwrap_or_else(|_| format!("[{account_id},{identifier:?}]"));
+    let hash = Sha256::digest(json_key.as_bytes());
+    i32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
+}
+
+pub fn sanitize_verified_email(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_lowercase();
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty()
+        || domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+pub fn sanitize_verified_phone(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let rest = trimmed.strip_prefix('+')?;
+    if rest.len() < 7 || rest.len() > 15 || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub struct VerifiedIdentifyParams {
+    pub account_id: i64,
+    pub contact_inbox_id: i64,
+    pub source: String,
+    pub identifier: String,
+    pub name: Option<String>,
+    pub email: Option<String>,
+    pub phone_number: Option<String>,
+    pub custom_attributes: Option<Value>,
+}
+
+#[derive(sqlx::FromRow)]
+struct IdentifyContactRow {
+    id: i64,
+    identifier: Option<String>,
+    name: Option<String>,
+    email: Option<String>,
+    phone_number: Option<String>,
+    custom_attributes: Option<Value>,
+    verified_attributes: Option<Value>,
+}
+
+async fn load_contact_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    contact_id: i64,
+) -> Result<IdentifyContactRow, ApiError> {
+    sqlx::query_as::<_, IdentifyContactRow>(
+        "SELECT id::bigint, identifier, name, email, phone_number, custom_attributes, verified_attributes
+           FROM contacts
+          WHERE account_id = $1::bigint AND id = $2::bigint",
+    )
+    .bind(account_id)
+    .bind(contact_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(Into::into)
+}
+
+pub async fn verified_identify(
+    db: &PgPool,
+    params: VerifiedIdentifyParams,
+) -> Result<i64, ApiError> {
+    if !VERIFICATION_SOURCES.contains(&params.source.as_str()) {
+        return Err(ApiError::bad(format!(
+            "Unknown verification source: {}",
+            params.source
+        )));
+    }
+    let identifier = params.identifier.trim().to_string();
+    if identifier.is_empty() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Identifier can't be blank".into(),
+        ));
+    }
+
+    let signed_name = params
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut signed_email = sanitize_verified_email(params.email.as_deref());
+    let mut signed_phone = sanitize_verified_phone(params.phone_number.as_deref());
+
+    let mut tx = db.begin().await?;
+    let lock_key = advisory_lock_key(params.account_id, &identifier);
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(IDENTITY_LOCK_NAMESPACE)
+        .bind(lock_key)
+        .execute(&mut *tx)
+        .await?;
+
+    let session_contact_id: i64 = sqlx::query_scalar(
+        "SELECT contact_id::bigint FROM contact_inboxes WHERE id::bigint = $1",
+    )
+    .bind(params.contact_inbox_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut contact = load_contact_tx(&mut tx, params.account_id, session_contact_id).await?;
+
+    if let Some(existing_id) = contact.identifier.as_deref().filter(|s| !s.is_empty())
+        && existing_id != identifier
+    {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("Contact {} has another identifier", contact.id),
+        ));
+    }
+
+    // Join existing identifier holder if another contact owns it.
+    let holder: Option<IdentifyContactRow> = sqlx::query_as::<_, IdentifyContactRow>(
+        "SELECT id::bigint, identifier, name, email, phone_number, custom_attributes, verified_attributes
+           FROM contacts
+          WHERE account_id = $1::bigint AND identifier = $2
+          LIMIT 1",
+    )
+    .bind(params.account_id)
+    .bind(&identifier)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let identity_was_verified = holder.as_ref().is_some_and(|h| {
+        identity_verified(
+            h.verified_attributes.as_ref().unwrap_or(&Value::Null),
+            h.identifier.as_deref(),
+        )
+    });
+    if let Some(h) = holder
+        && h.id != contact.id
+    {
+        crate::contacts::merge_contacts_in_tx(&mut tx, params.account_id, h.id, contact.id).await?;
+        contact = load_contact_tx(&mut tx, params.account_id, h.id).await?;
+    }
+
+    // Resolve email clash first so phone resolution sees the email-merged contact.
+    let compare_email = signed_email.clone();
+    if let Some(ref em) = signed_email {
+        let other: Option<IdentifyContactRow> = sqlx::query_as::<_, IdentifyContactRow>(
+            "SELECT id::bigint, identifier, name, email, phone_number, custom_attributes, verified_attributes
+               FROM contacts
+              WHERE account_id = $1::bigint AND lower(email) = $2 AND id::bigint <> $3
+              LIMIT 1",
+        )
+        .bind(params.account_id)
+        .bind(em)
+        .bind(contact.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(o) = other {
+            let o_marks = o.verified_attributes.as_ref().unwrap_or(&Value::Null);
+            if attribute_verified(o_marks, "email", o.email.as_deref()) {
+                if identity_verified(o_marks, o.identifier.as_deref()) {
+                    signed_email = None;
+                } else {
+                    let base = if contact.identifier.as_deref() == Some(identifier.as_str()) {
+                        contact.id
+                    } else {
+                        o.id
+                    };
+                    let mergee = if base == contact.id { o.id } else { contact.id };
+                    crate::contacts::merge_contacts_in_tx(&mut tx, params.account_id, base, mergee)
+                        .await?;
+                    contact = load_contact_tx(&mut tx, params.account_id, base).await?;
+                }
+            } else if o.identifier.as_deref().is_some_and(|s| !s.is_empty()) {
+                sqlx::query(
+                    "UPDATE contacts SET email = NULL, updated_at = now() WHERE id::bigint = $1",
+                )
+                .bind(o.id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let base = if contact.identifier.as_deref() == Some(identifier.as_str()) {
+                    contact.id
+                } else {
+                    o.id
+                };
+                let mergee = if base == contact.id { o.id } else { contact.id };
+                crate::contacts::merge_contacts_in_tx(&mut tx, params.account_id, base, mergee)
+                    .await?;
+                contact = load_contact_tx(&mut tx, params.account_id, base).await?;
+            }
+        }
+    }
+
+    if let Some(ref ph) = signed_phone {
+        let other: Option<IdentifyContactRow> = sqlx::query_as::<_, IdentifyContactRow>(
+            "SELECT id::bigint, identifier, name, email, phone_number, custom_attributes, verified_attributes
+               FROM contacts
+              WHERE account_id = $1::bigint AND phone_number = $2 AND id::bigint <> $3
+              LIMIT 1",
+        )
+        .bind(params.account_id)
+        .bind(ph)
+        .bind(contact.id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(o) = other {
+            let o_marks = o.verified_attributes.as_ref().unwrap_or(&Value::Null);
+            if attribute_verified(o_marks, "phone_number", o.phone_number.as_deref()) {
+                if identity_verified(o_marks, o.identifier.as_deref()) {
+                    signed_phone = None;
+                } else {
+                    let base = if contact.identifier.as_deref() == Some(identifier.as_str()) {
+                        contact.id
+                    } else {
+                        o.id
+                    };
+                    let mergee = if base == contact.id { o.id } else { contact.id };
+                    crate::contacts::merge_contacts_in_tx(&mut tx, params.account_id, base, mergee)
+                        .await?;
+                    contact = load_contact_tx(&mut tx, params.account_id, base).await?;
+                }
+            } else if o.identifier.as_deref().is_some_and(|s| !s.is_empty()) {
+                sqlx::query(
+                    "UPDATE contacts SET phone_number = NULL, updated_at = now() WHERE id::bigint = $1",
+                )
+                .bind(o.id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                let own_email = compare_email.as_deref().or(contact.email.as_deref());
+                let holds_other_email = o
+                    .email
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|oe| {
+                        own_email
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|me| !oe.eq_ignore_ascii_case(me))
+                    });
+                if holds_other_email {
+                    signed_phone = None;
+                } else {
+                    let base = if contact.identifier.as_deref() == Some(identifier.as_str()) {
+                        contact.id
+                    } else {
+                        o.id
+                    };
+                    let mergee = if base == contact.id { o.id } else { contact.id };
+                    crate::contacts::merge_contacts_in_tx(&mut tx, params.account_id, base, mergee)
+                        .await?;
+                    contact = load_contact_tx(&mut tx, params.account_id, base).await?;
+                }
+            }
+        }
+    }
+
+    let final_name = signed_name.clone().or(contact.name);
+    let final_email = signed_email.clone().or(contact.email);
+    let final_phone = signed_phone.clone().or(contact.phone_number);
+
+    let mut updates: Vec<(&str, &str)> = vec![("identifier", identifier.as_str())];
+    if let Some(ref n) = signed_name {
+        updates.push(("name", n.as_str()));
+    }
+    if let Some(ref e) = signed_email {
+        updates.push(("email", e.as_str()));
+    }
+    if let Some(ref p) = signed_phone {
+        updates.push(("phone_number", p.as_str()));
+    }
+    let existing_marks = contact
+        .verified_attributes
+        .unwrap_or_else(|| json!({}));
+    let new_marks = merge_verified_marks(&existing_marks, &updates, &params.source)?;
+
+    let mut merged_custom = contact.custom_attributes.unwrap_or_else(|| json!({}));
+    if let Some(ref ca) = params.custom_attributes
+        && ca.is_object()
+    {
+        crate::contacts::json_merge(&mut merged_custom, ca);
+    }
+
+    sqlx::query(
+        "UPDATE contacts
+            SET identifier = $1,
+                name = $2,
+                email = $3,
+                phone_number = $4,
+                custom_attributes = $5,
+                verified_attributes = $6,
+                updated_at = now()
+          WHERE account_id = $7::bigint AND id = $8::bigint",
+    )
+    .bind(&identifier)
+    .bind(final_name)
+    .bind(final_email)
+    .bind(final_phone)
+    .bind(&merged_custom)
+    .bind(&new_marks)
+    .bind(params.account_id)
+    .bind(contact.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if !identity_was_verified {
+        clear_verified_sessions_tx(&mut tx, contact.id, Some(params.contact_inbox_id)).await?;
+    }
+    sqlx::query("UPDATE contact_inboxes SET hmac_verified = true, updated_at = now() WHERE id::bigint = $1")
+        .bind(params.contact_inbox_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(contact.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +996,47 @@ mod tests {
             signing_secrets: &secrets,
         };
         assert!(verify_at(&hmac_only, ALL_STRATEGIES, 1_700_000_000).is_verified());
+    }
+
+    #[test]
+    fn verifiable_attributes_and_advisory_lock_rules() {
+        let empty = serde_json::json!({});
+        let updates = vec![("identifier", "user-42"), ("email", "alice@example.com")];
+        let marks = merge_verified_marks(&empty, &updates, "jwt").unwrap();
+
+        assert!(identity_verified(&marks, Some("user-42")));
+        assert!(attribute_verified(&marks, "email", Some("alice@example.com")));
+        assert!(!attribute_verified(&marks, "email", Some("bob@example.com")));
+        assert!(!attribute_verified(&marks, "name", Some("Alice")));
+        assert!(any_attribute_verified(
+            &marks,
+            Some("user-42"),
+            Some("Alice"),
+            Some("alice@example.com"),
+            None,
+        ));
+
+        // Stale email mark drops when email changed, while valid identifier mark survives.
+        let cleaned = drop_stale_marks(&marks, Some("user-42"), None, Some("other@example.com"), None);
+        assert!(identity_verified(&cleaned, Some("user-42")));
+        assert!(!attribute_verified(&cleaned, "email", Some("alice@example.com")));
+
+        // Deterministic advisory lock key matches Chatwoot [account_id, identifier].to_json hashing.
+        let k1 = advisory_lock_key(1, "user-42");
+        let k2 = advisory_lock_key(1, "user-42");
+        let k3 = advisory_lock_key(2, "user-42");
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+
+        assert_eq!(
+            sanitize_verified_email(Some("  Alice@Example.COM ")).as_deref(),
+            Some("alice@example.com")
+        );
+        assert_eq!(sanitize_verified_email(Some("not-an-email")), None);
+        assert_eq!(
+            sanitize_verified_phone(Some("+14155552671")).as_deref(),
+            Some("+14155552671")
+        );
+        assert_eq!(sanitize_verified_phone(Some("4155552671")), None);
     }
 }

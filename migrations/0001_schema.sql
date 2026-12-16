@@ -1611,7 +1611,8 @@ CREATE TABLE "portals" (
   "config" jsonb DEFAULT '{"allowed_locales":["en"]}',
   "archived" boolean DEFAULT false,
   "channel_web_widget_id" bigint,
-  "ssl_settings" jsonb DEFAULT '{}' NOT NULL
+  "ssl_settings" jsonb DEFAULT '{}' NOT NULL,
+  "password_digest" varchar
 );
 CREATE INDEX "index_portals_on_channel_web_widget_id" ON "portals" ("channel_web_widget_id");
 CREATE UNIQUE INDEX "index_portals_on_custom_domain" ON "portals" ("custom_domain");

@@ -333,17 +333,23 @@ fn parse_inbox_ids(raw: Option<String>) -> Vec<i64> {
 // ---------- inboxes ----------
 
 async fn validate_portal_id(db: &PgPool, account_id: i64, portal_id: i64) -> Result<(), ApiError> {
-    let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM portals WHERE id = $1::bigint AND account_id = $2::bigint)",
+    let portal_vis: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT config->>'visibility' FROM portals WHERE id = $1::bigint AND account_id = $2::bigint",
     )
     .bind(portal_id)
     .bind(account_id)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
-    if !ok {
+    let Some(vis) = portal_vis else {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Portal is invalid".into(),
+        ));
+    };
+    if vis.as_deref() == Some("private_with_password") {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Portal cannot be password protected".into(),
         ));
     }
     Ok(())
