@@ -466,7 +466,11 @@ async fn slack_webhook(
     let signing_secret = config(&st.db, "SLACK_SIGNING_SECRET", "")
         .await
         .unwrap_or_default();
-    if !signing_secret.is_empty() && !verify_slack_sig(&signing_secret, &headers, &body) {
+    if signing_secret.is_empty() {
+        tracing::warn!("[SLACK] Rejected Slack webhook: SLACK_SIGNING_SECRET is not configured");
+        return Err(ApiError::unauthorized());
+    }
+    if !verify_slack_sig(&signing_secret, &headers, &body) {
         return Err(ApiError::unauthorized());
     }
     let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

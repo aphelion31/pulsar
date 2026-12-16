@@ -679,6 +679,12 @@ async fn main() -> anyhow::Result<()> {
         .execute(&db)
         .await
         .map_err(|e| anyhow::anyhow!("applying article version history schema delta: {e}"))?;
+    sqlx::raw_sql(include_str!(
+        "../migrations/0013_portal_password_protection.sql"
+    ))
+    .execute(&db)
+    .await
+    .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
