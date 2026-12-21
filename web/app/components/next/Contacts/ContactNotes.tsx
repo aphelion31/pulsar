@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import Button from "~/components/next/Button";
 import TextArea from "~/components/next/TextArea";
 import Spinner from "~/components/next/Spinner";
@@ -28,6 +28,11 @@ type Props = {
   currentUserId?: number;
 };
 
+type NotesPage = {
+  payload: NoteItem[];
+  meta: { page: number; total_pages: number };
+};
+
 export default function ContactNotes({
   accountId,
   contactId,
@@ -39,14 +44,23 @@ export default function ContactNotes({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
+  const loadingPage = useRef(false);
+  const loadMoreTarget = useRef<HTMLDivElement>(null);
 
   const base = `${acct(accountId)}/contacts/${contactId}/notes`;
 
   const fetchNotes = useCallback(async () => {
     setIsLoading(true);
+    setLoadMoreFailed(false);
     try {
-      const res = await api<NoteItem[] | { payload: NoteItem[] }>(base);
-      setNotes(Array.isArray(res) ? res : res.payload ?? []);
+      const res = await api<NotesPage>(`${base}?page=1`);
+      setNotes(res.payload);
+      setPage(res.meta.page);
+      setTotalPages(res.meta.total_pages);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load notes");
     } finally {
@@ -58,9 +72,41 @@ export default function ContactNotes({
     fetchNotes();
   }, [fetchNotes]);
 
+  const busy = isLoading || isSubmitting || deletingId !== null;
+  const loadMore = useCallback(async () => {
+    if (busy || loadingPage.current || page >= totalPages) return;
+    loadingPage.current = true;
+    setIsLoadingMore(true);
+    setLoadMoreFailed(false);
+    try {
+      const res = await api<NotesPage>(`${base}?page=${page + 1}`);
+      setNotes((prev) => {
+        const seen = new Set(prev.map(({ id }) => id));
+        return [...prev, ...res.payload.filter(({ id }) => !seen.has(id))];
+      });
+      setPage(res.meta.page);
+      setTotalPages(res.meta.total_pages);
+    } catch {
+      setLoadMoreFailed(true);
+    } finally {
+      loadingPage.current = false;
+      setIsLoadingMore(false);
+    }
+  }, [base, busy, page, totalPages]);
+
+  useEffect(() => {
+    const target = loadMoreTarget.current;
+    if (!target || busy || loadMoreFailed || isLoadingMore) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) void loadMore();
+    }, { rootMargin: "100px 0px" });
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [busy, loadMoreFailed, isLoadingMore, loadMore]);
+
   const handleAddNote = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!content.trim()) return;
+    if (!content.trim() || busy || loadingPage.current) return;
 
     setIsSubmitting(true);
     setError("");
@@ -79,10 +125,13 @@ export default function ContactNotes({
   };
 
   const handleDeleteNote = async (noteId: number) => {
+    if (busy || loadingPage.current) return;
     setDeletingId(noteId);
     try {
       await api(`${base}/${noteId}`, { method: "DELETE" });
       setNotes((prev) => prev.filter((n) => n.id !== noteId));
+      // Deleting shifts later offsets. Restart before loading another page.
+      await fetchNotes();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : "Failed to delete note");
     } finally {
@@ -108,7 +157,7 @@ export default function ContactNotes({
             variant="solid"
             label={t("CONTACTS_LAYOUT.SIDEBAR.NOTES.SAVE")}
             isLoading={isSubmitting}
-            disabled={isSubmitting || !content.trim()}
+            disabled={busy || isLoadingMore || !content.trim()}
           />
         </div>
       </form>
@@ -160,7 +209,7 @@ export default function ContactNotes({
                     size="xs"
                     className="p-1 hover:text-n-ruby-11"
                     isLoading={deletingId === note.id}
-                    disabled={deletingId === note.id}
+                    disabled={busy || isLoadingMore}
                     onClick={() => handleDeleteNote(note.id)}
                     aria-label="Delete note"
                   />
@@ -171,6 +220,16 @@ export default function ContactNotes({
               </div>
             );
           })}
+          {isLoadingMore ? (
+            <div className="flex justify-center py-4" role="status" aria-label="Loading more notes">
+              <Spinner size={20} />
+            </div>
+          ) : page < totalPages ? (
+            <div ref={loadMoreFailed ? undefined : loadMoreTarget} className="flex justify-center">
+              <Button type="button" size="sm" color="slate" variant="faded"
+                label={t("CONTACTS_LAYOUT.LOAD_MORE")} disabled={busy} onClick={loadMore} />
+            </div>
+          ) : null}
         </div>
       )}
     </div>

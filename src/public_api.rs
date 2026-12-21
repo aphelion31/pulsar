@@ -222,7 +222,7 @@ async fn message_update(
 ) -> Result<Response, ApiError> {
     let mid = i32::try_from(mid).map_err(|_| ApiError::not_found())?;
     let c = scoped_conv(&st, &ident, &source, id).await?;
-    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
+    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3 AND {}", crate::conversations::AWAITING_CONTACT_INPUT_SQL))
         .bind(mid as i32).bind(c.id as i32).bind(c.account_id as i32).fetch_one(&st.db).await?;
     let window = crate::inboxes::csat_response_window_days(&st.db, c.inbox_id).await;
     if crate::inboxes::csat_survey_expired(
@@ -243,6 +243,14 @@ async fn message_update(
     Ok(Json(public_message(&st, &c, &updated).await).into_response())
 }
 
+// Legacy API sessions keep their inbox scope. JWT proof grants the contact's account history.
+const PUBLIC_CONVERSATION_SCOPE: &str = "c.account_id = $1 AND EXISTS (
+    SELECT 1 FROM contact_inboxes ci JOIN contacts ct ON ct.id = ci.contact_id AND ct.account_id = c.account_id
+     WHERE ci.inbox_id = $2 AND ci.source_id = $3 AND (
+         (c.inbox_id = ci.inbox_id AND c.contact_inbox_id = ci.id) OR
+         (c.contact_id = ct.id AND pulsar_session_verified(ci.verified_identifier, false, ct.identifier, ct.verified_attributes))
+     ))";
+
 async fn scoped_conv(
     st: &AppState,
     ident: &str,
@@ -251,9 +259,8 @@ async fn scoped_conv(
 ) -> Result<Conv, ApiError> {
     let display_id = i32::try_from(display_id).map_err(|_| ApiError::not_found())?;
     let (inbox_id, account_id, _, _) = inbox(st, ident).await?;
-    let (ci, _) = contact(st, inbox_id, source).await?;
-    Ok(sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE c.inbox_id = $1 AND c.account_id = $2 AND c.contact_inbox_id = $3 AND c.display_id = $4"))
-        .bind(inbox_id as i32).bind(account_id as i32).bind(ci).bind(display_id as i32).fetch_one(&st.db).await?)
+    Ok(sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE {PUBLIC_CONVERSATION_SCOPE} AND c.display_id = $4"))
+        .bind(account_id as i32).bind(inbox_id).bind(source).bind(display_id).fetch_one(&st.db).await?)
 }
 
 fn shape_public_message(v: &Value) -> Value {
@@ -291,9 +298,9 @@ async fn conv_index(
     Path((ident, source)): Path<(String, String)>,
 ) -> ApiResult {
     let (inbox_id, account_id, _, _) = inbox(&st, &ident).await?;
-    let (ci, _) = contact(&st, inbox_id, &source).await?;
-    let rows: Vec<Conv> = sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE c.inbox_id = $1 AND c.account_id = $2 AND c.contact_inbox_id = $3 ORDER BY c.id DESC"))
-        .bind(inbox_id as i32).bind(account_id as i32).bind(ci).fetch_all(&st.db).await?;
+    contact(&st, inbox_id, &source).await?;
+    let rows: Vec<Conv> = sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE {PUBLIC_CONVERSATION_SCOPE} ORDER BY c.id DESC"))
+        .bind(account_id as i32).bind(inbox_id).bind(source).fetch_all(&st.db).await?;
     let mut out = Vec::new();
     for c in &rows {
         out.push(public_conv(&st, c).await?);
@@ -395,8 +402,8 @@ fn verify_hmac(
         return Err(fail());
     }
     let bytes = hex::decode(hash.unwrap_or_default()).map_err(|_| fail())?;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(token.unwrap_or_default().as_bytes()).map_err(|_| fail())?;
+    let key = token.filter(|s| !s.is_empty()).ok_or_else(fail)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| fail())?;
     mac.update(id.as_bytes());
     mac.verify_slice(&bytes).map_err(|_| fail())?;
     Ok(true)

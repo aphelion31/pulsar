@@ -590,10 +590,22 @@ fn presence(c: &Cs) -> Value {
     })
 }
 
+// Keep legacy widget scope. JWT sharing requires both sessions to prove the same identity.
+const WIDGET_CONVERSATION_SCOPE: &str = "c.account_id = $1 AND c.inbox_id = $2 AND (
+    c.contact_inbox_id = $3 OR EXISTS (
+        SELECT 1 FROM contact_inboxes requester
+        JOIN contacts ct ON ct.id = requester.contact_id AND ct.account_id = c.account_id
+        JOIN contact_inboxes peer ON peer.contact_id = ct.id AND peer.inbox_id = requester.inbox_id
+        WHERE requester.id = $3 AND requester.inbox_id = c.inbox_id
+          AND peer.id = c.contact_inbox_id AND c.contact_id = ct.id
+          AND pulsar_session_verified(requester.verified_identifier, false, ct.identifier, ct.verified_attributes)
+          AND peer.verified_identifier = requester.verified_identifier
+    ))";
+
 async fn latest_conv(db: &PgPool, w: &Wd, ci_id: i64) -> ApiResult<Option<Conv>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c
-         WHERE c.account_id = $1 AND c.inbox_id = $2 AND c.contact_inbox_id = $3
+         WHERE {WIDGET_CONVERSATION_SCOPE}
          ORDER BY c.id DESC LIMIT 1"
     ))
     .bind(w.account_id as i32)
@@ -1159,7 +1171,7 @@ async fn msg_create(
         .await?;
     let existing: Option<Conv> = sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c
-         WHERE c.account_id = $1 AND c.inbox_id = $2 AND c.contact_inbox_id = $3
+         WHERE {WIDGET_CONVERSATION_SCOPE}
          ORDER BY c.id DESC LIMIT 1"
     ))
     .bind(w.account_id as i32)
@@ -1246,13 +1258,14 @@ async fn msg_update(
     // scoped to ALL of this visitor's conversations in this inbox, never to ids from elsewhere
     let m: Msg = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages m
-         WHERE m.id::bigint = $1 AND m.conversation_id IN (
-           SELECT id FROM conversations WHERE contact_inbox_id = $2::bigint AND inbox_id = $3::bigint AND account_id = $4::bigint)"
+         WHERE m.id::bigint = $4 AND m.account_id = $1 AND m.conversation_id IN (
+           SELECT c.id FROM conversations c WHERE {WIDGET_CONVERSATION_SCOPE}) AND {}",
+        crate::conversations::AWAITING_CONTACT_INPUT_SQL
     ))
-    .bind(id)
+    .bind(w.account_id as i32)
+    .bind(w.inbox_id as i32)
     .bind(s.c.ci_id)
-    .bind(w.inbox_id)
-    .bind(w.account_id)
+    .bind(id)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(ApiError::not_found)?;
@@ -1278,17 +1291,19 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1",
+               updated_at = now() WHERE id = $1 AND account_id = $3",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
         // message_updated drives the CSAT response builder (csat_survey_listener.rb) and webhooks
         let fresh: Msg = sqlx::query_as(&format!(
-            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1"
+            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.account_id = $2"
         ))
         .bind(m.id as i32)
+        .bind(w.account_id)
         .fetch_one(&st.db)
         .await?;
         let c = reload(&st.db, fresh.conversation_id).await?;
@@ -1384,12 +1399,6 @@ async fn apply_contact_with_identity(
             "HMAC failed: Invalid Identifier Hash Provided".into(),
         ));
     }
-    if must_verify && identifier.is_some() {
-        sqlx::query("UPDATE contact_inboxes SET hmac_verified = true WHERE id = $1")
-            .bind(s.c.ci_id)
-            .execute(&st.db)
-            .await?;
-    }
     apply_contact(&st.db, w, s.c.contact_id, b).await?;
     if let Some(id) = identifier {
         let cur: (
@@ -1424,6 +1433,13 @@ async fn apply_contact_with_identity(
                 .bind(w.account_id)
                 .execute(&st.db)
                 .await?;
+        }
+        if must_verify {
+            sqlx::query("UPDATE contact_inboxes ci SET hmac_verified = true FROM contacts c
+                WHERE ci.id = $1 AND ci.inbox_id = $2 AND c.id = ci.contact_id
+                  AND c.account_id = $3 AND c.identifier = $4")
+                .bind(s.c.ci_id).bind(w.inbox_id).bind(w.account_id).bind(id)
+                .execute(&st.db).await?;
         }
     }
     contact_response(st, w, &s.c.source_id, s.c.ci_id, s.iat, s.c.contact_id).await

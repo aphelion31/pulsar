@@ -254,3 +254,41 @@
 - [x] **Webhook, CSAT, Attachments, `message_type` & IMAP Streaming Fixes (`src/slack.rs`, `src/public_api.rs`, `src/conversations.rs`, `src/storage.rs`, `src/email_inbound.rs`)**: Rejected unsigned Slack webhooks with `401` when `SLACK_SIGNING_SECRET` is empty (`#16653`), limited public CSAT JSON to `{rating, feedback_message}` (`#17079`), included rejected `message_type` and allowed names (`outgoing, incoming`) / API-inbox error strings (`#17095`), suppressed `thumb_url` on TIFF/BMP/ICO/PSD (`#17093`), and ingested each IMAP message immediately during fetch before downloading the next (`#16823`).
 - [x] **Integration Test (`tools/wave20-chatwoot-portal-jwt-captain.sh`)**: Covers `#16653`, `#17079`, `#17095`, `#16835`, `#16159`, `#16780`/`#17002`, and `#16801`/`#16802` against a temporary PostgreSQL database and live server.
 - [x] **Audited N/A Upstream Commits (`69a4c3ad06..1f36012cb5`)**: `#17040` (`vue-i18n` v11 migration), `#17064` (Vue Forward email modal), `#17042` (`eslint-plugin-vue-i18n`), `#17070` (Histoire -> Showcase Storybook), `#17096` (non-English locale churn), `#14532` (Playwright/Vue deps), `#16955` (`dompurify` npm bump — Pulsar uses Rust `ammonia` + DOMPurify check), `#17034` (`datadog` Ruby gem), `#16901` (Omnibus Linux installer script), `#17067` (Langfuse Ruby telemetry sampling).
+
+### P16 — Chatwoot v4.21.0 Sync: Security Guards, Contact JWT Sessions, Notes Paging, Captain, 2026 Wrapped & Dashboard (`1f36012cb5..d372548ec7`, schema `20261215125127`)
+
+#### Security (PLR-119)
+
+- [x] **Browser-bound OAuth (`a46c93becf`)**: Google and Microsoft inboxes, Instagram, TikTok, and Notion require a provider-specific 15-minute browser cookie (`src/common.rs`, `src/channels/{social_oauth,instagram}.rs`, `src/integrations/notion.rs`). Start from the `FRONTEND_URL` host and restart connections pending at rollout.
+- [x] **Agent membership (`19461e4255`, `4909fbca56`)**: Removal already retains the user, including super admins. Agent create/update resolves custom roles within the account before mutating records (`src/inboxes.rs`). SAML does not apply custom-role mappings in Pulsar.
+- [x] **Inbox and visitor guards (`72d6ab4a8e`, `79afc7ac8d`)**: WhatsApp CSAT template create/analyze require an admin; widget/public message updates require an eligible non-private input message (`src/{inbox_actions,conversations,widget,public_api}.rs`).
+- [x] **Installation and platform access (`b25169535c`, `296e7595f0`)**: Disable onboarding once a super admin exists; only add new account memberships for users managed by the calling platform app (`src/{super_admin,platform}.rs`).
+- [x] **Secret status (`d6f0cb058a`)**: Boot warning and super admin instance metric flag placeholders without exposing the secret (`src/{common,main,super_admin}.rs`, `web/app/routes/super-admin/instance-status.tsx`). Rails asset-build changes do not apply.
+- [x] **N/A (`a425e28838`)**: Dashboard app settings store frame configuration, but Pulsar does not render the conversation dashboard-app iframe.
+- [x] **Regression checks**: Rust unit tests in `src/common.rs`, plus `tools/wave21-security-guards.py` for HTTP checks against an empty `pulsar_wt_*` database on localhost.
+
+#### Contact JWT sessions, notes and Help Center links (PLR-120)
+
+- [x] `ab12f9b707` (`#17121`): Store the proven identifier per session, preserve session rows on merge, clear legacy HMAC flags on token-identified contacts, and compute the public `hmac_verified` field without serializing proof values. Orbit must embed and apply `migrations/0014_contact_inbox_verified_identifier.sql` (`20261215125127`) before using the new queries.
+- [x] `228f932d8f` (`#17031`): Contact notes return `{payload, meta}` with 20 notes per page, newest first. The React notes view loads additional pages near the end of the list and offers manual retry after a failed page.
+- [x] `e4021ad10a` (`#17081`): Reject missing article, parent, and associated category references. Reject invalid category links before inserting the category and preserve edits to existing stale links.
+- [x] HTTP characterization: `tools/check-plr120.py` against a seeded, disposable localhost database.
+
+#### Captain & 2026 Wrapped (PLR-121)
+
+- [x] **Captain (`src/captain.rs`, `web/app/routes/captain/assistant-detail.tsx`, `web/app/lib/scenarioToolReview.ts`)**: `d372548ec7` (#16998) reviews suggested links before saving playground drafts. `4c7227b6f1` (#17153) locks documents before deleting their dependent FAQs, including bulk deletes. Pulsar has no document FAQ-generation job to patch. `9bcb9ed56a` (#17144) is N/A: Captain has no label or priority mutation tools.
+- [x] **Wrapped (`src/reports.rs`, `src/main.rs`, `web/app/routes/reports.year-in-review.tsx`, sidebar)**: `48b6953849` (#17080) and `5bbfbf81fa` (#17120) replace the background HTTP build with `pulsar year-in-review build 2026 [FROM_ACCOUNT_ID]` for active self-hosted accounts and `pulsar year-in-review stats 2026`. Run the build before announcing Wrapped, preferably off peak; it overwrites the named year's cache per member. The dashboard opens from profile data without a report request. The legacy GET reads only prebuilt results (404 when absent). Peak hour is local, slides omit ineligible stats, and summary exports a PNG. Pulsar keeps its route and visual primitives instead of porting the Vue modal and art verbatim.
+- [x] **N/A**: `6af96185fb` (#16323) adds Stripe trials only for Chatwoot Cloud; ADR-005 keeps self-hosted limits unlimited.
+- [x] **Checks**: `tools/wave21-captain-wrapped.sh` exercises tool suggestions, FAQ deletion, operator rebuild/resume/stats, and read-only Wrapped over HTTP with a throwaway localhost database. Bun tests cover review state, eligibility, compact counts, and local peak hour.
+
+#### Dashboard (PLR-122)
+
+- [x] **Assignment audio alert (`f092a15c1e`, `#17135`)**: Profile audio preferences, user/account-scoped realtime alerts, favicon badge, optional unread reminders, handoff deduplication and stale assignee event rejection (`web/app/routes/{shell,inbox-view,settings/profile}.tsx`, `web/app/lib/{assignmentAudio,useAssignmentAudio}.ts`, `src/{conversations,listeners/notifications}.rs`). Browser autoplay policies can block audio until the user interacts with the page.
+- [x] **Grouped sort menu (`4cf4584068`, `#17138`)**: Sectioned menu with active checkmark, status control, profile persistence, feature-gated Last message sorts and priority/age/unread orders (`ConversationSortMenu.tsx`, `conversationFilters.ts`, `inbox.tsx`, `src/conversations.rs`).
+- [x] **AltGr, reply grouping and email contrast (`99bbfb8323` `#15271`, `53305e4faa` `#17150`, `8d2733860c` `#17020`)**: Ignore Windows AltGraph before dashboard shortcuts; same-minute footer grouping respects private/public boundaries; sanitized email markup (DOMPurify) recalculates text contrast from sender colors on theme change (`color2k`), remote images and email stylesheets excluded.
+- [x] **Checks**: `web/app/lib/dashboardParity.test.ts` (6 characterization tests) and 2 Rust tests in `src/listeners/notifications.rs`.
+
+#### Audited N/A upstream commits
+
+- `a425e28838` (`#17000`): Pulsar does not render the conversation dashboard-app iframe. `9bcb9ed56a` (`#17144`): Captain has no label/priority tools. `6af96185fb` (`#16323`): Chatwoot Cloud Stripe trials, out of ADR-005 scope.
+- `6c6f47b476` (`#17033`, Vue widget/survey Tailwind entrypoints), deps bumps `33c7149e11` (Vite 6; Pulsar is on Vite 8), `405157bc48` (`markdown-it` unused), `3b092c6078` / `2fc2b74090` (Chatwoot Playwright workspace), `54cf5656bf` / `0a3eaf7ced` (pnpm overrides; Pulsar uses Bun), `bdab148b70` (Turbo unused), `d3f8bf1915` (Tailwind v3 PostCSS override; Pulsar uses Tailwind v4), `01da73a49a` / `b5325c3405` (cwctl + Ruby Docker libvips; Pulsar uses Rust storage), `e89f79392e` / `825696659a` (Chatwoot version metadata).

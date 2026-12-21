@@ -441,20 +441,17 @@ pub fn merge_verified_marks(
     Ok(Value::Object(out))
 }
 
-pub async fn clear_verified_sessions_tx(
+pub async fn clear_hmac_sessions_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     contact_id: i64,
-    keep_ci_id: Option<i64>,
 ) -> Result<(), ApiError> {
     sqlx::query(
         "UPDATE contact_inboxes
             SET hmac_verified = false, updated_at = now()
           WHERE contact_id = $1::bigint
-            AND hmac_verified = true
-            AND ($2::bigint IS NULL OR id::bigint <> $2::bigint)",
+            AND hmac_verified = true",
     )
     .bind(contact_id)
-    .bind(keep_ci_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -566,9 +563,12 @@ pub async fn verified_identify(
         .await?;
 
     let session_contact_id: i64 = sqlx::query_scalar(
-        "SELECT contact_id::bigint FROM contact_inboxes WHERE id::bigint = $1",
+        "SELECT ci.contact_id FROM contact_inboxes ci
+         JOIN inboxes i ON i.id = ci.inbox_id AND i.account_id = $2
+         WHERE ci.id = $1",
     )
     .bind(params.contact_inbox_id)
+    .bind(params.account_id)
     .fetch_one(&mut *tx)
     .await?;
     let mut contact = load_contact_tx(&mut tx, params.account_id, session_contact_id).await?;
@@ -594,12 +594,6 @@ pub async fn verified_identify(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let identity_was_verified = holder.as_ref().is_some_and(|h| {
-        identity_verified(
-            h.verified_attributes.as_ref().unwrap_or(&Value::Null),
-            h.identifier.as_deref(),
-        )
-    });
     if let Some(h) = holder
         && h.id != contact.id
     {
@@ -769,11 +763,12 @@ pub async fn verified_identify(
     .execute(&mut *tx)
     .await?;
 
-    if !identity_was_verified {
-        clear_verified_sessions_tx(&mut tx, contact.id, Some(params.contact_inbox_id)).await?;
-    }
-    sqlx::query("UPDATE contact_inboxes SET hmac_verified = true, updated_at = now() WHERE id::bigint = $1")
+    clear_hmac_sessions_tx(&mut tx, contact.id).await?;
+    sqlx::query("UPDATE contact_inboxes ci SET verified_identifier = $2, updated_at = now()
+        FROM inboxes i WHERE ci.id = $1 AND ci.inbox_id = i.id AND i.account_id = $3")
         .bind(params.contact_inbox_id)
+        .bind(&identifier)
+        .bind(params.account_id)
         .execute(&mut *tx)
         .await?;
 

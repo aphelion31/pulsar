@@ -6,7 +6,7 @@
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header::SET_COOKIE},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::{
     common::{
-        ApiResult, AppState, CurrentUser, require_account, sign_oauth_claims, verify_oauth_claims,
+        ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth,
     },
     integrations::{delete_hook, post_form_json, upsert_hook},
 };
@@ -41,16 +41,13 @@ async fn authorization(
     State(st): State<AppState>,
     user: CurrentUser,
     Path(account_id): Path<i64>,
-) -> ApiResult {
+) -> ApiResult<impl IntoResponse> {
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
     let client_id = std::env::var("NOTION_CLIENT_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let state = sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "exp": chrono::Utc::now().timestamp() + 1800,
-    }));
+    let (state, cookie) = start_connection_oauth("notion", base, json!({"account_id": account_id}));
     let qs = {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
         ser.append_pair("client_id", &client_id);
@@ -60,10 +57,10 @@ async fn authorization(
         ser.append_pair("state", &state);
         ser.finish()
     };
-    Ok(Json(json!({
+    Ok(([(SET_COOKIE, cookie)], Json(json!({
         "success": true,
         "url": format!("https://api.notion.com/v1/oauth/authorize?{qs}"),
-    })))
+    }))))
 }
 
 async fn destroy(
@@ -80,16 +77,21 @@ async fn destroy(
 
 async fn callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let base = st.frontend_url.trim_end_matches('/');
-    let Some(account_id) = q
-        .get("state")
-        .and_then(|s| verify_oauth_claims(s))
-        .and_then(|c| c["account_id"].as_i64())
-    else {
-        return Redirect::temporary(base).into_response();
+    let Some(claims) = connection_oauth_claims("notion", &headers, q.get("state")) else {
+        return Redirect::temporary("/").into_response();
     };
+    let Some(account_id) = claims["account_id"].as_i64() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = callback_inner(&st, q, account_id).await;
+    consume_connection_oauth("notion", &st.frontend_url, response)
+}
+
+async fn callback_inner(st: &AppState, q: HashMap<String, String>, account_id: i64) -> Response {
+    let base = st.frontend_url.trim_end_matches('/');
     let dest = format!("{base}/app/accounts/{account_id}/settings/integrations/notion");
     let Some(code) = q.get("code").filter(|s| !s.is_empty()) else {
         return Redirect::temporary(&dest).into_response();

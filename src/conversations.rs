@@ -20,6 +20,9 @@ const STATUSES: [&str; 4] = ["open", "resolved", "pending", "snoozed"];
 const PRIORITIES: [&str; 4] = ["low", "medium", "high", "urgent"];
 const MSG_STATUSES: [&str; 4] = ["sent", "delivered", "read", "failed"];
 const MSG_TYPES: [&str; 4] = ["incoming", "outgoing", "activity", "template"];
+// Chatwoot Message.awaiting_contact_input, using the enum discriminants below.
+pub(crate) const AWAITING_CONTACT_INPUT_SQL: &str =
+    "m.private = false AND m.message_type IN (1, 3) AND m.content_type IN (1, 2, 3, 4, 6, 9)";
 const CONTENT_TYPES: [&str; 13] = [
     "text",
     "input_text",
@@ -497,7 +500,7 @@ async fn source_id(db: &PgPool, c: &Conv) -> (Option<String>, Option<bool>) {
     let Some(ci) = c.contact_inbox_id else {
         return (None, None);
     };
-    sqlx::query_as("SELECT source_id, hmac_verified FROM contact_inboxes WHERE id = $1")
+    sqlx::query_as("SELECT ci.source_id, pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) FROM contact_inboxes ci LEFT JOIN contacts c ON c.id = ci.contact_id WHERE ci.id = $1")
         .bind(ci)
         .fetch_optional(db)
         .await
@@ -772,7 +775,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, String, Option<bool>)>(
-            "SELECT id::bigint, source_id, hmac_verified FROM contact_inboxes WHERE id = ANY($1)",
+            "SELECT ci.id::bigint, ci.source_id, pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) FROM contact_inboxes ci LEFT JOIN contacts c ON c.id = ci.contact_id WHERE ci.id = ANY($1)",
         )
         .bind(&contact_inbox_ids)
         .fetch_all(db)
@@ -924,9 +927,14 @@ pub(crate) async fn emit_changed(
     st: &AppState,
     c: &Conv,
     event: &str,
-    data: Value,
+    mut data: Value,
     changed: Option<Value>,
 ) {
+    if let Some(verified) = data.pointer("/meta/hmac_verified").cloned()
+        && let Some(inbox) = data.get_mut("contact_inbox").and_then(Value::as_object_mut)
+    {
+        inbox.insert("hmac_verified".into(), verified);
+    }
     crate::events::publish(event, c.account_id, data.clone(), changed.clone());
     st.hub
         .to_conversation(
@@ -956,6 +964,12 @@ pub(crate) async fn emit_conv_changed(
 ) -> Result<Conv, ApiError> {
     let c = reload(&st.db, id).await?;
     let data = conv_json(&st.db, &c).await;
+    let handoff = event == "conversation.status_changed"
+        && c.status == 0
+        && changed.as_ref().and_then(|change| change["status"]["previous_value"].as_i64()) == Some(2);
+    if handoff {
+        emit(st, &c, "conversation.bot_handoff", data.clone()).await;
+    }
     emit_changed(st, &c, event, data, changed).await;
     Ok(c)
 }
@@ -1196,7 +1210,12 @@ fn parse_filter(q: &[(String, String)]) -> Filter {
             Some("created_at_desc") => "c.created_at DESC, c.id DESC",
             Some("created_at_asc") => "c.created_at ASC, c.id ASC",
             Some("priority_desc") => "c.priority DESC NULLS LAST, c.last_activity_at DESC",
-            Some("priority_asc") => "c.priority ASC NULLS FIRST, c.last_activity_at DESC",
+            Some("priority_asc") => "c.priority ASC NULLS LAST, c.last_activity_at DESC",
+            Some("priority_desc_created_at_asc") => "c.priority DESC NULLS LAST, c.created_at ASC, c.id ASC",
+            Some("unread") => "(SELECT COUNT(*) FROM messages um WHERE um.conversation_id = c.id
+                AND um.account_id = c.account_id AND um.message_type = 0
+                AND (c.agent_last_seen_at IS NULL OR um.created_at > c.agent_last_seen_at)) DESC,
+                c.last_activity_at DESC, c.id DESC",
             Some("waiting_since_desc") => "c.waiting_since DESC NULLS LAST, c.id DESC",
             Some("waiting_since_asc") => "c.waiting_since ASC NULLS LAST, c.id ASC",
             _ => DEFAULT_SORT,
@@ -2096,9 +2115,10 @@ async fn assign(
         if let Some(a) = new {
             require_member(&st.db, account_id, a).await?;
         }
-        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(new.map(|a| a as i32))
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         let agent = match new {
@@ -2121,7 +2141,7 @@ async fn assign(
             &st,
             c.id,
             "assignee.changed",
-            Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id })),
+            Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id, "assigned_user_id": new })),
         )
         .await?;
         return Ok(Json(agent));
@@ -3574,10 +3594,11 @@ async fn bulk_actions_create(
 
             if let Some(new_assignee) = assignee_opt {
                 sqlx::query(
-                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(new_assignee.map(|a| a as i32))
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&st.db)
                 .await?;
                 if new_assignee != c.assignee_id {
@@ -3601,7 +3622,7 @@ async fn bulk_actions_create(
                     &st,
                     c.id,
                     "assignee.changed",
-                    Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id })),
+                    Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id, "assigned_user_id": new_assignee })),
                 )
                 .await?;
             }

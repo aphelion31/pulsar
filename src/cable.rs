@@ -698,9 +698,10 @@ pub(crate) fn contact_event_payload(event: &str, data: &Value) -> Option<Value> 
 
 async fn contact_session_tokens(db: &PgPool, contact_inbox_id: i64, event: &str) -> Vec<String> {
     let row: Option<(i64, Option<String>, Option<bool>, Option<String>)> = sqlx::query_as(
-        "SELECT ci.contact_id::bigint, ci.pubsub_token, ci.hmac_verified, i.channel_type
+        "SELECT ci.contact_id::bigint, ci.pubsub_token, pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes), i.channel_type
          FROM contact_inboxes ci
          JOIN inboxes i ON i.id = ci.inbox_id
+         LEFT JOIN contacts c ON c.id = ci.contact_id
          WHERE ci.id = $1",
     )
     .bind(contact_inbox_id)
@@ -719,7 +720,8 @@ async fn contact_session_tokens(db: &PgPool, contact_inbox_id: i64, event: &str)
             "SELECT DISTINCT ci.pubsub_token
              FROM contact_inboxes ci
              JOIN inboxes i ON i.id = ci.inbox_id
-             WHERE ci.contact_id = $1 AND ci.hmac_verified = true AND ci.pubsub_token IS NOT NULL",
+             JOIN contacts c ON c.id = ci.contact_id AND c.account_id = i.account_id
+             WHERE ci.contact_id = $1 AND pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) AND ci.pubsub_token IS NOT NULL",
         )
         .bind(contact_id)
         .fetch_all(db)

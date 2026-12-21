@@ -590,18 +590,38 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/pulsar".into());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("year-in-review") {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                        .bind("600s")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        return reports::year_in_review_task(&db, &args[2..]).await;
+    }
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&url)
         .await?;
 
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("seed") {
         return seed::run(&db, &args[2..]).await;
     }
 
+    if common::secret_key_base_status() == "placeholder" {
+        tracing::warn!("SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links.");
+    }
+
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261202172547";
+    const SCHEMA: &str = "20261215125127";
     let db_schema: Option<String> =
         sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
             .fetch_one(&db)
@@ -685,6 +705,11 @@ async fn main() -> anyhow::Result<()> {
     .execute(&db)
     .await
     .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
+
+    sqlx::raw_sql(include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {

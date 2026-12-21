@@ -831,6 +831,7 @@ async fn category_create(
     let s = text(b, "slug").ok_or_else(|| ApiError::bad("Slug can't be blank"))?;
     let locale = text(b, "locale").unwrap_or("en");
     validate_locale(&p, locale)?;
+    validate_category_refs(&st.db, &p, b, None, CATEGORY_LINK_FIELDS).await?;
     let c:Value=sqlx::query_scalar("INSERT INTO categories (account_id,portal_id,name,slug,description,locale,position,icon,icon_color,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(categories.*)").bind(account).bind(id(&p)).bind(name).bind(s).bind(text(b,"description")).bind(locale).bind(b["position"].as_i64().map(|x|x as i32)).bind(text(b,"icon").unwrap_or("")).bind(text(b,"icon_color").unwrap_or("")).fetch_one(&st.db).await?;
     let c = update_category_extras(&st.db, &p, &c, b).await?;
     Ok(Json(
@@ -850,31 +851,32 @@ fn validate_locale(p: &Value, locale: &str) -> Result<(), ApiError> {
         ))
     }
 }
+const CATEGORY_LINK_FIELDS: &[&str] = &["parent_category_id", "associated_category_id"];
+
 async fn validate_category_refs(
     db: &PgPool,
-    pid: i64,
+    portal: &Value,
     b: &Value,
     old: Option<&Value>,
     fields: &[&str],
 ) -> Result<(), ApiError> {
     for k in fields {
-        if old.is_some_and(|o| o[*k].as_i64() == b[*k].as_i64()) {
+        let Some(value) = b.get(*k) else { continue };
+        if value.is_null() || old.is_some_and(|o| o[*k] == *value) {
             continue;
         }
-        if let Some(v) = b[*k].as_i64() {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2)",
-            )
-            .bind(v)
-            .bind(pid)
-            .fetch_one(db)
-            .await?;
-            if !exists {
-                return Err(ApiError(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("{k} is invalid"),
-                ));
-            }
+        let invalid = || ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{k} is invalid"));
+        let v = value.as_i64().ok_or_else(invalid)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2 AND account_id=$3)",
+        )
+        .bind(v)
+        .bind(id(portal))
+        .bind(portal["account_id"].as_i64())
+        .fetch_one(db)
+        .await?;
+        if !exists {
+            return Err(invalid());
         }
     }
     Ok(())
@@ -885,14 +887,6 @@ async fn update_category_extras(
     c: &Value,
     b: &Value,
 ) -> Result<Value, ApiError> {
-    validate_category_refs(
-        db,
-        id(p),
-        b,
-        Some(c),
-        &["parent_category_id", "associated_category_id"],
-    )
-    .await?;
     let c = update(db, "categories", id(p), id(c), b, CATEGORY_FIELDS, true).await?;
     if let Some(ids) = b["related_category_ids"].as_array() {
         if !ids.is_empty() {
@@ -951,6 +945,7 @@ async fn category_update(
             .bind(id(&p))
             .fetch_one(&st.db)
             .await?;
+    validate_category_refs(&st.db, &p, b, Some(&c), CATEGORY_LINK_FIELDS).await?;
     let c = update_category_extras(&st.db, &p, &c, b).await?;
     Ok(Json(
         json!({"payload":category_json(&st.db,&c,None,false).await?}),
@@ -1161,7 +1156,7 @@ async fn validate_article(
     if !ok {
         return Err(ApiError::bad("Invalid author ID"));
     }
-    validate_category_refs(db, id(p), &value, old, &["category_id"]).await?;
+    validate_category_refs(db, p, &value, old, &["category_id"]).await?;
     if let Some(cid) = value["category_id"].as_i64() {
         let locale: Option<String> =
             sqlx::query_scalar("SELECT locale FROM categories WHERE id=$1 AND portal_id=$2")
