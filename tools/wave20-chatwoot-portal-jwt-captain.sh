@@ -233,7 +233,8 @@ VALUES
   ((SELECT id FROM contacts WHERE identifier = 'jwt-id-1'), %s, 'ci-base', true, now(), now()),
   ((SELECT id FROM contacts WHERE identifier = 'other-id'), %s, 'ci-mergee', true, now(), now());
 """ % (marks_json, web_inbox_id, web_inbox_id))
-# Create a second inbox so mergee contact_inbox isn't deduplicated into base CI collision; keep both CIs to verify hmac_verified
+# Give the base session a token proof, and put the legacy session in a different inbox.
+sql("UPDATE contact_inboxes SET verified_identifier = 'jwt-id-1' WHERE source_id = 'ci-base';")
 st, _, raw = call("POST", "/api/v1/accounts/1/inboxes", {"name": "API2", "channel": {"type": "api"}}, auth)
 check(st == 200, "create second inbox for merge session test")
 api2_id = json.loads(raw)["id"]
@@ -243,7 +244,7 @@ base_cid = int(sql("SELECT id FROM contacts WHERE identifier = 'jwt-id-1';"))
 mergee_cid = int(sql("SELECT id FROM contacts WHERE identifier = 'other-id';"))
 st, _, _ = call("POST", "/api/v1/accounts/1/actions/contact_merge", {"base_contact_id": base_cid, "mergee_contact_id": mergee_cid}, auth)
 check(st == 200, f"#17002 contact merge ({st})")
-base_verified = sql("SELECT hmac_verified FROM contact_inboxes WHERE source_id = 'ci-base';")
+base_verified = sql("SELECT pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) FROM contact_inboxes ci JOIN contacts c ON c.id = ci.contact_id WHERE ci.source_id = 'ci-base';")
 mergee_verified = sql("SELECT hmac_verified FROM contact_inboxes WHERE source_id = 'ci-mergee';")
 check(base_verified == "t" and mergee_verified == "f", f"#17002 base CI stays verified and mergee CI cleared (base={base_verified}, mergee={mergee_verified})")
 

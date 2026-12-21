@@ -497,7 +497,7 @@ async fn source_id(db: &PgPool, c: &Conv) -> (Option<String>, Option<bool>) {
     let Some(ci) = c.contact_inbox_id else {
         return (None, None);
     };
-    sqlx::query_as("SELECT source_id, hmac_verified FROM contact_inboxes WHERE id = $1")
+    sqlx::query_as("SELECT ci.source_id, pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) FROM contact_inboxes ci LEFT JOIN contacts c ON c.id = ci.contact_id WHERE ci.id = $1")
         .bind(ci)
         .fetch_optional(db)
         .await
@@ -772,7 +772,7 @@ pub(crate) async fn convs_json_batch(db: &PgPool, account_id: i64, rows: &[Conv]
         HashMap::new()
     } else {
         sqlx::query_as::<_, (i64, String, Option<bool>)>(
-            "SELECT id::bigint, source_id, hmac_verified FROM contact_inboxes WHERE id = ANY($1)",
+            "SELECT ci.id::bigint, ci.source_id, pulsar_session_verified(ci.verified_identifier, ci.hmac_verified, c.identifier, c.verified_attributes) FROM contact_inboxes ci LEFT JOIN contacts c ON c.id = ci.contact_id WHERE ci.id = ANY($1)",
         )
         .bind(&contact_inbox_ids)
         .fetch_all(db)
@@ -924,9 +924,14 @@ pub(crate) async fn emit_changed(
     st: &AppState,
     c: &Conv,
     event: &str,
-    data: Value,
+    mut data: Value,
     changed: Option<Value>,
 ) {
+    if let Some(verified) = data.pointer("/meta/hmac_verified").cloned()
+        && let Some(inbox) = data.get_mut("contact_inbox").and_then(Value::as_object_mut)
+    {
+        inbox.insert("hmac_verified".into(), verified);
+    }
     crate::events::publish(event, c.account_id, data.clone(), changed.clone());
     st.hub
         .to_conversation(

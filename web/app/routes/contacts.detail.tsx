@@ -462,6 +462,7 @@ export default function ContactDetailPage() {
           <div className="flex-1 py-4">
             {activeTabKey === "notes" && (
               <ContactNotes
+                key={`${accountId}:${contactId}`}
                 accountId={accountId}
                 contactId={contactId}
                 currentUserId={me?.id}

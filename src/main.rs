@@ -601,7 +601,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261202172547";
+    const SCHEMA: &str = "20261215125127";
     let db_schema: Option<String> =
         sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
             .fetch_one(&db)
@@ -685,6 +685,11 @@ async fn main() -> anyhow::Result<()> {
     .execute(&db)
     .await
     .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
+
+    sqlx::raw_sql(include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
