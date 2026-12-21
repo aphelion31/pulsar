@@ -616,6 +616,10 @@ async fn main() -> anyhow::Result<()> {
         return seed::run(&db, &args[2..]).await;
     }
 
+    if common::secret_key_base_status() == "placeholder" {
+        tracing::warn!("SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links.");
+    }
+
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
     const SCHEMA: &str = "20261215125127";
     let db_schema: Option<String> =

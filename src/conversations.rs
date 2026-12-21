@@ -20,6 +20,9 @@ const STATUSES: [&str; 4] = ["open", "resolved", "pending", "snoozed"];
 const PRIORITIES: [&str; 4] = ["low", "medium", "high", "urgent"];
 const MSG_STATUSES: [&str; 4] = ["sent", "delivered", "read", "failed"];
 const MSG_TYPES: [&str; 4] = ["incoming", "outgoing", "activity", "template"];
+// Chatwoot Message.awaiting_contact_input, using the enum discriminants below.
+pub(crate) const AWAITING_CONTACT_INPUT_SQL: &str =
+    "m.private = false AND m.message_type IN (1, 3) AND m.content_type IN (1, 2, 3, 4, 6, 9)";
 const CONTENT_TYPES: [&str; 13] = [
     "text",
     "input_text",

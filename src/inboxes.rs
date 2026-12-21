@@ -216,8 +216,10 @@ async fn agents_for(
 ) -> Result<Vec<Value>, ApiError> {
     let rows = sqlx::query(
         "SELECT u.id::bigint AS id, u.email, u.name, u.display_name,
-                u.confirmed_at IS NOT NULL AS confirmed, COALESCE(au.role, 0)::int AS role, au.auto_offline
+                u.confirmed_at IS NOT NULL AS confirmed, COALESCE(au.role, 0)::int AS role,
+                au.auto_offline, cr.id AS custom_role_id
          FROM account_users au JOIN users u ON u.id = au.user_id
+         LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id AND cr.account_id = au.account_id
          WHERE au.account_id::bigint = $1 AND ($2::bigint[] IS NULL OR u.id::bigint = ANY($2::bigint[]))
          ORDER BY u.name",
     )
@@ -244,7 +246,7 @@ async fn agents_for(
             "name": name,
             "role": auth::role_name(role),
             "thumbnail": "",
-            "custom_role_id": null,
+            "custom_role_id": r.try_get::<Option<i64>, _>("custom_role_id")?,
         }));
     }
     Ok(out)
@@ -1903,12 +1905,13 @@ async fn agent_create(
     };
 
     let mut tx = st.db.begin().await?;
+    let custom_role = find_agent_custom_role(&mut tx, account_id, &b["custom_role_id"]).await?;
     validate_saml_invitation(&mut tx, account_id, user.id, &email).await?;
     let (uid, invite_tok) = find_or_create_user(&mut tx, &email, &name).await?;
     if account_user_exists(&mut tx, account_id, uid).await? {
         return Err(ApiError::bad("Agent already exists in this account"));
     }
-    insert_account_user(&mut tx, account_id, uid, role).await?;
+    insert_account_user(&mut tx, account_id, uid, role, custom_role.flatten()).await?;
     tx.commit().await?;
     if let Some(tok) = invite_tok {
         spawn_agent_invite(&st.frontend_url, email, tok);
@@ -1962,7 +1965,7 @@ async fn agents_bulk_create(
         let name = email.split('@').next().unwrap_or("agent");
         let (uid, invite_tok) = find_or_create_user(&mut tx, email, name).await?;
         if !account_user_exists(&mut tx, account_id, uid).await? {
-            insert_account_user(&mut tx, account_id, uid, 0).await?;
+            insert_account_user(&mut tx, account_id, uid, 0, None).await?;
         }
         if let Some(tok) = invite_tok {
             invites.push((email.clone(), tok));
@@ -2127,17 +2130,46 @@ async fn insert_account_user(
     account_id: i64,
     uid: i64,
     role: i64,
+    custom_role_id: Option<i64>,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO account_users (account_id, user_id, role, created_at, updated_at)
-         VALUES ($1::bigint, $2::bigint, $3::bigint, now(), now())",
+        "INSERT INTO account_users (account_id, user_id, role, custom_role_id, created_at, updated_at)
+         VALUES ($1::bigint, $2::bigint, $3::bigint, $4, now(), now())",
     )
     .bind(account_id)
     .bind(uid)
     .bind(role)
+    .bind(custom_role_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// `None` preserves a stale role on downgrade. A blank value clears it even then.
+async fn find_agent_custom_role(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    value: &Value,
+) -> Result<Option<Option<i64>>, ApiError> {
+    if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(Some(None));
+    }
+    let (flags, flags_ext): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(feature_flags, 0), COALESCE(feature_flags_ext_1, 0) FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !auth::enabled_features(flags, flags_ext).contains_key("custom_roles") {
+        return Ok(None);
+    }
+    let id = value.as_i64().or_else(|| value.as_str()?.parse().ok()).ok_or_else(ApiError::not_found)?;
+    let role = sqlx::query_scalar("SELECT id FROM custom_roles WHERE account_id = $1 AND id = $2 FOR SHARE")
+        .bind(account_id)
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(Some(Some(role)))
 }
 
 /// A user's name is shared by every account they belong to (Chatwoot CW-6818). An admin may rename an agent
@@ -2158,6 +2190,8 @@ async fn agent_update(
     let au = require_account(&st.db, &user, account_id).await?;
     au.require_admin()?;
     let b = pick(&body, "agent");
+    let mut tx = st.db.begin().await?;
+    let custom_role = find_agent_custom_role(&mut tx, account_id, &b["custom_role_id"]).await?;
 
     // Checked before any write so a rejected rename leaves the availability and role untouched.
     let requested_name = ostr(b, "name").filter(|s| !s.trim().is_empty());
@@ -2166,11 +2200,12 @@ async fn agent_update(
             "SELECT u.name AS name,
                 (SELECT count(*) FROM account_users o
                   WHERE o.user_id::bigint = u.id::bigint AND o.account_id::bigint <> $1)::bigint AS others
-             FROM users u WHERE u.id::bigint = $2",
+             FROM users u JOIN account_users au ON au.user_id = u.id
+             WHERE au.account_id::bigint = $1 AND u.id::bigint = $2",
         )
         .bind(account_id)
         .bind(id)
-        .fetch_optional(&st.db)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(ApiError::not_found)?;
         let current: String = row.try_get("name")?;
@@ -2194,12 +2229,12 @@ async fn agent_update(
         Some(_) => return Err(ApiError::bad("Invalid role")),
     };
 
-    let mut tx = st.db.begin().await?;
     let n = sqlx::query(
         "UPDATE account_users SET
             role = COALESCE($3::bigint, role),
             availability = COALESCE($4::int, availability),
             auto_offline = COALESCE($5, auto_offline),
+            custom_role_id = CASE WHEN $6 THEN $7 ELSE custom_role_id END,
             updated_at = now()
          WHERE account_id::bigint = $1 AND user_id::bigint = $2",
     )
@@ -2208,6 +2243,8 @@ async fn agent_update(
     .bind(role)
     .bind(avail)
     .bind(obool(b, "auto_offline"))
+    .bind(custom_role.is_some())
+    .bind(custom_role.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();

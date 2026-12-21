@@ -1258,8 +1258,9 @@ async fn msg_update(
     // scoped to ALL of this visitor's conversations in this inbox, never to ids from elsewhere
     let m: Msg = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages m
-         WHERE m.id::bigint = $4 AND m.account_id = $1 AND m.private = false AND m.conversation_id IN (
-           SELECT c.id FROM conversations c WHERE {WIDGET_CONVERSATION_SCOPE})"
+         WHERE m.id::bigint = $4 AND m.account_id = $1 AND m.conversation_id IN (
+           SELECT c.id FROM conversations c WHERE {WIDGET_CONVERSATION_SCOPE}) AND {}",
+        crate::conversations::AWAITING_CONTACT_INPUT_SQL
     ))
     .bind(w.account_id as i32)
     .bind(w.inbox_id as i32)
@@ -1290,17 +1291,19 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1",
+               updated_at = now() WHERE id = $1 AND account_id = $3",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
+        .bind(w.account_id)
         .execute(&st.db)
         .await?;
         // message_updated drives the CSAT response builder (csat_survey_listener.rb) and webhooks
         let fresh: Msg = sqlx::query_as(&format!(
-            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1"
+            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.account_id = $2"
         ))
         .bind(m.id as i32)
+        .bind(w.account_id)
         .fetch_one(&st.db)
         .await?;
         let c = reload(&st.db, fresh.conversation_id).await?;

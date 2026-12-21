@@ -29,7 +29,7 @@ export default function SuperAdminInstanceStatusRoute() {
             {Object.entries(metrics).map(([k, v]) => (
               <tr key={k}>
                 <td className="w-1/3 px-4 py-3 font-medium text-ink">{k}</td>
-                <td className="px-4 py-3 font-mono text-xs text-ink-2">{String(v)}</td>
+                <td className={`px-4 py-3 font-mono text-xs ${k === "Secret key base" && v === "placeholder" ? "text-bad" : "text-ink-2"}`}>{v}</td>
               </tr>
             ))}
           </tbody>

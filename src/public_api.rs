@@ -222,7 +222,7 @@ async fn message_update(
 ) -> Result<Response, ApiError> {
     let mid = i32::try_from(mid).map_err(|_| ApiError::not_found())?;
     let c = scoped_conv(&st, &ident, &source, id).await?;
-    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
+    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3 AND {}", crate::conversations::AWAITING_CONTACT_INPUT_SQL))
         .bind(mid as i32).bind(c.id as i32).bind(c.account_id as i32).fetch_one(&st.db).await?;
     let window = crate::inboxes::csat_response_window_days(&st.db, c.inbox_id).await;
     if crate::inboxes::csat_survey_expired(

@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::SET_COOKIE},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -19,7 +19,7 @@ use crate::{
     channels::facebook::{
         find_or_create_social_contact, find_or_create_social_conversation, graph_base,
     },
-    common::{ApiError, ApiResult, AppState, CurrentUser, require_account},
+    common::{ApiError, ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth},
     conversations::insert_message,
     events::Event,
 };
@@ -204,34 +204,19 @@ fn ig_api_base() -> String {
         .to_string()
 }
 
-fn sign_oauth_state(account_id: i64, return_to: Option<&str>) -> String {
-    crate::common::sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "return_to": return_to.unwrap_or("web"),
-        "exp": chrono::Utc::now().timestamp() + 1800,
-    }))
-}
-
-fn verify_oauth_state(token: &str) -> Option<(i64, String)> {
-    let claims = crate::common::verify_oauth_claims(token)?;
-    let aid = claims["account_id"].as_i64()?;
-    let ret = claims["return_to"].as_str().unwrap_or("web").to_string();
-    Some((aid, ret))
-}
-
 async fn authorization(
     State(st): State<AppState>,
     user: CurrentUser,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> ApiResult<impl IntoResponse> {
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
     let app_id = std::env::var("INSTAGRAM_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
     let redirect_uri = format!("{base}/instagram/callback");
-    let state = sign_oauth_state(account_id, body["return_to"].as_str());
+    let (state, cookie) = start_connection_oauth("instagram", base, json!({"account_id": account_id, "return_to": body["return_to"].as_str().unwrap_or("web")}));
     let scopes = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments";
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &app_id);
@@ -242,17 +227,26 @@ async fn authorization(
     ser.append_pair("response_type", "code");
     ser.append_pair("state", &state);
     let url = format!("https://www.instagram.com/oauth/authorize?{}", ser.finish());
-    Ok(Json(json!({ "success": true, "url": url })))
+    Ok(([(SET_COOKIE, cookie)], Json(json!({ "success": true, "url": url }))))
 }
 
 async fn callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let base = st.frontend_url.trim_end_matches('/');
-    let Some((account_id, return_to)) = q.get("state").and_then(|s| verify_oauth_state(s)) else {
-        return Redirect::temporary(&format!("{base}/app/login")).into_response();
+    let Some(claims) = connection_oauth_claims("instagram", &headers, q.get("state")) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
+    let Some(account_id) = claims["account_id"].as_i64() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = callback_inner(&st, q, account_id, claims["return_to"].as_str().unwrap_or("web")).await;
+    consume_connection_oauth("instagram", &st.frontend_url, response)
+}
+
+async fn callback_inner(st: &AppState, q: HashMap<String, String>, account_id: i64, return_to: &str) -> Response {
+    let base = st.frontend_url.trim_end_matches('/');
     if let Some(err) = q.get("error") {
         return Redirect::temporary(&format!(
             "{base}/app/accounts/{account_id}/settings/inboxes/new/instagram?error_type={err}"
@@ -340,7 +334,7 @@ async fn callback(
             .filter(|s| !s.is_empty());
         let token = store_pending_connection(
             account_id,
-            return_to.clone(),
+            return_to.to_owned(),
             vec![PendingIgAccount {
                 instagram_id: ig_user_id.clone(),
                 username: username.to_string(),
