@@ -155,11 +155,11 @@ saved_name = subprocess.check_output(["psql", db_url, "-t", "-A", "-c", "SELECT 
 assert saved_name == "Original Mail", f"inbox name mutated on failed check: {saved_name}"
 
 # 5. Year in Review / 2026 Wrapped (#17075 / #17077)
+subprocess.run(["target/debug/pulsar", "year-in-review", "build", "2026"], check=True)
 wrapped, _ = req("/api/v2/accounts/1/year_in_review?year=2026", "GET", None, ADMIN, expect=200)
 for key in ("year", "total_conversations", "replies_sent", "private_notes_sent", "resolved_conversations", "busiest_day", "busiest_hour", "avg_first_response_seconds", "csat"):
     assert key in wrapped, f"missing 2026 Wrapped key {key}: {wrapped}"
 assert wrapped["year"] == 2026
-req("/api/v2/accounts/1/year_in_review/build", "POST", {"year": 2026}, ADMIN, expect=202)
 
 print("PASS: Wave 18 article versions, Slack OAuth state, email check, and 2026 Wrapped assertions succeeded")
 PY

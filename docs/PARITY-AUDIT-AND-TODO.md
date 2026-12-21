@@ -261,3 +261,10 @@
 - [x] `228f932d8f` (`#17031`): Contact notes return `{payload, meta}` with 20 notes per page, newest first. The React notes view loads additional pages near the end of the list and offers manual retry after a failed page.
 - [x] `e4021ad10a` (`#17081`): Reject missing article, parent, and associated category references. Reject invalid category links before inserting the category and preserve edits to existing stale links.
 - [x] HTTP characterization: `tools/check-plr120.py` against a seeded, disposable localhost database.
+
+### P16 worker notes: Captain & 2026 Wrapped (`1f36012cb5..d372548ec7`)
+
+- [x] **Captain (`src/captain.rs`, `web/app/routes/captain/assistant-detail.tsx`, `web/app/lib/scenarioToolReview.ts`)**: `d372548ec7` (#16998) reviews suggested links before saving playground drafts. `4c7227b6f1` (#17153) locks documents before deleting their dependent FAQs, including bulk deletes. Pulsar has no document FAQ-generation job to patch. `9bcb9ed56a` (#17144) is N/A: Captain has no label or priority mutation tools.
+- [x] **Wrapped (`src/reports.rs`, `src/main.rs`, `web/app/routes/reports.year-in-review.tsx`, sidebar)**: `48b6953849` (#17080) and `5bbfbf81fa` (#17120) replace the background HTTP build with `pulsar year-in-review build 2026 [FROM_ACCOUNT_ID]` for active self-hosted accounts and `pulsar year-in-review stats 2026`. Run the build before announcing Wrapped, preferably off peak; it overwrites the named year's cache per member. The dashboard opens from profile data without a report request. The legacy GET reads only prebuilt results (404 when absent). Peak hour is local, slides omit ineligible stats, and summary exports a PNG. Pulsar keeps its route and visual primitives instead of porting the Vue modal and art verbatim.
+- [x] **N/A**: `6af96185fb` (#16323) adds Stripe trials only for Chatwoot Cloud; ADR-005 keeps self-hosted limits unlimited.
+- [x] **Checks**: `tools/wave21-captain-wrapped.sh` exercises tool suggestions, FAQ deletion, operator rebuild/resume/stats, and read-only Wrapped over HTTP with a throwaway localhost database. Bun tests cover review state, eligibility, compact counts, and local peak hour.

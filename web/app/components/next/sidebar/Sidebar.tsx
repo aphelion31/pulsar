@@ -6,10 +6,12 @@ import {
   PenLine,
   Phone,
   Search,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "react-router";
 import { acct, api, type Inbox, type Label, type Profile, type Team } from "~/lib/api";
+import { REVIEW_YEAR, reviewPath, storedReview } from "~/lib/yearInReview";
 import SidebarAccountSwitcher, { Logo } from "./SidebarAccountSwitcher";
 import SidebarGroup from "./SidebarGroup";
 import SidebarProfileMenu from "./SidebarProfileMenu";
@@ -50,6 +52,14 @@ export default function Sidebar({
   const currentAccount =
     me.accounts.find((a) => a.id === accountId) ?? me.accounts[0];
 
+  const [dismissed, setDismissed] = useState<Record<string, boolean>>({});
+  const dismissKey = `yir_closed_${accountId}_${REVIEW_YEAR}`;
+  const hasWrapped = !!storedReview(me.ui_settings, accountId);
+  function dismissWrapped() {
+    setDismissed((prev) => ({ ...prev, [dismissKey]: true }));
+    void api("/api/v1/profile", { method: "PUT", json: { profile: { ui_settings: { [dismissKey]: true } } } })
+      .catch(() => setDismissed((prev) => ({ ...prev, [dismissKey]: false })));
+  }
   const [inboxes, setInboxes] = useState<Inbox[]>([]);
   const [labels, setLabels] = useState<Label[]>([]);
   const [teams, setTeams] = useState<Team[]>([]);
@@ -381,11 +391,6 @@ export default function Sidebar({
             label: "Monitors",
             to: `${acctPrefix}/reports/monitors`,
           },
-          {
-            name: "Reports Year In Review",
-            label: "Year in Review",
-            to: `${acctPrefix}/reports/year-in-review`,
-          },
         ],
       },
 
@@ -675,12 +680,20 @@ export default function Sidebar({
           </ul>
         </nav>
 
+        {hasWrapped && !isCollapsed && me.ui_settings?.[dismissKey] !== true && !dismissed[dismissKey] && (
+          <div className="mx-2 mb-2 flex items-start gap-2 rounded-xl border border-n-violet-5 bg-n-violet-3 p-3">
+            <Link to={reviewPath(accountId)} className="flex-1 rounded text-sm font-medium hover:underline focus-visible:outline" onClick={onCloseMobile}>Your {REVIEW_YEAR}, wrapped</Link>
+            <button type="button" onClick={dismissWrapped} aria-label="Dismiss Wrapped banner" className="rounded p-1 hover:bg-n-alpha-1 focus-visible:outline"><X size={14} /></button>
+          </div>
+        )}
+
         {/* Bottom Profile section */}
         <section className="mt-auto shrink-0 border-t border-n-weak p-1">
           <SidebarProfileMenu
             me={me}
             accountId={accountId}
             isCollapsed={isCollapsed}
+            onOpenWrapped={hasWrapped ? onCloseMobile ?? (() => {}) : undefined}
             onOpenShortcuts={onOpenShortcuts}
           />
         </section>

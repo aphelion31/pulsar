@@ -1002,10 +1002,62 @@ async fn assistants_playground(
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    let config = &body["playground_config"];
+    let scenario_ids: Vec<i64> = config["scenario_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .take(25)
+        .collect();
+    let saved: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT title, description, instruction FROM captain_scenarios
+         WHERE account_id = $1 AND assistant_id = $2 AND id = ANY($3) AND enabled ORDER BY id",
+    )
+    .bind(account_id)
+    .bind(id)
+    .bind(&scenario_ids)
+    .fetch_all(&st.db)
+    .await?;
+    let scenario_context = saved
+        .iter()
+        .map(|(title, description, instruction)| {
+            (
+                title.as_deref(),
+                description.as_deref(),
+                instruction.as_deref(),
+            )
+        })
+        .chain(
+            config["temporary_scenarios"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(25)
+                .map(|draft| {
+                    (
+                        draft["title"].as_str(),
+                        draft["description"].as_str(),
+                        draft["instruction"].as_str(),
+                    )
+                }),
+        )
+        .filter_map(|(title, description, instruction)| {
+            let (title, description, instruction) =
+                (title?.trim(), description?.trim(), instruction?.trim());
+            if title.is_empty() || description.is_empty() || instruction.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "\nScenario: {title}\nWhen: {description}\nInstructions: {instruction}"
+            ))
+        })
+        .collect::<String>();
+
     let mut messages = vec![json!({
         "role": "system",
         "content": format!(
-            "You are {name}, a helpful support assistant. {desc}\n\nKnowledge base:\n{faq_ctx}"
+            "You are {name}, a helpful support assistant. {desc}{scenario_context}\n\nKnowledge base:\n{faq_ctx}"
         ),
     })];
     if let Some(hist) = body.get("message_history").and_then(Value::as_array) {
@@ -1680,10 +1732,7 @@ async fn scenarios_tool_suggestions(
     )
     .await?
     .0;
-    let available = tools_val["payload"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let available = tools_val["payload"].as_array().cloned().unwrap_or_default();
 
     // Strip existing markdown tool links `[@Title](tool://id)` and collect already-linked IDs.
     let mut linked_ids = std::collections::HashSet::new();
@@ -1693,7 +1742,7 @@ async fn scenarios_tool_suggestions(
         unlinked.push_str(&rest[..start]);
         let after = &rest[start + 2..];
         if let Some(mid) = after.find("](tool://") {
-            let after_scheme = &after[mid + 8..];
+            let after_scheme = &after[mid + "](tool://".len()..];
             if let Some(end) = after_scheme.find(')') {
                 linked_ids.insert(after_scheme[..end].to_string());
                 rest = &after_scheme[end + 1..];
@@ -1718,7 +1767,12 @@ async fn scenarios_tool_suggestions(
         if linked_ids.contains(tid) || !seen_ids.insert(tid.to_string()) {
             continue;
         }
-        for candidate in [title, tid] {
+        let alias = if tid == "handoff" {
+            "hand off to a human"
+        } else {
+            ""
+        };
+        for candidate in [title, tid, alias] {
             let needle = candidate.trim().to_ascii_lowercase();
             if needle.is_empty() {
                 continue;
@@ -2052,16 +2106,41 @@ async fn documents_destroy(
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
-    let n = sqlx::query("DELETE FROM captain_documents WHERE id = $1 AND account_id = $2")
-        .bind(id)
+    // Preserve the controller's 404 for a missing document, but tolerate a concurrent delete.
+    sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM captain_documents WHERE id = $1 AND account_id = $2",
+    )
+    .bind(id)
+    .bind(account_id)
+    .fetch_one(&st.db)
+    .await?;
+    delete_documents(&st.db, account_id, &[id]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// Lock documents before deleting their polymorphic FAQs, which have no foreign key.
+async fn delete_documents(db: &PgPool, account_id: i64, ids: &[i64]) -> Result<u64, ApiError> {
+    let mut tx = db.begin().await?;
+    let locked: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM captain_documents WHERE account_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(ids)
+    .fetch_all(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM captain_assistant_responses WHERE account_id = $1 AND documentable_type = 'Captain::Document' AND documentable_id = ANY($2)")
         .bind(account_id)
-        .execute(&st.db)
+        .bind(&locked)
+        .execute(&mut *tx)
+        .await?;
+    let n = sqlx::query("DELETE FROM captain_documents WHERE account_id = $1 AND id = ANY($2)")
+        .bind(account_id)
+        .bind(&locked)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    if n == 0 {
-        return Err(ApiError::not_found());
-    }
-    Ok(StatusCode::NO_CONTENT)
+    tx.commit().await?;
+    Ok(n)
 }
 
 // ============================================================================
@@ -2628,14 +2707,7 @@ async fn bulk_actions_create(
         }
         "AssistantDocument" => match status_cmd {
             "delete" => {
-                let n = sqlx::query(
-                    "DELETE FROM captain_documents WHERE account_id = $1 AND id = ANY($2)",
-                )
-                .bind(account_id)
-                .bind(&ids)
-                .execute(&st.db)
-                .await?
-                .rows_affected();
+                let n = delete_documents(&st.db, account_id, &ids).await?;
                 Ok(Json(json!({ "count": n })))
             }
             "sync" => {

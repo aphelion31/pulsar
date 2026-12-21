@@ -590,12 +590,28 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/pulsar".into());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("year-in-review") {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                        .bind("600s")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        return reports::year_in_review_task(&db, &args[2..]).await;
+    }
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&url)
         .await?;
 
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("seed") {
         return seed::run(&db, &args[2..]).await;
     }
