@@ -526,12 +526,25 @@ async fn account_user_create(
     let uid = v["user_id"]
         .as_i64()
         .ok_or_else(|| ApiError::bad("user_id is required"))?;
-    permit(&db, app, "User", uid).await?;
     let role = match v["role"].as_str().unwrap_or("agent") {
         "agent" => 0i32,
         "administrator" => 1,
         _ => return Err(ApiError::bad("invalid role")),
     };
+    // Existing memberships can be updated by an app that manages the account.
+    let existing: Option<Value> = sqlx::query_scalar(
+        "UPDATE account_users SET role = $3, updated_at = now() WHERE account_id = $1 AND user_id = $2
+         RETURNING to_jsonb(account_users) || jsonb_build_object('role', CASE role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END)",
+    )
+    .bind(id)
+    .bind(uid)
+    .bind(role)
+    .fetch_optional(&db)
+    .await?;
+    if let Some(existing) = existing {
+        return Ok(Json(existing));
+    }
+    permit(&db, app, "User", uid).await?;
     let result:Value=sqlx::query_scalar("INSERT INTO account_users(account_id,user_id,role,created_at,updated_at) VALUES($1,$2,$3,now(),now()) ON CONFLICT(account_id,user_id) DO UPDATE SET role=EXCLUDED.role,updated_at=now() RETURNING to_jsonb(account_users) || jsonb_build_object('role',CASE role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END)").bind(id).bind(uid).bind(role).fetch_one(&db).await?;
     Ok(Json(result))
 }

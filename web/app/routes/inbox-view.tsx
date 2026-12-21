@@ -42,7 +42,7 @@ type ConversationDetail = {
 };
 
 export default function InboxViewRoute() {
-  const { accountId, subscribe } = useOutletContext<ShellCtx>();
+  const { accountId, subscribe, setSelectedConversation } = useOutletContext<ShellCtx>();
   const { id: selectedId } = useParams();
   const navigate = useNavigate();
   const base = `${acct(accountId)}/notifications`;
@@ -109,6 +109,11 @@ export default function InboxViewRoute() {
   const activeConvId =
     activeItem?.primary_actor?.id ??
     (activeItem && selectedId ? Number(selectedId) : null);
+
+  useEffect(() => {
+    setSelectedConversation(activeConvId ?? undefined);
+    return () => setSelectedConversation();
+  }, [activeConvId, setSelectedConversation]);
 
   useEffect(() => {
     if (!activeConvId) {

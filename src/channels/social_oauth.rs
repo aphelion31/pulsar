@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, header::SET_COOKIE},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::{
     ar_encryption,
     channels::facebook::{find_or_create_social_contact, find_or_create_social_conversation},
-    common::{ApiResult, AppState, CurrentUser, require_account},
+    common::{ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth},
     conversations::insert_message,
     events::Event,
 };
@@ -66,23 +66,23 @@ async fn tiktok_auth(
     user: CurrentUser,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> ApiResult<impl IntoResponse> {
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
     let client_key = std::env::var("TIKTOK_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let state = sign_state(account_id, body["return_to"].as_str().unwrap_or("web"));
+    let (state, cookie) = start_connection_oauth("tiktok", base, json!({"account_id": account_id, "extra": body["return_to"].as_str().unwrap_or("web")}));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_key", &client_key);
     ser.append_pair("response_type", "code");
     ser.append_pair("scope", "user.info.basic,im.message.send,im.message.read");
     ser.append_pair("redirect_uri", &format!("{base}/tiktok/callback"));
     ser.append_pair("state", &state);
-    Ok(Json(json!({
+    Ok(([(SET_COOKIE, cookie)], Json(json!({
         "success": true,
         "url": format!("https://www.tiktok.com/v2/auth/authorize/?{}", ser.finish()),
-    })))
+    }))))
 }
 
 async fn twitter_auth(
@@ -110,13 +110,13 @@ async fn google_auth(
     user: CurrentUser,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> ApiResult<impl IntoResponse> {
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
     let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let state = sign_state(account_id, body["email"].as_str().unwrap_or(""));
+    let (state, cookie) = start_connection_oauth("google", base, json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &client_id);
     ser.append_pair("redirect_uri", &format!("{base}/google/callback"));
@@ -125,10 +125,10 @@ async fn google_auth(
     ser.append_pair("access_type", "offline");
     ser.append_pair("prompt", "consent");
     ser.append_pair("state", &state);
-    Ok(Json(json!({
+    Ok(([(SET_COOKIE, cookie)], Json(json!({
         "success": true,
         "url": format!("https://accounts.google.com/o/oauth2/v2/auth?{}", ser.finish()),
-    })))
+    }))))
 }
 
 async fn microsoft_auth(
@@ -136,13 +136,13 @@ async fn microsoft_auth(
     user: CurrentUser,
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
-) -> ApiResult {
+) -> ApiResult<impl IntoResponse> {
     require_account(&st.db, &user, account_id)
         .await?
         .require_admin()?;
     let client_id = std::env::var("AZURE_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let state = sign_state(account_id, body["email"].as_str().unwrap_or(""));
+    let (state, cookie) = start_connection_oauth("microsoft", base, json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &client_id);
     ser.append_pair("redirect_uri", &format!("{base}/microsoft/callback"));
@@ -150,22 +150,31 @@ async fn microsoft_auth(
     ser.append_pair("scope", "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send User.Read");
     ser.append_pair("prompt", "select_account");
     ser.append_pair("state", &state);
-    Ok(Json(json!({
+    Ok(([(SET_COOKIE, cookie)], Json(json!({
         "success": true,
         "url": format!("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?{}", ser.finish()),
-    })))
+    }))))
 }
 
 // ---------- OAuth callbacks ----------
 
 async fn tiktok_callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let base = st.frontend_url.trim_end_matches('/');
-    let Some((account_id, _)) = q.get("state").and_then(|s| verify_state(s)) else {
-        return Redirect::temporary(&format!("{base}/app/login")).into_response();
+    let Some(claims) = connection_oauth_claims("tiktok", &headers, q.get("state")) else {
+        return StatusCode::BAD_REQUEST.into_response();
     };
+    let Some(account_id) = claims["account_id"].as_i64() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = tiktok_callback_inner(&st, q, account_id).await;
+    consume_connection_oauth("tiktok", &st.frontend_url, response)
+}
+
+async fn tiktok_callback_inner(st: &AppState, q: HashMap<String, String>, account_id: i64) -> Response {
+    let base = st.frontend_url.trim_end_matches('/');
     let Some(code) = q.get("code").filter(|s| !s.is_empty()) else {
         return Redirect::temporary(&format!(
             "{base}/app/accounts/{account_id}/settings/inboxes/new/tiktok?error_type=missing_code"
@@ -296,11 +305,20 @@ async fn twitter_callback(
 
 async fn google_callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    oauth_email_callback(
+    let Some(claims) = connection_oauth_claims("google", &headers, q.get("state")) else {
+        return Redirect::temporary("/").into_response();
+    };
+    let Some(account_id) = claims["account_id"].as_i64() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = oauth_email_callback(
         &st,
         q,
+        account_id,
+        claims["extra"].as_str().unwrap_or_default(),
         "google",
         "https://oauth2.googleapis.com/token",
         "imap.gmail.com",
@@ -308,16 +326,26 @@ async fn google_callback(
         "smtp.gmail.com",
         587,
     )
-    .await
+    .await;
+    consume_connection_oauth("google", &st.frontend_url, response)
 }
 
 async fn microsoft_callback(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    oauth_email_callback(
+    let Some(claims) = connection_oauth_claims("microsoft", &headers, q.get("state")) else {
+        return Redirect::temporary("/").into_response();
+    };
+    let Some(account_id) = claims["account_id"].as_i64() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let response = oauth_email_callback(
         &st,
         q,
+        account_id,
+        claims["extra"].as_str().unwrap_or_default(),
         "microsoft",
         "https://login.microsoftonline.com/common/oauth2/v2.0/token",
         "outlook.office365.com",
@@ -325,13 +353,16 @@ async fn microsoft_callback(
         "smtp.office365.com",
         587,
     )
-    .await
+    .await;
+    consume_connection_oauth("microsoft", &st.frontend_url, response)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn oauth_email_callback(
     st: &AppState,
     q: HashMap<String, String>,
+    account_id: i64,
+    hint_email: &str,
     provider: &str,
     default_token_url: &str,
     imap_host: &str,
@@ -340,9 +371,6 @@ async fn oauth_email_callback(
     smtp_port: i32,
 ) -> Response {
     let base = st.frontend_url.trim_end_matches('/');
-    let Some((account_id, hint_email)) = q.get("state").and_then(|s| verify_state(s)) else {
-        return Redirect::temporary(&format!("{base}/app/login")).into_response();
-    };
     let Some(code) = q.get("code").filter(|s| !s.is_empty()) else {
         return Redirect::temporary(&format!(
             "{base}/app/accounts/{account_id}/settings/inboxes/new/email"
@@ -395,7 +423,7 @@ async fn oauth_email_callback(
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .or_else(|| (!hint_email.is_empty()).then_some(hint_email))
+        .or_else(|| (!hint_email.is_empty()).then(|| hint_email.to_owned()))
         .unwrap_or_else(|| format!("{provider}@oauth.local"));
     let cfg = json!({
         "access_token": access_token,

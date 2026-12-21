@@ -1,291 +1,118 @@
-import { ArrowLeft, Calendar, Flame, MessageSquare, Share2, Sparkles } from "lucide-react";
+import { ArrowLeft, Bot, Copy, Download } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useOutletContext } from "react-router";
 import Button from "~/components/next/Button";
-import { api } from "~/lib/api";
-import { t } from "~/lib/i18n";
+import { REVIEW_YEAR, reviewStats, storedReview } from "~/lib/yearInReview";
 import type { ShellCtx } from "./shell";
-import { formatTime } from "./reports";
 
-type YearInReviewData = {
-  year: number;
-  total_conversations: number;
-  replies_sent?: number | null;
-  private_notes_sent?: number | null;
-  resolved_conversations?: number | null;
-  busiest_day: { date: string; count: number } | null;
-  busiest_hour?: number | null;
-  avg_first_response_seconds?: number | null;
-  csat?: { total: number; average_rating: number; five_star_count: number } | null;
-  support_personality?: { avg_response_time_seconds: number };
-};
+const themes = ["bg-n-violet-3", "bg-n-teal-3", "bg-n-amber-3", "bg-n-blue-3"];
 
-function volumeComparison(total: number): string {
-  if (total < 50) return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.0_50");
-  if (total < 100) return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.50_100");
-  if (total < 500) return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.100_500");
-  if (total < 2000) return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.500_2000");
-  if (total < 10000) return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.2000_10000");
-  return t("YEAR_IN_REVIEW.CONVERSATIONS.COMPARISON.10000_PLUS");
-}
-
-function busiestComparison(count: number): string {
-  if (count < 5) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.0_5");
-  if (count < 10) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.5_10");
-  if (count < 25) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.10_25");
-  if (count < 50) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.25_50");
-  if (count < 100) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.50_100");
-  if (count < 500) return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.100_500");
-  return t("YEAR_IN_REVIEW.BUSIEST_DAY.COMPARISON.500_PLUS");
-}
-
-function personalityCopy(avgSeconds: number): string {
-  const formatted = formatTime(avgSeconds);
-  if (avgSeconds <= 120) return t("YEAR_IN_REVIEW.PERSONALITY.MESSAGES.SWIFT_HELPER", { time: formatted });
-  if (avgSeconds <= 600) return t("YEAR_IN_REVIEW.PERSONALITY.MESSAGES.QUICK_RESPONDER", { time: formatted });
-  if (avgSeconds <= 3600) return t("YEAR_IN_REVIEW.PERSONALITY.MESSAGES.STEADY_SUPPORT", { time: formatted });
-  return t("YEAR_IN_REVIEW.PERSONALITY.MESSAGES.THOUGHTFUL_ADVISOR", { time: formatted });
+function ShareCard({ stats }: { stats: ReturnType<typeof reviewStats> }) {
+  const [message, setMessage] = useState("");
+  async function share(copy: boolean) {
+    setMessage("");
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1120;
+      canvas.height = 160 + stats.length * 66;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable");
+      ctx.fillStyle = "#efe7ff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#241348";
+      ctx.font = "bold 54px system-ui";
+      ctx.fillText(`Your ${REVIEW_YEAR}, wrapped`, 60, 100);
+      ctx.font = "32px system-ui";
+      stats.forEach(({ label, value }, i) => {
+        const y = 176 + i * 66;
+        ctx.textAlign = "left";
+        ctx.fillText(label, 60, y);
+        ctx.textAlign = "right";
+        ctx.fillText(value, 1060, y);
+      });
+      const blob = await new Promise<Blob>((resolve, reject) => canvas.toBlob((png) => png ? resolve(png) : reject(new Error("PNG unavailable"))));
+      if (copy) {
+        await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+        setMessage("Image copied");
+      } else {
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `pulsar-wrapped-${REVIEW_YEAR}.png`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setMessage("Image downloaded");
+      }
+    } catch {
+      setMessage(copy ? "Could not copy the image. Try downloading it instead." : "Could not download the image.");
+    }
+  }
+  return <>
+    <dl className="grid gap-3 sm:grid-cols-2">
+      {stats.map((stat) => <div key={stat.id} className="rounded-xl border border-n-weak bg-n-solid-1 p-4"><dt className="text-sm text-n-slate-11">{stat.label}</dt><dd className="text-2xl font-semibold">{stat.value}</dd></div>)}
+    </dl>
+    <div className="flex flex-wrap items-center gap-2">
+      <Button sm outline slate onClick={() => void share(false)}><Download size={16} /> Download image</Button>
+      <Button sm outline slate onClick={() => void share(true)}><Copy size={16} /> Copy image</Button>
+      <p role="status" className="text-sm">{message}</p>
+    </div>
+  </>;
 }
 
 export default function YearInReviewReport() {
-  const { accountId } = useOutletContext<ShellCtx>();
-  const currentYear = new Date().getFullYear();
-  const years = [currentYear, currentYear - 1, currentYear - 2];
-  const [year, setYear] = useState<number>(currentYear);
-  const [slide, setSlide] = useState(0);
-  const [data, setData] = useState<YearInReviewData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [copied, setCopied] = useState(false);
+  const { me, accountId } = useOutletContext<ShellCtx>();
+  return <Wrapped key={accountId} me={me} accountId={accountId} />;
+}
 
+function Wrapped({ me, accountId }: Pick<ShellCtx, "me" | "accountId">) {
+  const data = storedReview(me.ui_settings, accountId);
+  const stats = data ? reviewStats(data) : [];
+  const slides = [
+    { id: "intro", label: me.available_name ? `Look back, ${me.available_name}` : "Look back on your year", value: `${REVIEW_YEAR}` },
+    ...stats,
+    { id: "summary", label: "Your year at a glance", value: "Wrapped" },
+  ];
+  const [index, setIndex] = useState(0);
+  const last = slides.length - 1;
+  const current = slides[Math.min(index, last)];
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError("");
-    api<YearInReviewData>(`/api/v2/accounts/${accountId}/year_in_review?year=${year}`)
-      .then((res) => {
-        if (active) setData(res);
-      })
-      .catch((e) => {
-        if (active) setError(e instanceof Error ? e.message : t("YEAR_IN_REVIEW.ERROR"));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [accountId, year]);
-
-  async function shareSummary() {
     if (!data) return;
-    const avgSec = data.avg_first_response_seconds ?? data.support_personality?.avg_response_time_seconds ?? 0;
-    const summary = [
-      t("YEAR_IN_REVIEW.SHARE_MODAL.SHARE_TITLE", { year: data.year }),
-      `${t("YEAR_IN_REVIEW.CONVERSATIONS.TITLE")} ${data.total_conversations} ${t("YEAR_IN_REVIEW.CONVERSATIONS.SUBTITLE")}`,
-      data.busiest_day ? `${t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE")} ${data.busiest_day.date} (${data.busiest_day.count})` : "",
-      personalityCopy(avgSec),
-    ]
-      .filter(Boolean)
-      .join("\n");
-    try {
-      await navigator.clipboard.writeText(summary);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 2500);
-    } catch {
-      setCopied(false);
-    }
-  }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if ((event.target as HTMLElement | null)?.closest("input,textarea,select,[contenteditable=true]")) return;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        setIndex((i) => Math.max(0, Math.min(last, i + (event.key === "ArrowRight" ? 1 : -1))));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [data, last]);
 
-  const avgSec = data?.avg_first_response_seconds ?? data?.support_personality?.avg_response_time_seconds ?? null;
-
-  const cards = data
-    ? [
-        {
-          id: "conversations",
-          icon: MessageSquare,
-          eyebrow: t("YEAR_IN_REVIEW.CONVERSATIONS.TITLE"),
-          headline: `${data.total_conversations.toLocaleString()} ${t("YEAR_IN_REVIEW.CONVERSATIONS.SUBTITLE")}`,
-          body: data.total_conversations === 0 ? t("YEAR_IN_REVIEW.CONVERSATIONS.FALLBACK") : volumeComparison(data.total_conversations),
-          accent: "from-blue-600 to-indigo-700",
-        },
-        ...(data.replies_sent != null
-          ? [
-              {
-                id: "replies",
-                icon: MessageSquare,
-                eyebrow: "Replies sent",
-                headline: `${data.replies_sent.toLocaleString()} replies`,
-                body:
-                  data.private_notes_sent != null
-                    ? `${data.private_notes_sent.toLocaleString()} private notes & ${data.resolved_conversations ?? 0} resolved conversations`
-                    : "Outgoing customer replies in UTC",
-                accent: "from-cyan-600 to-blue-700",
-              },
-            ]
-          : []),
-        ...(data.busiest_day
-          ? [
-              {
-                id: "busiest",
-                icon: Flame,
-                eyebrow: t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE"),
-                headline: data.busiest_day.date,
-                body: `${t("YEAR_IN_REVIEW.BUSIEST_DAY.MESSAGE", { count: data.busiest_day.count })} ${busiestComparison(data.busiest_day.count)}${data.busiest_hour != null ? ` · Peak hour ${String(data.busiest_hour).padStart(2, "0")}:00 UTC` : ""}`,
-                accent: "from-amber-500 to-rose-600",
-              },
-            ]
-          : []),
-        ...(avgSec != null
-          ? [
-              {
-                id: "personality",
-                icon: Sparkles,
-                eyebrow: t("YEAR_IN_REVIEW.PERSONALITY.TITLE"),
-                headline: formatTime(avgSec),
-                body: personalityCopy(avgSec),
-                accent: "from-teal-500 to-emerald-700",
-              },
-            ]
-          : []),
-        ...(data.csat
-          ? [
-              {
-                id: "csat",
-                icon: Sparkles,
-                eyebrow: "CSAT",
-                headline: `${data.csat.average_rating} / 5.0`,
-                body: `${data.csat.total} ratings (${data.csat.five_star_count} five-star)`,
-                accent: "from-emerald-500 to-teal-700",
-              },
-            ]
-          : []),
-        {
-          id: "thankyou",
-          icon: Calendar,
-          eyebrow: `${data.year}`,
-          headline: t("YEAR_IN_REVIEW.THANK_YOU.TITLE", { year: data.year }),
-          body: t("YEAR_IN_REVIEW.THANK_YOU.MESSAGE", { nextYear: data.year + 1 }),
-          accent: "from-violet-600 to-fuchsia-700",
-        },
-      ]
-    : [];
-
-  const activeCard = cards[slide] ?? cards[0];
-
-  return (
-    <div className="h-full overflow-auto bg-n-background p-6 text-n-slate-12">
-      <div className="mx-auto max-w-4xl space-y-6">
-        <header className="flex flex-wrap items-center justify-between gap-4 border-b border-n-weak pb-4">
-          <div className="flex items-center gap-3">
-            <Link
-              to={`/accounts/${accountId}/reports`}
-              className="inline-flex items-center gap-1.5 text-sm text-n-slate-11 hover:text-n-slate-12"
-            >
-              <ArrowLeft className="size-4" />
-              <span>{t("REPORT.HEADER")}</span>
-            </Link>
-            <span className="text-n-slate-8">/</span>
-            <h1 className="font-inter-display text-xl font-semibold">
-              {t("YEAR_IN_REVIEW.TITLE")}
-            </h1>
+  return <div className="h-full overflow-auto bg-n-background p-6 text-n-slate-12">
+    <div className="mx-auto max-w-3xl space-y-5">
+      <header className="flex items-center gap-3">
+        <Link to={`/accounts/${accountId}/dashboard`} aria-label="Back to dashboard" className="rounded-lg p-2 hover:bg-n-alpha-1 focus-visible:outline"><ArrowLeft size={18} /></Link>
+        <h1 className="font-inter-display text-xl font-semibold">Your {REVIEW_YEAR}, wrapped</h1>
+      </header>
+      {!data ? <p>No prebuilt review is available for this account.</p> : <>
+        <div aria-live="polite" className={`flex min-h-64 flex-wrap items-center justify-center gap-5 rounded-2xl p-6 sm:p-10 ${themes[current.id === "summary" ? 0 : index % themes.length]}`}>
+          <Bot aria-hidden className="size-16 shrink-0 text-n-slate-12 sm:size-24" strokeWidth={1.25} />
+          <div className="min-w-0 rounded-2xl rounded-bl-sm bg-n-solid-1 p-5 sm:p-7">
+            <p className="text-sm font-medium text-n-slate-11">{current.label}</p>
+            <h2 className="break-words font-inter-display text-4xl font-bold sm:text-5xl">{current.value}</h2>
+            {"detail" in current && current.detail && <p className="mt-2 text-sm">{current.detail}</p>}
           </div>
-          <div className="flex items-center gap-3">
-            <select
-              aria-label="Year"
-              value={year}
-              onChange={(e) => {
-                setYear(Number(e.target.value));
-                setSlide(0);
-              }}
-              className="h-9 rounded-lg border border-n-weak bg-n-solid-1 px-3 text-sm text-n-slate-12"
-            >
-              {years.map((y) => (
-                <option key={y} value={y}>
-                  {y}
-                </option>
-              ))}
-            </select>
-            {data && (
-              <Button sm outline slate onClick={() => void shareSummary()} label={copied ? "Copied summary" : t("YEAR_IN_REVIEW.NAVIGATION.SHARE")}>
-                <Share2 className="size-3.5" />
-              </Button>
-            )}
+        </div>
+        <nav aria-label="Wrapped slides" className="flex flex-wrap items-center justify-between gap-3">
+          <Button sm outline slate disabled={index === 0} onClick={() => setIndex((i) => Math.max(0, i - 1))}>Previous</Button>
+          <div className="flex flex-wrap">
+            {slides.map((slide, i) => <button key={slide.id} type="button" aria-label={slide.label} aria-current={index === i ? "step" : undefined} onClick={() => setIndex(i)} className="rounded-lg px-1.5 py-3 focus-visible:outline"><span className={`block h-1.5 w-3 rounded-full ${i === index ? "bg-n-brand" : "bg-n-slate-7"}`} /></button>)}
           </div>
-        </header>
-
-        {error && (
-          <p role="alert" className="rounded-xl border border-n-ruby-7 bg-n-ruby-2 p-4 text-sm text-n-ruby-11">
-            {error}
-          </p>
-        )}
-
-        {loading ? (
-          <div className="rounded-2xl border border-n-weak bg-n-solid-2 p-10 text-center text-sm text-n-slate-11">
-            {t("YEAR_IN_REVIEW.LOADING")}
-          </div>
-        ) : activeCard && data ? (
-          <div className="space-y-6">
-            <div className={`rounded-2xl bg-gradient-to-br ${activeCard.accent} p-8 text-white shadow-lg`}>
-              <div className="mb-4 inline-flex size-11 items-center justify-center rounded-xl bg-white/15">
-                <activeCard.icon className="size-6" />
-              </div>
-              <p className="text-sm font-medium text-white/80">{activeCard.eyebrow}</p>
-              <h2 className="mt-2 font-inter-display text-3xl font-bold">{activeCard.headline}</h2>
-              <p className="mt-4 max-w-2xl text-base leading-relaxed text-white/90">{activeCard.body}</p>
-            </div>
-
-            <div className="flex items-center justify-between">
-              <Button
-                sm
-                slate
-                outline
-                disabled={slide === 0}
-                label={t("YEAR_IN_REVIEW.NAVIGATION.PREVIOUS")}
-                onClick={() => setSlide((s) => Math.max(0, s - 1))}
-              />
-              <div className="flex gap-2">
-                {cards.map((c, idx) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    aria-label={c.id}
-                    onClick={() => setSlide(idx)}
-                    className={`h-2 rounded-full transition-all ${
-                      idx === slide ? "w-6 bg-n-brand" : "w-2 bg-n-weak hover:bg-n-slate-8"
-                    }`}
-                  />
-                ))}
-              </div>
-              <Button
-                sm
-                solid
-                blue
-                disabled={slide >= cards.length - 1}
-                label={t("YEAR_IN_REVIEW.NAVIGATION.NEXT")}
-                onClick={() => setSlide((s) => Math.min(cards.length - 1, s + 1))}
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="rounded-xl border border-n-weak bg-n-solid-1 p-4">
-                <div className="text-xs text-n-slate-11">{t("YEAR_IN_REVIEW.CONVERSATIONS.SUBTITLE")}</div>
-                <div className="mt-1 text-2xl font-semibold">{data.total_conversations.toLocaleString()}</div>
-              </div>
-              <div className="rounded-xl border border-n-weak bg-n-solid-1 p-4">
-                <div className="text-xs text-n-slate-11">{t("YEAR_IN_REVIEW.BUSIEST_DAY.TITLE")}</div>
-                <div className="mt-1 text-2xl font-semibold">
-                  {data.busiest_day ? `${data.busiest_day.date} (${data.busiest_day.count})` : "—"}
-                </div>
-              </div>
-              <div className="rounded-xl border border-n-weak bg-n-solid-1 p-4">
-                <div className="text-xs text-n-slate-11">{t("YEAR_IN_REVIEW.PERSONALITY.TITLE")}</div>
-                <div className="mt-1 text-2xl font-semibold">{formatTime(avgSec ?? 0)}</div>
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </div>
+          <Button sm solid blue disabled={index >= last} onClick={() => setIndex((i) => Math.min(last, i + 1))}>Next</Button>
+        </nav>
+        {current.id === "summary" && <ShareCard stats={stats} />}
+      </>}
     </div>
-  );
+  </div>;
 }

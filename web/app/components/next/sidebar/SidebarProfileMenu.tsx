@@ -10,6 +10,7 @@ import {
   Settings,
   Shield,
   Sun,
+  Gift,
   User,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,6 +19,7 @@ import { Link, useNavigate } from "react-router";
 import Avatar from "~/components/next/Avatar";
 import { api, signOut, type Profile } from "~/lib/api";
 import { getLocale, setLocale, SUPPORTED_LOCALES } from "~/lib/i18n";
+import { REVIEW_YEAR, reviewPath } from "~/lib/yearInReview";
 import { getTheme, setTheme, type ThemeMode } from "~/lib/theme";
 import { openCommandBar } from "~/components/next/CommandBar";
 
@@ -25,6 +27,7 @@ export type SidebarProfileMenuProps = {
   me: Profile;
   accountId: number;
   isCollapsed?: boolean;
+  onOpenWrapped?: () => void;
   onOpenShortcuts?: () => void;
 };
 
@@ -39,6 +42,7 @@ export default function SidebarProfileMenu({
   accountId,
   isCollapsed = false,
   onOpenShortcuts,
+  onOpenWrapped,
 }: SidebarProfileMenuProps) {
   const [open, setOpen] = useState(false);
   const [availability, setAvailability] = useState<string>(
@@ -158,6 +162,7 @@ export default function SidebarProfileMenu({
             style={{ left: menuPos.left, bottom: menuPos.bottom, width: menuPos.width }}
             className="fixed z-[70] max-h-[calc(100dvh-5rem)] overflow-y-auto rounded-xl bg-n-solid-1 shadow-xl border border-n-weak p-2"
           >
+            {onOpenWrapped && <Link to={reviewPath(accountId)} onClick={() => { setOpen(false); onOpenWrapped(); }} className="mb-1 flex items-center gap-2 rounded-lg bg-n-violet-3 p-2 text-sm font-medium hover:bg-n-violet-4 focus-visible:outline"><Gift size={16} /> Your {REVIEW_YEAR}, wrapped</Link>}
             {/* Availability Switcher */}
             <div className="px-1.5 py-1.5 border-b border-n-weak mb-1.5">
               <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">

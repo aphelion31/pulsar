@@ -4,6 +4,7 @@ import { Link, useOutletContext, useParams } from "react-router";
 import { MetricHint } from "~/components/next/captain/MetricHint";
 import { Button } from "~/components/ui";
 import { acct, api } from "~/lib/api";
+import { resolveToolSuggestion, reviewScenarioTools, type ToolReview, type ToolSuggestion } from "~/lib/scenarioToolReview";
 import { t } from "~/lib/i18n";
 import type { ShellCtx } from "../shell";
 import { CaptainNav } from "./nav";
@@ -38,6 +39,13 @@ type InboxItem = { id: number; name: string; channel_type: string };
 
 export default function CaptainAssistantDetailRoute() {
   const { accountId } = useOutletContext<ShellCtx>();
+  const { assistantId } = useParams();
+  return <AssistantDetailForm key={`${accountId}:${assistantId}`} />;
+}
+
+function AssistantDetailForm() {
+  const { accountId, me } = useOutletContext<ShellCtx>();
+  const isAdmin = me.accounts.some((account) => account.id === accountId && account.role === "administrator");
   const { assistantId, tab = "overview" } = useParams();
   const [assistant, setAssistant] = useState<AssistantDetail | null>(null);
   const [stats, setStats] = useState<OverviewStats | null>(null);
@@ -50,6 +58,11 @@ export default function CaptainAssistantDetailRoute() {
   const [chatHistory, setChatHistory] = useState<{ role: "user" | "assistant"; content: string }[]>([]);
   const [chatInput, setChatInput] = useState("");
   const [chatBusy, setChatBusy] = useState(false);
+  const [draft, setDraft] = useState({ title: "", description: "", instruction: "", included: true });
+  const [review, setReview] = useState<ToolReview | null>(null);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [draftOpen, setDraftOpen] = useState(false);
+  const [savedPreview, setSavedPreview] = useState<number[]>([]);
   const [scTitle, setScTitle] = useState("");
   const [scInstruction, setScInstruction] = useState("");
   const [selectedInboxId, setSelectedInboxId] = useState("");
@@ -117,13 +130,51 @@ export default function CaptainAssistantDetailRoute() {
     try {
       const res = await api<{ message?: string }>(`${acct(accountId)}/captain/assistants/${assistantId}/playground`, {
         method: "POST",
-        json: { message_content: msg, message_history: chatHistory },
+        json: {
+          message_content: msg, message_history: chatHistory,
+          playground_config: {
+            scenario_ids: savedPreview,
+            temporary_scenarios: draft.included && draft.title.trim() && draft.description.trim() && draft.instruction.trim() ? [draft] : [],
+          },
+        },
       });
       setChatHistory([...nextHist, { role: "assistant", content: res.message || "(Queued response)" }]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Playground request failed");
     } finally {
       setChatBusy(false);
+    }
+  }
+
+  async function saveDraft(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isAdmin || !assistantId || savingDraft) return;
+    const scenario = { title: draft.title.trim(), description: draft.description.trim(), instruction: draft.instruction.trim(), enabled: true };
+    if (!scenario.title || !scenario.description || !scenario.instruction) return;
+    const path = `${acct(accountId)}/captain/assistants/${assistantId}/scenarios`;
+    setError("");
+    setSavingDraft(true);
+    try {
+      const next = await reviewScenarioTools(scenario.instruction, review, async () => (
+        await api<{ suggestions: ToolSuggestion[] }>(`${path}/tool_suggestions`, {
+          method: "POST", json: { instruction: scenario.instruction },
+        })
+      ).suggestions);
+      if (next) {
+        setDraft({ ...draft, instruction: next.instruction });
+        setReview(next);
+        return;
+      }
+      const saved = await api<Scenario>(path, { method: "POST", json: { scenario } });
+      setScenarios((items) => [saved, ...items]);
+      setSavedPreview((ids) => [...ids, saved.id]);
+      setDraft({ title: "", description: "", instruction: "", included: true });
+      setReview(null);
+      setDraftOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save scenario");
+    } finally {
+      setSavingDraft(false);
     }
   }
 
@@ -268,6 +319,32 @@ export default function CaptainAssistantDetailRoute() {
 
         {tab === "playground" && (
           <div className="flex flex-col rounded-xl border border-line bg-surface">
+            <div className="border-b border-line p-4">
+              <Button type="button" variant="quiet" aria-expanded={draftOpen} onClick={() => setDraftOpen(!draftOpen)}>
+                {draftOpen ? "Hide temporary scenario" : "Set up temporary scenario"}
+              </Button>
+              {draftOpen && <form onSubmit={saveDraft} className="mt-3">
+                <fieldset disabled={savingDraft} className="space-y-3">
+                  <input aria-label="Scenario title" placeholder="Scenario title" value={draft.title} required onChange={(e) => setDraft({ ...draft, title: e.target.value })} className="h-10 w-full rounded-lg border border-line bg-bg px-3 text-sm" />
+                  <textarea aria-label="Scenario description" placeholder="When this scenario applies" value={draft.description} required maxLength={500} onChange={(e) => setDraft({ ...draft, description: e.target.value })} className="w-full rounded-lg border border-line bg-bg p-3 text-sm" />
+                  <textarea aria-label="Scenario instructions" placeholder="Instructions" value={draft.instruction} required onChange={(e) => { setDraft({ ...draft, instruction: e.target.value }); setReview(null); }} className="w-full rounded-lg border border-line bg-bg p-3 text-sm" />
+                  {!!review?.suggestions.length && <div className="space-y-2 rounded-lg border border-line p-3 text-sm">
+                    <p className="font-medium">Review linked tools</p>
+                    {review.suggestions.map((item) => <div key={item.tool_id} className="flex flex-wrap items-center gap-2">
+                      <span className="mr-auto">{item.tool_title}</span>
+                      {[true, false].map((keep) => <Button key={String(keep)} type="button" variant="quiet" onClick={() => {
+                        const next = resolveToolSuggestion(review, item.tool_id, keep);
+                        setDraft({ ...draft, instruction: next.instruction });
+                        setReview(next);
+                      }}>{keep ? "Keep" : "Remove"}</Button>)}
+                    </div>)}
+                    <Button type="button" variant="quiet" onClick={() => setReview({ ...review, suggestions: [] })}>Keep all</Button>
+                  </div>}
+                  <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.included} onChange={(e) => setDraft({ ...draft, included: e.target.checked })} /> Include in test</label>
+                  {isAdmin && <Button type="submit" disabled={!draft.title.trim() || !draft.description.trim() || !draft.instruction.trim()}>{savingDraft ? "Checking or saving…" : "Add scenario permanently"}</Button>}
+                </fieldset>
+              </form>}
+            </div>
             <div className="max-h-[420px] min-h-[280px] space-y-3 overflow-y-auto p-5">
               {chatHistory.length === 0 ? (
                 <p className="text-sm text-ink-3">Send a test customer message to preview how this assistant responds.</p>

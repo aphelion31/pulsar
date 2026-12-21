@@ -1838,12 +1838,31 @@ fn note_to_json(n: &NoteRow) -> Value {
 }
 
 // GET /contacts/{id}/notes
+const NOTES_PER_PAGE: i64 = 20;
+
+#[derive(Deserialize)]
+struct NotesPage {
+    page: Option<String>,
+}
+
 async fn notes_index(
     Path((account_id, id)): Path<(i64, i64)>,
     user: CurrentUser,
     State(st): State<AppState>,
+    Query(q): Query<NotesPage>,
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
+    let page = q.page.and_then(|p| p.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let offset = (page - 1).saturating_mul(NOTES_PER_PAGE);
+
+    let total_count: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notes n WHERE n.account_id = c.account_id AND n.contact_id = c.id)
+         FROM contacts c WHERE c.account_id = $1 AND c.id = $2",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
 
     let rows = sqlx::query_as::<_, NoteRow>(
         "SELECT n.id, n.content, n.account_id, n.contact_id, n.user_id, n.created_at, n.updated_at,
@@ -1851,15 +1870,18 @@ async fn notes_index(
          FROM notes n
          LEFT JOIN users u ON u.id = n.user_id
          WHERE n.account_id = $1 AND n.contact_id = $2
-         ORDER BY n.created_at DESC",
+         ORDER BY n.created_at DESC, n.id DESC LIMIT $3 OFFSET $4",
     )
     .bind(account_id)
     .bind(id)
+    .bind(NOTES_PER_PAGE)
+    .bind(offset)
     .fetch_all(&st.db)
     .await?;
 
     let payload: Vec<Value> = rows.iter().map(note_to_json).collect();
-    Ok(Json(json!(payload)))
+    let total_pages = (total_count + NOTES_PER_PAGE - 1) / NOTES_PER_PAGE;
+    Ok(Json(json!({"payload": payload, "meta": {"total_count": total_count, "page": page, "total_pages": total_pages}})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2153,25 +2175,9 @@ pub(crate) async fn merge_contacts_in_tx(
     if base_id == mergee_id {
         return Ok(());
     }
-    let base: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
-        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
-           FROM contacts WHERE account_id = $1 AND id = $2",
-    )
-    .bind(account_id)
-    .bind(base_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-
-    let mergee: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
-        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
-           FROM contacts WHERE account_id = $1 AND id = $2",
-    )
-    .bind(account_id)
-    .bind(mergee_id)
-    .fetch_optional(&mut **tx)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
+    let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM contacts WHERE account_id = $1 AND id IN ($2, $3)")
+        .bind(account_id).bind(base_id).bind(mergee_id).fetch_one(&mut **tx).await?;
+    if valid != 2 { return Err(ApiError::not_found()); }
 
     // 1. Reassign conversations
     sqlx::query(
@@ -2199,53 +2205,32 @@ pub(crate) async fn merge_contacts_in_tx(
         .execute(&mut **tx)
         .await?;
 
-    // 3b (#17002): Clear verified sessions that reach a token-identified contact through a merge.
+    // Preserve individual sessions even when they share an inbox. Source IDs are unique per inbox.
+    sqlx::query("UPDATE contact_inboxes SET contact_id = $1 WHERE contact_id = $2")
+        .bind(base_id).bind(mergee_id).execute(&mut **tx).await?;
+
+    let base: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
+        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
+           FROM contacts WHERE account_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(base_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+
+    let mergee: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
+        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
+           FROM contacts WHERE account_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(mergee_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+
     let base_marks = base.verified_attributes.as_ref().unwrap_or(&Value::Null);
     let mergee_marks = mergee.verified_attributes.as_ref().unwrap_or(&Value::Null);
-    if crate::contact_identity::identity_verified(base_marks, base.identifier.as_deref()) {
-        crate::contact_identity::clear_verified_sessions_tx(tx, mergee_id, None).await?;
-    } else if crate::contact_identity::identity_verified(mergee_marks, mergee.identifier.as_deref())
-    {
-        crate::contact_identity::clear_verified_sessions_tx(tx, base_id, None).await?;
-    }
-
-    // 4. Reassign contact_inboxes (handling potential unique constraint collisions per inbox)
-    let mergee_inboxes: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id::bigint, inbox_id::bigint, source_id FROM contact_inboxes WHERE contact_id = $1",
-    )
-    .bind(mergee_id)
-    .fetch_all(&mut **tx)
-    .await?;
-
-    for (ci_id, inbox_id, _) in mergee_inboxes {
-        let exists_on_base: Option<i64> = sqlx::query_scalar(
-            "SELECT id::bigint FROM contact_inboxes WHERE contact_id = $1 AND inbox_id = $2",
-        )
-        .bind(base_id)
-        .bind(inbox_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-
-        if let Some(base_ci_id) = exists_on_base {
-            sqlx::query(
-                "UPDATE conversations SET contact_inbox_id = $1 WHERE contact_inbox_id = $2",
-            )
-            .bind(base_ci_id)
-            .bind(ci_id)
-            .execute(&mut **tx)
-            .await?;
-            sqlx::query("DELETE FROM contact_inboxes WHERE id = $1")
-                .bind(ci_id)
-                .execute(&mut **tx)
-                .await?;
-        } else {
-            sqlx::query("UPDATE contact_inboxes SET contact_id = $1 WHERE id = $2")
-                .bind(base_id)
-                .bind(ci_id)
-                .execute(&mut **tx)
-                .await?;
-        }
-    }
 
     // 5 (#16780): Verified values on mergee beat unverified values on base; stale marks on base are dropped.
     let (final_name, final_email, final_phone, final_identifier, merged_verified_marks) =
@@ -2295,7 +2280,7 @@ pub(crate) async fn merge_contacts_in_tx(
     .bind(final_name)
     .bind(final_email)
     .bind(final_phone)
-    .bind(final_identifier)
+    .bind(&final_identifier)
     .bind(&merged_additional)
     .bind(&merged_custom)
     .bind(&merged_verified_marks)
@@ -2303,6 +2288,10 @@ pub(crate) async fn merge_contacts_in_tx(
     .bind(base.id as i64)
     .execute(&mut **tx)
     .await?;
+
+    if crate::contact_identity::identity_verified(&merged_verified_marks, final_identifier.as_deref()) {
+        crate::contact_identity::clear_hmac_sessions_tx(tx, base_id).await?;
+    }
 
     Ok(())
 }

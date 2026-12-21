@@ -85,7 +85,6 @@ pub fn routes() -> Router<AppState> {
         // ReportPolicy#view?: every report handler above calls `require_report_viewer`.
         // year_in_review is per-user (YearInReviewsController has no report check)
         .route("/year_in_review", get(year_in_review_show))
-        .route("/year_in_review/build", axum::routing::post(year_in_review_build))
 }
 
 /// Chatwoot gates reports, summary_reports and live_reports with `authorize :report, :view?`:
@@ -2319,95 +2318,104 @@ async fn build_year_in_review_data(
     account_id: i64,
     user_id: i64,
     year: i32,
+    role: i32,
 ) -> Result<Value, ApiError> {
     let start = chrono::NaiveDate::from_ymd_opt(year, 1, 1)
         .ok_or_else(|| ApiError::bad("invalid year"))?
         .and_hms_opt(0, 0, 0)
         .unwrap();
-    let end = chrono::NaiveDate::from_ymd_opt(year, 12, 31)
+    let end = year
+        .checked_add(1)
+        .and_then(|next| chrono::NaiveDate::from_ymd_opt(next, 1, 1))
         .ok_or_else(|| ApiError::bad("invalid year"))?
-        .and_hms_opt(23, 59, 59)
+        .and_hms_opt(0, 0, 0)
         .unwrap();
 
     let total_conversations: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM conversations
-         WHERE account_id = $1 AND assignee_id = $2 AND created_at BETWEEN $3 AND $4",
+        "SELECT COUNT(*)::bigint FROM conversations c
+         WHERE account_id = $1 AND assignee_id = $2 AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))",
     )
     .bind(account_id as i32)
     .bind(user_id as i32)
     .bind(start)
     .bind(end)
+    .bind(role)
     .fetch_one(db)
     .await?;
 
     let replies_sent = skip_on_timeout(
         sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint FROM messages
+            "SELECT COUNT(*)::bigint FROM messages c
              WHERE account_id = $1 AND sender_type = 'User' AND sender_id = $2
                AND message_type = 1 AND NOT COALESCE(private, false)
-               AND created_at BETWEEN $3 AND $4",
+               AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))",
         )
         .bind(account_id as i32)
         .bind(user_id)
         .bind(start)
         .bind(end)
+        .bind(role)
         .fetch_one(db),
     )
     .await?;
 
     let private_notes_sent = skip_on_timeout(
         sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint FROM messages
+            "SELECT COUNT(*)::bigint FROM messages c
              WHERE account_id = $1 AND sender_type = 'User' AND sender_id = $2
                AND COALESCE(private, false)
-               AND created_at BETWEEN $3 AND $4",
+               AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))",
         )
         .bind(account_id as i32)
         .bind(user_id)
         .bind(start)
         .bind(end)
+        .bind(role)
         .fetch_one(db),
     )
     .await?;
 
     let resolved_conversations = skip_on_timeout(
         sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*)::bigint FROM reporting_events
+            "SELECT COUNT(*)::bigint FROM reporting_events c
              WHERE account_id = $1 AND name = 'conversation_resolved' AND user_id = $2
-               AND created_at BETWEEN $3 AND $4",
+               AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))",
         )
         .bind(account_id as i32)
         .bind(user_id as i32)
         .bind(start)
         .bind(end)
+        .bind(role)
         .fetch_one(db),
     )
     .await?;
 
     let busiest_day: Option<(chrono::NaiveDate, i64)> = sqlx::query_as(
-        "SELECT created_at::date, COUNT(*)::bigint FROM conversations
-         WHERE account_id = $1 AND assignee_id = $2 AND created_at BETWEEN $3 AND $4
+        "SELECT created_at::date, COUNT(*)::bigint FROM conversations c
+         WHERE account_id = $1 AND assignee_id = $2 AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))
          GROUP BY created_at::date ORDER BY COUNT(*) DESC, created_at::date ASC LIMIT 1",
     )
     .bind(account_id as i32)
     .bind(user_id as i32)
     .bind(start)
     .bind(end)
+    .bind(role)
     .fetch_optional(db)
     .await?;
 
     let busiest_hour = skip_on_timeout(async {
         sqlx::query_scalar::<_, Option<i32>>(
-            "SELECT EXTRACT(HOUR FROM created_at)::int FROM messages
+            "SELECT EXTRACT(HOUR FROM created_at)::int FROM messages c
              WHERE account_id = $1 AND sender_type = 'User' AND sender_id = $2
                AND message_type = 1 AND NOT COALESCE(private, false)
-               AND created_at BETWEEN $3 AND $4
+               AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))
              GROUP BY 1 ORDER BY COUNT(*) DESC, 1 ASC LIMIT 1",
         )
         .bind(account_id as i32)
         .bind(user_id)
         .bind(start)
         .bind(end)
+        .bind(role)
         .fetch_optional(db)
         .await
         .map(|opt| opt.flatten())
@@ -2417,14 +2425,15 @@ async fn build_year_in_review_data(
 
     let avg_first_response_seconds = skip_on_timeout(
         sqlx::query_scalar::<_, Option<f64>>(
-            "SELECT AVG(value)::float8 FROM reporting_events
+            "SELECT AVG(value_in_business_hours)::float8 FROM reporting_events c
              WHERE account_id = $1 AND name = 'first_response' AND user_id = $2
-               AND created_at BETWEEN $3 AND $4",
+               AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = c.inbox_id))",
         )
         .bind(account_id as i32)
         .bind(user_id as i32)
         .bind(start)
         .bind(end)
+        .bind(role)
         .fetch_one(db),
     )
     .await?
@@ -2434,13 +2443,14 @@ async fn build_year_in_review_data(
     let csat: Option<(i64, Option<f64>, i64)> = sqlx::query_as(
         "SELECT COUNT(*)::bigint, AVG(rating)::float8,
                 COUNT(*) FILTER (WHERE rating = 5)::bigint
-         FROM csat_survey_responses
-         WHERE account_id = $1 AND assigned_agent_id = $2 AND created_at BETWEEN $3 AND $4",
+         FROM csat_survey_responses c
+         WHERE account_id = $1 AND assigned_agent_id = $2 AND created_at >= $3 AND created_at < $4 AND ($5 = 1 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.user_id = $2 AND im.inbox_id = (SELECT inbox_id FROM conversations WHERE id = c.conversation_id AND account_id = $1)))",
     )
     .bind(account_id as i32)
     .bind(user_id as i32)
     .bind(start)
     .bind(end)
+    .bind(role)
     .fetch_optional(db)
     .await?;
 
@@ -2466,20 +2476,22 @@ async fn save_user_year_in_review(
     account_id: i64,
     user_id: i64,
     year: i32,
+    role: i32,
 ) -> Result<Value, ApiError> {
     let cache_key = format!("year_in_review_{account_id}_{year}");
-    let data = build_year_in_review_data(db, account_id, user_id, year).await?;
+    let data = build_year_in_review_data(db, account_id, user_id, year, role).await?;
     let mut tx = db.begin().await?;
     let _: i64 = sqlx::query_scalar("SELECT id::bigint FROM users WHERE id = $1 FOR UPDATE")
         .bind(user_id)
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
-        "UPDATE users SET ui_settings = COALESCE(ui_settings,'{}'::jsonb) || jsonb_build_object($1::text, $2::jsonb), updated_at = now() WHERE id = $3",
+        "UPDATE users SET ui_settings = COALESCE(ui_settings,'{}'::jsonb) || jsonb_build_object($1::text, $2::jsonb), updated_at = now() WHERE id = $3 AND EXISTS (SELECT 1 FROM account_users WHERE user_id = $3 AND account_id = $4)",
     )
     .bind(&cache_key)
     .bind(&data)
     .bind(user_id)
+    .bind(account_id)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2495,56 +2507,138 @@ async fn year_in_review_show(
     let _au = require_account(&st.db, &user, account_id).await?;
     let year: i32 = q.get("year").and_then(|y| y.parse().ok()).unwrap_or(2026);
     let cache_key = format!("year_in_review_{account_id}_{year}");
-    let cached: Option<Value> =
-        sqlx::query_scalar("SELECT ui_settings -> $1 FROM users WHERE id = $2")
-            .bind(&cache_key)
-            .bind(user.id)
-            .fetch_one(&st.db)
-            .await?;
-    if let Some(c) = cached.filter(|v| !v.is_null()) {
-        return Ok(Json(c));
-    }
-    let data = save_user_year_in_review(&st.db, account_id, user.id, year).await?;
-    Ok(Json(data))
+    let cached: Option<Value> = sqlx::query_scalar(
+        "SELECT u.ui_settings -> $1 FROM users u JOIN account_users au ON au.user_id = u.id
+         WHERE u.id = $2 AND au.account_id = $3",
+    )
+    .bind(&cache_key)
+    .bind(user.id)
+    .bind(account_id)
+    .fetch_one(&st.db)
+    .await?;
+    Ok(Json(
+        cached
+            .filter(|v| v.is_object())
+            .ok_or_else(ApiError::not_found)?,
+    ))
 }
 
-async fn year_in_review_build(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    Path(account_id): Path<i64>,
-    body: Option<Json<Value>>,
-) -> Result<(axum::http::StatusCode, Json<Value>), ApiError> {
-    require_account(&st.db, &user, account_id)
-        .await?
-        .require_admin()?;
-    let year: i32 = body
-        .as_ref()
-        .and_then(|Json(v)| v["year"].as_i64())
-        .map(|y| y as i32)
-        .unwrap_or(2026);
-    let user_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id::bigint FROM account_users WHERE account_id = $1 ORDER BY user_id",
-    )
-    .bind(account_id)
-    .fetch_all(&st.db)
-    .await?;
-    let db = st.db.clone();
-    tokio::spawn(async move {
-        for uid in user_ids {
-            if let Err(e) = save_user_year_in_review(&db, account_id, uid, year).await {
-                tracing::warn!(account_id, user_id = uid, year, error = ?e, "year_in_review build failed");
+pub async fn year_in_review_task(db: &PgPool, args: &[String]) -> anyhow::Result<()> {
+    let (action, year, from_id) = match args {
+        [action, year] if matches!(action.as_str(), "build" | "stats") => {
+            (action.as_str(), year, 1)
+        }
+        [action, year, from] if action == "build" => (action.as_str(), year, from.parse::<i64>()?),
+        _ => {
+            anyhow::bail!("usage: pulsar year-in-review build YEAR [FROM_ACCOUNT_ID] | stats YEAR")
+        }
+    };
+    let year = year.parse::<i32>()?;
+    anyhow::ensure!(
+        (1..9999).contains(&year) && from_id > 0,
+        "invalid year or account ID"
+    );
+    if action == "stats" {
+        let reviews: Vec<Value> = sqlx::query_scalar(
+            "SELECT entry.value FROM users CROSS JOIN LATERAL jsonb_each(
+                 CASE WHEN jsonb_typeof(ui_settings) = 'object' THEN ui_settings ELSE '{}'::jsonb END
+             ) entry WHERE entry.key ~ $1 AND jsonb_typeof(entry.value) = 'object'",
+        ).bind(format!("^year_in_review_[0-9]+_{year}$")).fetch_all(db).await?;
+        println!("{} reviews for {year}", reviews.len());
+        for metric in [
+            "total_conversations",
+            "replies_sent",
+            "private_notes_sent",
+            "resolved_conversations",
+            "busiest_day.count",
+            "busiest_hour",
+            "avg_first_response_seconds",
+            "csat.total",
+            "csat.average_rating",
+            "csat.five_star_count",
+        ] {
+            let mut values: Vec<f64> = reviews
+                .iter()
+                .filter_map(|review| {
+                    metric
+                        .split('.')
+                        .try_fold(review, |value, key| value.get(key))?
+                        .as_f64()
+                })
+                .collect();
+            values.sort_by(f64::total_cmp);
+            if let (Some(low), Some(high)) = (values.first(), values.last()) {
+                let n = values.len();
+                let percentiles = [10, 25, 50, 75, 90, 99]
+                    .map(|p| format!("p{p} {}", values[percentile_index(n, p)]));
+                let median = (values[(n - 1) / 2] + values[n / 2]) / 2.0;
+                let mean = values.iter().sum::<f64>() / n as f64;
+                println!(
+                    "{metric}: count {n}, low {low}, {}, median {median}, mean {mean:.1}, high {high}",
+                    percentiles.join(", ")
+                );
+            } else {
+                println!("{metric}: no data");
             }
         }
-    });
-    Ok((
-        axum::http::StatusCode::ACCEPTED,
-        Json(json!({ "status": "queued", "year": year })),
-    ))
+        return Ok(());
+    }
+    let accounts: Vec<i64> = sqlx::query_scalar(
+        "SELECT id::bigint FROM accounts WHERE status = $1 AND id >= $2 ORDER BY id",
+    )
+    .bind(0i32)
+    .bind(from_id)
+    .fetch_all(db)
+    .await?;
+    let started = std::time::Instant::now();
+    let mut built = 0;
+    let mut failures = Vec::new();
+    for account_id in accounts {
+        let members: Vec<(i64, i32)> = sqlx::query_as(
+            "SELECT user_id::bigint, COALESCE(role, 0) FROM account_users WHERE account_id = $1 ORDER BY user_id",
+        ).bind(account_id).fetch_all(db).await?;
+        println!("Account {account_id}: {} members", members.len());
+        for (user_id, role) in members {
+            println!("  Building user {user_id}");
+            let start = std::time::Instant::now();
+            match save_user_year_in_review(db, account_id, user_id, year, role).await {
+                Ok(_) => {
+                    built += 1;
+                    println!("  Done in {:.1}s", start.elapsed().as_secs_f64());
+                }
+                Err(error) => {
+                    failures.push((account_id, user_id, error));
+                    println!("  Failed after {:.1}s", start.elapsed().as_secs_f64());
+                }
+            }
+        }
+    }
+    println!(
+        "Built {built} members, {} failed in {:.1}s",
+        failures.len(),
+        started.elapsed().as_secs_f64()
+    );
+    if !failures.is_empty() {
+        anyhow::bail!("Failed account/user builds: {failures:?}");
+    }
+    Ok(())
+}
+
+fn percentile_index(len: usize, percentile: usize) -> usize {
+    ((len - 1) as f64 * (percentile as f64 / 100.0)).round() as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_percentile_uses_nearest_rank_over_zero_based_range() {
+        assert_eq!(percentile_index(1, 99), 0);
+        assert_eq!(percentile_index(4, 50), 2);
+        assert_eq!(percentile_index(4, 10), 0);
+        assert_eq!(percentile_index(4, 90), 3);
+    }
 
     #[test]
     fn parse_tz_offset_secs_accepts_numbers_and_strings_within_valid_range() {

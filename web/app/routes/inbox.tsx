@@ -1,3 +1,7 @@
+import { restoreConversationFilters } from "~/lib/conversationFilters";
+import { groupWithNext } from "~/lib/messageGrouping";
+import { ConversationSortMenu } from "~/components/next/conversation/ConversationSortMenu";
+import { EmailMessage } from "~/components/next/conversation/EmailMessage";
 // Inbox: 3-pane Chatwoot conversation view (list, thread + ReplyBox, collapsible ContactPanel).
 import {
   AlertCircle,
@@ -78,9 +82,13 @@ function dayDividerLabel(unixSecs: number): string {
 }
 
 export default function InboxRoute() {
-  const { me, accountId, subscribe } = useOutletContext<ShellCtx>();
+  const { me, accountId, subscribe, setSelectedConversation } = useOutletContext<ShellCtx>();
   const params = useParams();
   const conversationId = params.conversationId ?? params.conversation_id;
+  useEffect(() => {
+    setSelectedConversation(Number(conversationId) || undefined);
+    return () => setSelectedConversation();
+  }, [conversationId, setSelectedConversation]);
   const kind = useLocation().pathname.split("/")[3];
   const scope = params.inbox_id
     ? `&inbox_id=${params.inbox_id}`
@@ -104,8 +112,24 @@ export default function InboxRoute() {
           : `/accounts/${accountId}`;
   const nav = useNavigate();
   const [tab, setTab] = useState<Tab>("all");
-  const [status, setStatus] = useState("open");
-  const [sort, setSort] = useState("last_activity_at_desc");
+  const [lastMessageSort, setLastMessageSort] = useState(false);
+  const saved = me.ui_settings?.conversations_filter_by;
+  const [filters, setFilters] = useState(() => restoreConversationFilters(saved, true));
+  const { status, order_by: sort } = filters;
+  useEffect(() => {
+    let active = true;
+    api<{ features?: Record<string, boolean> }>(acct(accountId)).then((account) => {
+      if (!active) return;
+      const enabled = account.features?.last_message_sort === true;
+      setLastMessageSort(enabled);
+      setFilters((current) => restoreConversationFilters(current, enabled));
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [accountId]);
+  function saveFilters(next: typeof filters) {
+    setFilters(next);
+    void api("/api/v1/profile", { method: "PUT", json: { profile: { ui_settings: { conversations_filter_by: next } } } }).catch(() => {});
+  }
   const [list, setList] = useState<Conversation[]>([]);
   const [meta, setMeta] = useState<Meta | null>(null);
   const [inboxes, setInboxes] = useState<Record<number, Inbox>>({});
@@ -206,18 +230,7 @@ export default function InboxRoute() {
               {meta?.all_count ?? list.length}
             </span>
           </div>
-          <select
-            aria-label="Status"
-            value={status}
-            onChange={(e) => setStatus(e.target.value)}
-            className="h-7 rounded-lg border border-n-weak bg-n-background px-2 text-xs font-medium text-n-slate-12 focus:border-n-brand focus:outline-none"
-          >
-            <option value="open">Open</option>
-            <option value="resolved">Resolved</option>
-            <option value="pending">Pending</option>
-            <option value="snoozed">Snoozed</option>
-            <option value="all">All</option>
-          </select>
+          <ConversationSortMenu filters={filters} lastMessage={lastMessageSort} onChange={saveFilters} />
         </header>
 
         <div role="tablist" className="flex items-center gap-5 border-b border-n-weak px-4">
@@ -261,26 +274,7 @@ export default function InboxRoute() {
               </button>
             </div>
           </div>
-        ) : (
-          <label className="flex items-center gap-2 border-b border-n-weak px-4 py-1.5 text-xs text-n-slate-10">
-            <span>Sort</span>
-            <select
-              aria-label="Sort conversations"
-              value={sort}
-              onChange={(e) => setSort(e.target.value)}
-              className="min-w-0 flex-1 bg-transparent font-medium text-n-slate-11 focus:outline-none"
-            >
-              <option value="last_activity_at_desc">Last activity: Newest first</option>
-              <option value="last_activity_at_asc">Last activity: Oldest first</option>
-              <option value="created_at_desc">Created at: Newest first</option>
-              <option value="created_at_asc">Created at: Oldest first</option>
-              <option value="priority_desc">Priority: Highest first</option>
-              <option value="priority_asc">Priority: Lowest first</option>
-              <option value="waiting_since_asc">Pending Response: Longest first</option>
-              <option value="waiting_since_desc">Pending Response: Shortest first</option>
-            </select>
-          </label>
-        )}
+        ) : null}
 
         <ul className="m-0 min-h-0 flex-1 list-none overflow-y-auto">
           {!loading && list.length === 0 && (
@@ -889,6 +883,7 @@ export function Thread({
                   )}
                   <Bubble
                     m={m}
+                    grouped={groupWithNext(m, messages[idx + 1])}
                     quoted={quoted}
                     onReply={() => setReplyTo(m)}
                     onDelete={() => void deleteMessage(m.id)}
@@ -947,11 +942,13 @@ export function Thread({
 
 function Bubble({
   m,
+  grouped,
   quoted,
   onReply,
   onDelete,
 }: {
   m: Message;
+  grouped: boolean;
   quoted?: Message;
   onReply: () => void;
   onDelete: () => void;
@@ -1051,7 +1048,9 @@ function Bubble({
           </div>
         )}
 
-        {m.content && (
+        {m.content_attributes?.email?.html_content?.full && !m.content_attributes.deleted ? (
+          <EmailMessage html={m.content_attributes.email.html_content.full} />
+        ) : m.content && (
           m.content_attributes?.deleted ? (
             <p className="whitespace-pre-wrap break-words text-sm leading-relaxed italic opacity-65">
               {m.content}
@@ -1087,7 +1086,7 @@ function Bubble({
           )
         )}
 
-        <p
+        {!grouped && <p
           title={exactTimestamp(m.created_at, true)}
           className={`mt-1 flex items-center gap-1 font-mono text-[10px] ${
             out && !m.private ? "text-white/75" : "text-n-slate-10"
@@ -1096,7 +1095,8 @@ function Bubble({
           {m.private && <Lock className="size-2.5" />}
           {m.sender?.name && `${m.sender.name} • `}
           {clock(m.created_at)}
-        </p>
+          {out && !m.private && m.status && <span title={m.status} aria-label={m.status}>{m.status === "failed" ? <AlertCircle className="size-3" /> : <Check className="size-3" />}</span>}
+        </p>}
       </div>
     </li>
   );

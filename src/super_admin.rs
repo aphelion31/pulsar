@@ -360,28 +360,36 @@ async fn super_admin_logout(State(db): State<PgPool>, headers: HeaderMap) -> Api
 // Installation Onboarding
 // ============================================================================
 
-async fn onboarding_needed(db: &PgPool) -> Result<bool, ApiError> {
-    let super_admins: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE \"type\" = 'SuperAdmin'")
-            .fetch_one(db)
+async fn onboarding_needed(db: &mut sqlx::PgConnection) -> Result<bool, ApiError> {
+    let has_super_admin: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE \"type\" = 'SuperAdmin')")
+            .fetch_one(&mut *db)
             .await?;
-    if super_admins == 0 {
-        return Ok(true);
+    if has_super_admin {
+        sqlx::query(
+            "UPDATE installation_configs SET serialized_value = $1, updated_at = now()
+             WHERE name = 'INSTALLATION_ONBOARDING' AND serialized_value IS DISTINCT FROM $1",
+        )
+        .bind(json!({ "value": false }))
+        .execute(&mut *db)
+        .await?;
+        return Ok(false);
     }
     let cfg: Option<Value> = sqlx::query_scalar(
         "SELECT serialized_value FROM installation_configs WHERE name = 'INSTALLATION_ONBOARDING' ORDER BY created_at DESC LIMIT 1",
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let flag = cfg
         .as_ref()
         .and_then(|v| v.get("value").or(Some(v)))
         .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")));
-    Ok(flag == Some(true))
+    // Fresh Pulsar databases have no flag. An explicit false still disables setup.
+    Ok(flag.unwrap_or(true))
 }
 
 async fn onboarding_show(State(db): State<PgPool>, headers: HeaderMap) -> ApiResult<Response> {
-    let needed = onboarding_needed(&db).await?;
+    let needed = onboarding_needed(&mut *db.acquire().await?).await?;
     let wants_json = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -400,8 +408,16 @@ async fn onboarding_create(
     State(db): State<PgPool>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    if !onboarding_needed(&db).await? {
-        return Err(ApiError::forbidden());
+    let mut tx = db.begin().await?;
+    // Serialize competing first-run requests through the existence check and insert.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(-5_i32)
+        .bind(1_i32)
+        .execute(&mut *tx)
+        .await?;
+    if !onboarding_needed(&mut tx).await? {
+        tx.commit().await?;
+        return Ok(Redirect::to("/app/").into_response());
     }
     let u = body.get("user").filter(|v| v.is_object()).unwrap_or(&body);
     let company = u["company"]
@@ -431,7 +447,6 @@ async fn onboarding_create(
     let hash = auth::hash_password_async(password).await?;
     let (ff, ff1) = auth::default_feature_flags();
 
-    let mut tx = db.begin().await?;
     let uid: i64 = sqlx::query_scalar(
         "INSERT INTO users (provider, uid, encrypted_password, name, display_name, email, confirmed_at, pubsub_token, \"type\", created_at, updated_at, tokens)
          VALUES ('email', $1, $2, $3, $3, $1, now(), $4, 'SuperAdmin', now(), now(), '{}')
@@ -552,6 +567,7 @@ async fn instance_status_show(State(db): State<PgPool>, _sa: SuperAdminUser) -> 
             "Postgres alive": "true",
             "Postgres version": pg_version,
             "Database Migrations": "completed",
+            "Secret key base": crate::common::secret_key_base_status(),
         }
     })))
 }
