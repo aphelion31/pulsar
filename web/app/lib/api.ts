@@ -140,10 +140,11 @@ export type Message = {
   attachments?: Attachment[];
   echo_id?: string;
   content_type?: string;
+  status?: string;
   content_attributes?: {
     deleted?: boolean;
     in_reply_to?: number | null;
-    email?: { subject?: string; from?: string[]; to?: string[]; cc?: string[]; bcc?: string[] };
+    email?: { subject?: string; from?: string[]; to?: string[]; cc?: string[]; bcc?: string[]; html_content?: { full?: string } };
   };
 };
 export type Conversation = {

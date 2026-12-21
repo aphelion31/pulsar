@@ -961,6 +961,12 @@ pub(crate) async fn emit_conv_changed(
 ) -> Result<Conv, ApiError> {
     let c = reload(&st.db, id).await?;
     let data = conv_json(&st.db, &c).await;
+    let handoff = event == "conversation.status_changed"
+        && c.status == 0
+        && changed.as_ref().and_then(|change| change["status"]["previous_value"].as_i64()) == Some(2);
+    if handoff {
+        emit(st, &c, "conversation.bot_handoff", data.clone()).await;
+    }
     emit_changed(st, &c, event, data, changed).await;
     Ok(c)
 }
@@ -1201,7 +1207,12 @@ fn parse_filter(q: &[(String, String)]) -> Filter {
             Some("created_at_desc") => "c.created_at DESC, c.id DESC",
             Some("created_at_asc") => "c.created_at ASC, c.id ASC",
             Some("priority_desc") => "c.priority DESC NULLS LAST, c.last_activity_at DESC",
-            Some("priority_asc") => "c.priority ASC NULLS FIRST, c.last_activity_at DESC",
+            Some("priority_asc") => "c.priority ASC NULLS LAST, c.last_activity_at DESC",
+            Some("priority_desc_created_at_asc") => "c.priority DESC NULLS LAST, c.created_at ASC, c.id ASC",
+            Some("unread") => "(SELECT COUNT(*) FROM messages um WHERE um.conversation_id = c.id
+                AND um.account_id = c.account_id AND um.message_type = 0
+                AND (c.agent_last_seen_at IS NULL OR um.created_at > c.agent_last_seen_at)) DESC,
+                c.last_activity_at DESC, c.id DESC",
             Some("waiting_since_desc") => "c.waiting_since DESC NULLS LAST, c.id DESC",
             Some("waiting_since_asc") => "c.waiting_since ASC NULLS LAST, c.id ASC",
             _ => DEFAULT_SORT,
@@ -2101,9 +2112,10 @@ async fn assign(
         if let Some(a) = new {
             require_member(&st.db, account_id, a).await?;
         }
-        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2")
+        sqlx::query("UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3")
             .bind(new.map(|a| a as i32))
             .bind(c.id)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
         let agent = match new {
@@ -2126,7 +2138,7 @@ async fn assign(
             &st,
             c.id,
             "assignee.changed",
-            Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id })),
+            Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id, "assigned_user_id": new })),
         )
         .await?;
         return Ok(Json(agent));
@@ -3579,10 +3591,11 @@ async fn bulk_actions_create(
 
             if let Some(new_assignee) = assignee_opt {
                 sqlx::query(
-                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2",
+                    "UPDATE conversations SET assignee_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3",
                 )
                 .bind(new_assignee.map(|a| a as i32))
                 .bind(c.id)
+                .bind(account_id)
                 .execute(&st.db)
                 .await?;
                 if new_assignee != c.assignee_id {
@@ -3606,7 +3619,7 @@ async fn bulk_actions_create(
                     &st,
                     c.id,
                     "assignee.changed",
-                    Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id })),
+                    Some(json!({ "actor_id": user.id, "previous_assignee_id": c.assignee_id, "assigned_user_id": new_assignee })),
                 )
                 .await?;
             }

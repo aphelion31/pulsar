@@ -92,6 +92,14 @@ async fn conversation_created(st: &AppState, ev: &Event) -> sqlx::Result<()> {
     Ok(())
 }
 
+fn notifiable_assignment(changed: Option<&Value>, assignee: i64) -> bool {
+    changed.is_some_and(|change| {
+        change["assigned_user_id"].as_i64() == Some(assignee)
+            && change["previous_assignee_id"].as_i64() != Some(assignee)
+            && change["actor_id"].as_i64() != Some(assignee)
+    })
+}
+
 async fn assignee_changed(st: &AppState, ev: &Event) -> sqlx::Result<()> {
     let Some(did) = ev.data["id"].as_i64() else {
         return Ok(());
@@ -102,34 +110,17 @@ async fn assignee_changed(st: &AppState, ev: &Event) -> sqlx::Result<()> {
     let Some(assignee) = conv.assignee_id else {
         return Ok(());
     };
-    add_participant(&st.db, ev.account_id, assignee, conv.id).await?;
-    if ev.changed.as_ref().and_then(|c| c["actor_id"].as_i64()) == Some(assignee) {
-        return Ok(());
-    }
-    if conv.status == PENDING {
-        return Ok(());
-    }
-    let prev_assignee = ev
+    if ev
         .changed
         .as_ref()
-        .and_then(|c| c.get("previous_assignee_id"));
-    if let Some(prev) = prev_assignee {
-        if prev.as_i64() == Some(assignee) {
-            return Ok(());
-        }
-    } else {
-        let unread_dup: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM notifications WHERE user_id = $1::bigint AND primary_actor_type = 'Conversation'
-               AND primary_actor_id = $2::bigint AND notification_type = $3::bigint AND read_at IS NULL)",
-        )
-        .bind(assignee)
-        .bind(conv.id)
-        .bind(CONVERSATION_ASSIGNMENT)
-        .fetch_one(&st.db)
-        .await?;
-        if unread_dup {
-            return Ok(());
-        }
+        .and_then(|change| change["assigned_user_id"].as_i64())
+        != Some(assignee)
+    {
+        return Ok(());
+    }
+    add_participant(&st.db, ev.account_id, assignee, conv.id).await?;
+    if conv.status == PENDING || !notifiable_assignment(ev.changed.as_ref(), assignee) {
+        return Ok(());
     }
     build(
         st,
@@ -606,7 +597,8 @@ async fn broadcast(st: &AppState, account_id: i64, user_id: i64, id: i64) -> sql
     .bind(id)
     .fetch_optional(db)
     .await?;
-    let (display_id, inbox_name, contact_name, snippet) = ctx.unwrap_or((row.primary_actor_id, None, None, None));
+    let (display_id, inbox_name, contact_name, snippet) =
+        ctx.unwrap_or((row.primary_actor_id, None, None, None));
     let (push_title, push_body) = push_summary(
         row.notification_type,
         display_id,
@@ -642,7 +634,8 @@ async fn broadcast(st: &AppState, account_id: i64, user_id: i64, id: i64) -> sql
         "id": id, "notification_type": type_name,
         "push_message_title": push_title, "push_message_body": push_body,
         "primary_actor_type": "Conversation", "primary_actor_id": row.primary_actor_id,
-        "primary_actor": { "id": row.primary_actor_id }, "read_at": null, "secondary_actor": null,
+        "primary_actor": { "id": display_id }, "read_at": null, "secondary_actor": null,
+        "account_id": account_id,
         "user": { "id": user_id, "name": row.name, "type": "user" },
         "created_at": row.created_at.and_utc().timestamp(),
         "last_activity_at": row.last_activity_at.map(|t| t.and_utc().timestamp()).unwrap_or(0),
@@ -651,7 +644,7 @@ async fn broadcast(st: &AppState, account_id: i64, user_id: i64, id: i64) -> sql
     st.hub.broadcast(
         &[token],
         "notification.created",
-        json!({ "notification": notification, "unread_count": unread, "count": count }),
+        json!({ "account_id": account_id, "notification": notification, "unread_count": unread, "count": count }),
     );
     Ok(())
 }

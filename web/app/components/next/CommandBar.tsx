@@ -1,3 +1,4 @@
+import { isAltGraphEvent } from "~/lib/keyboard";
 // Command Bar (CMD+K quick navigation & conversation actions).
 import {
   BarChart3,
@@ -60,6 +61,7 @@ export function CommandBar({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isAltGraphEvent(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPage("root");

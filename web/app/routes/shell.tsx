@@ -6,6 +6,8 @@ import { CommandBar } from "~/components/next/CommandBar";
 import { KeyboardShortcutsModal } from "~/components/next/KeyboardShortcutsModal";
 import { Sidebar } from "~/components/next/sidebar";
 import { api, getSession, type Profile } from "~/lib/api";
+import { isAltGraphEvent } from "~/lib/keyboard";
+import { useAssignmentAudio } from "~/lib/useAssignmentAudio";
 import { connectCable, type CableEvent } from "~/lib/cable";
 
 export async function clientLoader() {
@@ -16,6 +18,7 @@ export async function clientLoader() {
 
 export type ShellCtx = {
   me: Profile;
+  setSelectedConversation: (id?: number) => void;
   accountId: number;
   subscribe: (fn: (e: CableEvent) => void) => () => void;
 };
@@ -23,6 +26,8 @@ export type ShellCtx = {
 export default function Shell() {
   const { me } = useLoaderData<typeof clientLoader>();
   const params = useParams();
+  const selected = useRef<number | undefined>(undefined);
+  const setSelectedConversation = useCallback((id?: number) => { selected.current = id; }, []);
   const accountId = Number(params.accountId ?? me.account_id);
   const listeners = useRef(new Set<(e: CableEvent) => void>());
   const [online, setOnline] = useState(false);
@@ -40,6 +45,7 @@ export default function Shell() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (isAltGraphEvent(e)) return;
       const target = e.target as HTMLElement | null;
       const inField =
         target &&
@@ -64,7 +70,9 @@ export default function Shell() {
     };
   }, []);
 
-  const ctx: ShellCtx = useMemo(() => ({ me, accountId, subscribe }), [me, accountId, subscribe]);
+  useAssignmentAudio(me, accountId, subscribe, selected);
+
+  const ctx: ShellCtx = useMemo(() => ({ me, accountId, subscribe, setSelectedConversation }), [me, accountId, subscribe, setSelectedConversation]);
 
   return (
     <div className="flex h-dvh bg-n-background text-n-slate-12">
