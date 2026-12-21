@@ -255,7 +255,6 @@
 - [x] **Integration Test (`tools/wave20-chatwoot-portal-jwt-captain.sh`)**: Covers `#16653`, `#17079`, `#17095`, `#16835`, `#16159`, `#16780`/`#17002`, and `#16801`/`#16802` against a temporary PostgreSQL database and live server.
 - [x] **Audited N/A Upstream Commits (`69a4c3ad06..1f36012cb5`)**: `#17040` (`vue-i18n` v11 migration), `#17064` (Vue Forward email modal), `#17042` (`eslint-plugin-vue-i18n`), `#17070` (Histoire -> Showcase Storybook), `#17096` (non-English locale churn), `#14532` (Playwright/Vue deps), `#16955` (`dompurify` npm bump — Pulsar uses Rust `ammonia` + DOMPurify check), `#17034` (`datadog` Ruby gem), `#16901` (Omnibus Linux installer script), `#17067` (Langfuse Ruby telemetry sampling).
 
-<<<<<<< HEAD
 ### P16 — Chatwoot v4.21.0 Sync: Security Guards, Contact JWT Sessions, Notes Paging, Captain, 2026 Wrapped & Dashboard (`1f36012cb5..d372548ec7`, schema `20261215125127`)
 
 #### Security (PLR-119)
