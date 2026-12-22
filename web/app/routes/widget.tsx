@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
+import { portraitDataUri, portraitSeed } from "~/lib/portrait";
 import { clock, initials } from "~/lib/format";
 import { renderSafeMarkdown } from "~/lib/markdown";
 
@@ -32,6 +33,18 @@ type WidgetMessage = {
     external_error?: string;
   };
 };
+
+function MemberFace({ name, photo }: { name: string; photo?: string }) {
+  const [failedPhoto, setFailedPhoto] = useState<string>();
+  const src = photo && photo !== failedPhoto ? photo : portraitDataUri(portraitSeed(name));
+  const className = "grid size-8 place-items-center overflow-hidden rounded-full border-2 border-white bg-n-blue-3 text-xs font-semibold text-n-blue-11 dark:border-n-solid-2";
+  if (!src) return <span title={name} className={className}>{initials(name)}</span>;
+  return (
+    <span title={name} className={className}>
+      <img src={src} alt="" className="size-full object-cover" onError={() => setFailedPhoto(photo)} />
+    </span>
+  );
+}
 
 type AgentMember = {
   id: number;
@@ -504,13 +517,7 @@ export default function Widget() {
               {displayMembers.length > 0 && (
                 <div className="flex -space-x-2">
                   {displayMembers.map((m) => (
-                    <span
-                      key={m.id}
-                      title={m.name}
-                      className="grid size-8 place-items-center rounded-full border-2 border-white bg-n-blue-3 text-xs font-semibold text-n-blue-11 dark:border-n-solid-2"
-                    >
-                      {initials(m.name)}
-                    </span>
+                    <MemberFace key={m.id} name={m.name} photo={m.avatar_url} />
                   ))}
                 </div>
               )}

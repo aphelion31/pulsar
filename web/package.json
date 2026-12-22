@@ -11,6 +11,7 @@
   "dependencies": {
     "color2k": "^2.2.0",
     "dompurify": "^3.5.2",
+    "inkfolk": "1.1.0",
     "isbot": "^5",
     "lucide-react": "^1.71.0",
     "react": "^19.2.8",

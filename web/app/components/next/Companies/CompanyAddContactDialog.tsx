@@ -195,7 +195,7 @@ export default function CompanyAddContactDialog({
                   {t("COMPANIES.DETAIL.CONTACTS.DIALOGS.ADD.COMPANY_LABEL")}
                 </span>
                 <div className="flex items-center gap-3 p-3 rounded-xl border border-n-strong bg-n-solid-2">
-                  <Avatar name={company.name} src={company.avatar_url || ""} size={32} hideOfflineStatus />
+                  <Avatar name={company.name} kind="company" src={company.avatar_url || ""} size={32} hideOfflineStatus />
                   <div className="flex flex-col min-w-0">
                     <span className="text-sm font-medium truncate text-n-slate-12">{company.name}</span>
                     {company.domain && (
