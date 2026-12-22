@@ -7,6 +7,7 @@
       "dependencies": {
         "color2k": "^2.2.0",
         "dompurify": "^3.5.2",
+        "inkfolk": "1.1.0",
         "isbot": "^5",
         "lucide-react": "^1.71.0",
         "react": "^19.2.8",
@@ -207,6 +208,8 @@
     "gensync": ["gensync@1.0.0-beta.2", "", {}, "sha512-3hN7NaskYvMDLQY55gnW3NQ+mesEAepTqlg+VEbj7zzqEMBVNhzcGYYeqFo/TlYz6eQiFcp1HcsCZO+nGgS8zg=="],
 
     "graceful-fs": ["graceful-fs@4.2.12", "", {}, "sha512-iuyGF2E4oafQfPsRrG2wtY2ILupMhvtdrhzrxB+0VcjsPpSPttpfYdjnGFGsTi5MaJFjI1jOKHPQ6UTbTj9TAw=="],
+
+    "inkfolk": ["inkfolk@1.1.0", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"] }, "sha512-wddQyDsXWTsu4cAQB2uob/XN/GafBE39wKrRqkW7VQ6tWRG/q9nKfBnn+5QhqPikMeKfCFsXlALzhcZiiUuCTg=="],
 
     "isbot": ["isbot@5.2.4", "", {}, "sha512-qFPSy82nnxEUrHdKpIQPVpYwsGJqL/+VGWYVYP5c8XMOyRRPDVb1C5ZMwmKs3nB4Evsw/ux0WqHBkf2UUawC1A=="],
 
