@@ -1,8 +1,8 @@
 // Shared UI primitives. One button style family, one radius per level, lucide icons at 16px.
+import { useState } from "react";
 import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode } from "react";
 import { initials } from "~/lib/format";
 import { portraitDataUri, portraitSeed } from "~/lib/portrait";
-import { useState } from "react";
 
 export function Button({ variant = "primary", className = "", ...p }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "quiet" | "danger" }) {
   const v =
@@ -36,9 +36,10 @@ export function Input({ label, className = "", ...p }: InputHTMLAttributes<HTMLI
 }
 
 export function Avatar({ name, url, size = 32 }: { name: string | null | undefined; url?: string; size?: number }) {
-  const [photoFailed, setPhotoFailed] = useState(false);
-  const portrait = url && !photoFailed ? null : portraitDataUri(portraitSeed(name));
-  if (url && !photoFailed) return <img src={url} alt="" width={size} height={size} onError={() => setPhotoFailed(true)} className="shrink-0 rounded-full object-cover" style={{ width: size, height: size }} />;
+  const [failedUrl, setFailedUrl] = useState<string>();
+  const showPhoto = url && url !== failedUrl;
+  const portrait = showPhoto ? null : portraitDataUri(portraitSeed(name));
+  if (showPhoto) return <img src={url} alt="" width={size} height={size} onError={() => setFailedUrl(url)} className="shrink-0 rounded-full object-cover" style={{ width: size, height: size }} />;
   if (portrait) return <img src={portrait} alt="" width={size} height={size} className="shrink-0 rounded-full object-cover" style={{ width: size, height: size }} />;
   return (
     <span

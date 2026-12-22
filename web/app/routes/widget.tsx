@@ -35,13 +35,13 @@ type WidgetMessage = {
 };
 
 function MemberFace({ name, photo }: { name: string; photo?: string }) {
-  const [photoFailed, setPhotoFailed] = useState(false);
-  const src = photo && !photoFailed ? photo : portraitDataUri(portraitSeed(name));
+  const [failedPhoto, setFailedPhoto] = useState<string>();
+  const src = photo && photo !== failedPhoto ? photo : portraitDataUri(portraitSeed(name));
   const className = "grid size-8 place-items-center overflow-hidden rounded-full border-2 border-white bg-n-blue-3 text-xs font-semibold text-n-blue-11 dark:border-n-solid-2";
   if (!src) return <span title={name} className={className}>{initials(name)}</span>;
   return (
     <span title={name} className={className}>
-      <img src={src} alt="" className="size-full object-cover" onError={() => setPhotoFailed(true)} />
+      <img src={src} alt="" className="size-full object-cover" onError={() => setFailedPhoto(photo)} />
     </span>
   );
 }
