@@ -622,20 +622,11 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261215125127";
-    let db_schema: Option<String> =
-        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
-            .fetch_one(&db)
-            .await
-            .ok()
-            .flatten();
-    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
-        tracing::warn!(
-            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Upgrade Chatwoot first, or apply migrations/0001_schema.sql column additions",
-            db_schema.as_deref().unwrap_or("unknown")
-        );
-    }
+    // Chatwoot 4.15.1 databases are upgraded first (no-op otherwise); older ones are refused.
+    sqlx::raw_sql(include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("upgrading chatwoot 4.15.1 schema: {e}"))?;
 
     // Released Chatwoot 4.19.1 lacks account_users.accepts_conversations/accepts_calls (added later on main).
     let has_wp: bool = sqlx::query_scalar(
@@ -714,6 +705,21 @@ async fn main() -> anyhow::Result<()> {
     .execute(&db)
     .await
     .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
+
+    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
+    const SCHEMA: &str = "20261215125127";
+    let db_schema: Option<String> =
+        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
+            .fetch_one(&db)
+            .await
+            .ok()
+            .flatten();
+    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
+        tracing::warn!(
+            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Load migrations/0001_schema.sql on a new database, or upgrade Chatwoot to 4.15.1 or later",
+            db_schema.as_deref().unwrap_or("unknown")
+        );
+    }
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {
