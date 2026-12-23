@@ -2,8 +2,10 @@
 // reply options (sent as WhatsApp buttons or a list) and the typing indicator.
 import { Clock, ListChecks, Plus, Send, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { acct, api, type Conversation, type Message } from "~/lib/api";
+import { api, type Conversation, type Message } from "~/lib/api";
 import { t } from "~/lib/i18n";
+import { Dialog } from "../Dialog";
+import { TemplateFields, type TemplateMessage } from "./TemplateFields";
 
 /** Meta hides the indicator after 25 seconds, so it is refreshed a little before that. */
 const TYPING_REFRESH_MS = 20_000;
@@ -90,26 +92,7 @@ export function ReplyWindowBanner({
   );
 }
 
-type TemplateComponent = { type?: string; format?: string; text?: string };
-type WhatsappTemplate = {
-  name: string;
-  language: string;
-  status?: string;
-  category?: string;
-  components?: TemplateComponent[];
-};
-
-function placeholders(text?: string): string[] {
-  const found = new Set<string>();
-  for (const m of (text ?? "").matchAll(/\{\{\s*(\w+)\s*\}\}/g)) found.add(m[1]);
-  return [...found];
-}
-
-function fill(text: string | undefined, values: Record<string, string>) {
-  return (text ?? "").replace(/\{\{\s*(\w+)\s*\}\}/g, (match, key: string) => values[key] || match);
-}
-
-/** Picks an approved template, fills its text variables and sends it as a message. */
+/** Picks an approved template, fills its variables and sends it as a message. */
 export function TemplateSender({
   accountId,
   inboxId,
@@ -123,133 +106,44 @@ export function TemplateSender({
   onSent: (m: Message) => void;
   onClose: () => void;
 }) {
-  const [templates, setTemplates] = useState<WhatsappTemplate[] | null>(null);
-  const [selected, setSelected] = useState("");
-  const [bodyValues, setBodyValues] = useState<Record<string, string>>({});
-  const [headerValues, setHeaderValues] = useState<Record<string, string>>({});
+  const [message, setMessage] = useState<TemplateMessage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    let live = true;
-    api<{ payload?: WhatsappTemplate[] }>(`${acct(accountId)}/inboxes/${inboxId}/message_templates`)
-      .then((res) => {
-        if (!live) return;
-        const approved = (res.payload ?? []).filter((tpl) => (tpl.status ?? "APPROVED").toUpperCase() === "APPROVED");
-        setTemplates(approved);
-      })
-      .catch((e) => live && (setTemplates([]), setError(e instanceof Error ? e.message : String(e))));
-    return () => {
-      live = false;
-    };
-  }, [accountId, inboxId]);
-
-  const tpl = templates?.find((x) => `${x.name}|${x.language}` === selected);
-  const header = tpl?.components?.find((c) => c.type?.toUpperCase() === "HEADER");
-  const body = tpl?.components?.find((c) => c.type?.toUpperCase() === "BODY");
-  const mediaHeader = header && header.format && header.format.toUpperCase() !== "TEXT";
-  const headerKeys = mediaHeader ? [] : placeholders(header?.text);
-  const bodyKeys = placeholders(body?.text);
-  const missing = [...headerKeys.filter((k) => !headerValues[k]?.trim()), ...bodyKeys.filter((k) => !bodyValues[k]?.trim())];
-  const preview = [mediaHeader ? "" : fill(header?.text, headerValues), fill(body?.text, bodyValues)]
-    .filter(Boolean)
-    .join("\n\n");
-
-  async function send() {
-    if (!tpl || missing.length || mediaHeader) return;
+  async function send(e: React.FormEvent) {
+    e.preventDefault();
+    if (!message || busy) return;
     setBusy(true);
     setError("");
     try {
-      const processed: Record<string, Record<string, string>> = {};
-      if (bodyKeys.length) processed.body = Object.fromEntries(bodyKeys.map((k) => [k, bodyValues[k].trim()]));
-      if (headerKeys.length) processed.header = Object.fromEntries(headerKeys.map((k) => [k, headerValues[k].trim()]));
-      const m = await api<Message>(`${base}/messages`, {
-        method: "POST",
-        json: {
-          content: preview,
-          echo_id: crypto.randomUUID(),
-          template_params: { name: tpl.name, language: tpl.language, category: tpl.category, processed_params: processed },
-        },
-      });
-      onSent(m);
+      onSent(await api<Message>(`${base}/messages`, { method: "POST", json: { ...message, echo_id: crypto.randomUUID() } }));
       onClose();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
     }
   }
 
-  const field = (key: string, values: Record<string, string>, set: (v: Record<string, string>) => void) => (
-    <label key={key} className="block text-xs text-n-slate-11">
-      {t("PULSAR_WHATSAPP.TEMPLATE_VARIABLE", { n: key })}
-      <input
-        value={values[key] ?? ""}
-        onChange={(e) => set({ ...values, [key]: e.target.value })}
-        className="mt-1 w-full rounded-lg border border-n-weak bg-n-solid-1 px-2.5 py-1.5 text-sm text-n-slate-12"
-      />
-    </label>
-  );
-
   return (
-    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 grid place-items-center bg-black/40 p-4" onClick={onClose}>
-      <div className="w-full max-w-lg rounded-xl border border-n-weak bg-n-solid-1 p-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-n-slate-12">{t("PULSAR_WHATSAPP.TEMPLATE_TITLE")}</h2>
-          <button type="button" onClick={onClose} aria-label={t("PULSAR_WHATSAPP.CANCEL")} className="text-n-slate-10 hover:text-n-slate-12">
-            <X className="size-4" />
-          </button>
-        </div>
-        {templates === null ? (
-          <p className="text-xs text-n-slate-10">…</p>
-        ) : templates.length === 0 ? (
-          <p className="text-xs text-n-slate-11">{t("PULSAR_WHATSAPP.TEMPLATE_NONE")}</p>
-        ) : (
-          <div className="space-y-3">
-            <select
-              value={selected}
-              onChange={(e) => {
-                setSelected(e.target.value);
-                setBodyValues({});
-                setHeaderValues({});
-              }}
-              className="w-full rounded-lg border border-n-weak bg-n-solid-1 px-2.5 py-1.5 text-sm text-n-slate-12"
-            >
-              <option value="">{t("PULSAR_WHATSAPP.TEMPLATE_SELECT")}</option>
-              {templates.map((x) => (
-                <option key={`${x.name}|${x.language}`} value={`${x.name}|${x.language}`}>
-                  {x.name} ({x.language}){x.category ? ` · ${x.category}` : ""}
-                </option>
-              ))}
-            </select>
-            {mediaHeader && <p className="text-xs text-n-amber-11">{t("PULSAR_WHATSAPP.TEMPLATE_MEDIA_UNSUPPORTED")}</p>}
-            {headerKeys.map((k) => field(k, headerValues, setHeaderValues))}
-            {bodyKeys.map((k) => field(k, bodyValues, setBodyValues))}
-            {tpl && (
-              <div>
-                <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">{t("PULSAR_WHATSAPP.TEMPLATE_PREVIEW")}</div>
-                <p className="whitespace-pre-wrap rounded-lg bg-n-alpha-1 p-2.5 text-sm text-n-slate-12">{preview}</p>
-              </div>
-            )}
-          </div>
-        )}
+    <Dialog title={t("PULSAR_WHATSAPP.TEMPLATE_TITLE")} onClose={onClose}>
+      <form onSubmit={send}>
+        <TemplateFields accountId={accountId} inboxId={inboxId} onChange={setMessage} />
         {error && <p role="alert" className="mt-2 text-xs text-n-ruby-11">{error}</p>}
         <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={onClose} className="rounded-lg px-3 py-1.5 text-xs text-n-slate-11 hover:bg-n-alpha-2">
+          <button type="button" onClick={onClose} className="rounded-lg px-3 py-1.5 text-xs text-n-slate-11 hover:bg-n-alpha-2 focus-visible:outline-2 focus-visible:outline-n-brand">
             {t("PULSAR_WHATSAPP.CANCEL")}
           </button>
           <button
-            type="button"
-            onClick={() => void send()}
-            disabled={busy || !tpl || missing.length > 0 || !!mediaHeader}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-n-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-n-blue-10 disabled:opacity-40"
+            type="submit"
+            disabled={busy || !message}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-n-brand px-3 py-1.5 text-xs font-medium text-white hover:bg-n-blue-10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-n-brand disabled:opacity-40"
           >
             <Send className="size-3.5" />
             {t("PULSAR_WHATSAPP.SEND")}
           </button>
         </div>
-      </div>
-    </div>
+      </form>
+    </Dialog>
   );
 }
 

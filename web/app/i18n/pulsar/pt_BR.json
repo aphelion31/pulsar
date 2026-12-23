@@ -11,7 +11,6 @@
     "TEMPLATE_SELECT": "Escolha um modelo",
     "TEMPLATE_NONE": "Não há modelos aprovados. Sincronize-os nas configurações da caixa de entrada.",
     "TEMPLATE_VARIABLE": "Variável {n}",
-    "TEMPLATE_MEDIA_UNSUPPORTED": "Modelos com cabeçalho de imagem, vídeo ou documento ainda não podem ser enviados daqui.",
     "TEMPLATE_PREVIEW": "Pré-visualização",
     "CANCEL": "Cancelar",
     "SEND": "Enviar",

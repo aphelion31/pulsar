@@ -3,6 +3,7 @@ import {
   BookOpen,
   FileText,
   Image as ImageIcon,
+  LayoutTemplate,
   ListChecks,
   Maximize2,
   Mic,
@@ -964,6 +965,17 @@ export function ReplyBox({
                 }`}
               >
                 <ListChecks className="size-4" />
+              </button>
+            )}
+            {!note && isWhatsapp && inboxId && (
+              <button
+                type="button"
+                onClick={() => setTemplateOpen(true)}
+                title={t("PULSAR_WHATSAPP.SEND_TEMPLATE")}
+                aria-label={t("PULSAR_WHATSAPP.SEND_TEMPLATE")}
+                className="grid size-7 place-items-center rounded-lg text-n-slate-11 hover:bg-n-alpha-2 hover:text-n-slate-12 focus-visible:outline-2 focus-visible:outline-n-brand"
+              >
+                <LayoutTemplate className="size-4" />
               </button>
             )}
             <button
