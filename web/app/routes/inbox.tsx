@@ -32,6 +32,7 @@ import { Link, useLocation, useNavigate, useOutletContext, useParams } from "rea
 import Avatar from "~/components/next/Avatar";
 import { ConversationSidebar } from "~/components/next/conversation/ConversationSidebar";
 import { ReplyBox } from "~/components/next/conversation/ReplyBox";
+import { ContactAttachment, LocationAttachment, MessageError, UnsupportedContent } from "~/components/next/conversation/MessageExtras";
 import { QUICK_REACTIONS } from "~/components/next/conversation/WhatsappExtras";
 import { t } from "~/lib/i18n";
 import {
@@ -542,6 +543,11 @@ export function Thread({
     }
   }
 
+  async function retryMessage(mid: number) {
+    const sent = await api<Message>(`${base}/messages/${mid}/retry`, { method: "POST" });
+    setMessages((prev) => prev.map((x) => (x.id === sent.id ? sent : x)));
+  }
+
   async function deleteMessage(mid: number) {
     await api(`${base}/messages/${mid}`, { method: "DELETE" }).catch(() => {});
     setMessages((prev) =>
@@ -908,6 +914,9 @@ export function Thread({
                     onReact={canReact && m.message_type === 0 && m.source_id ? (emoji) => void react(m, emoji) : undefined}
                     onReply={() => setReplyTo(m)}
                     onDelete={() => void deleteMessage(m.id)}
+                    onRetry={() => retryMessage(m.id)}
+                    accountId={accountId}
+                    channel={inbox?.channel_type}
                   />
                 </div>
               );
@@ -969,6 +978,9 @@ function Bubble({
   onReact,
   onReply,
   onDelete,
+  onRetry,
+  accountId,
+  channel,
 }: {
   m: Message;
   grouped: boolean;
@@ -977,6 +989,9 @@ function Bubble({
   onReact?: (emoji: string) => void;
   onReply: () => void;
   onDelete: () => void;
+  onRetry: () => Promise<void>;
+  accountId: number;
+  channel?: string;
 }) {
   const [copied, setCopied] = useState(false);
   const [reactOpen, setReactOpen] = useState(false);
@@ -998,6 +1013,9 @@ function Bubble({
   }
 
   const out = m.message_type === 1;
+  const failed = out && !m.private && m.status === "failed";
+  const unsupported = !!m.content_attributes?.is_unsupported;
+  const who = m.sender?.name || "Contact";
   const tone = m.private
     ? "bg-n-solid-amber border border-n-amber-6/50 text-n-slate-12"
     : out
@@ -1007,7 +1025,7 @@ function Bubble({
   return (
     <li
       data-message-id={m.id}
-      className={`group flex items-end gap-2 ${out ? "justify-end" : "justify-start"}`}
+      className={`group flex flex-wrap items-end gap-2 ${out ? "justify-end" : "justify-start"}`}
     >
       {!out && (
         <div className="mb-1 shrink-0">
@@ -1104,7 +1122,9 @@ function Bubble({
           </div>
         )}
 
-        {m.content_attributes?.email?.html_content?.full && !m.content_attributes.deleted ? (
+        {unsupported ? (
+          <UnsupportedContent channel={channel} />
+        ) : m.content_attributes?.email?.html_content?.full && !m.content_attributes.deleted ? (
           <EmailMessage html={m.content_attributes.email.html_content.full} />
         ) : m.content && (
           m.content_attributes?.deleted ? (
@@ -1134,8 +1154,12 @@ function Bubble({
           </div>
         )}
 
-        {m.attachments?.map((a) =>
-          a.file_type === "image" ? (
+        {!unsupported && m.attachments?.map((a) =>
+          a.file_type === "location" ? (
+            <LocationAttachment key={a.id} a={a} sender={who} />
+          ) : a.file_type === "contact" ? (
+            <ContactAttachment key={a.id} a={a} sender={who} accountId={accountId} />
+          ) : a.file_type === "image" ? (
             <a key={a.id} href={a.data_url} target="_blank" rel="noreferrer" className="mt-2 block">
               <img src={a.thumb_url || a.data_url} alt="Attached image" className="max-h-64 rounded-lg object-cover" />
             </a>
@@ -1182,6 +1206,11 @@ function Bubble({
           </div>
         )}
       </div>
+      {failed && (
+        <div className="flex basis-full justify-end">
+          <MessageError m={m} onRetry={onRetry} />
+        </div>
+      )}
     </li>
   );
 }
