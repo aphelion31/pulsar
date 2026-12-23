@@ -39,7 +39,7 @@
     "SECRET_TITLE": "Meta app secret",
     "SECRET_HELP": "Incoming WhatsApp messages are rejected without it. Copy it from your Meta app under App settings, Basic.",
     "SECRET_SET": "A secret is saved. Enter a new one to replace it.",
-    "SECRET_MISSING": "No secret is saved. Incoming messages are being rejected.",
+    "SECRET_MISSING": "No secret is saved for this inbox. Incoming messages are rejected unless the server has WHATSAPP_APP_SECRET set.",
     "SECRET_SAVE": "Save secret"
   }
 }

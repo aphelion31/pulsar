@@ -39,7 +39,7 @@
     "SECRET_TITLE": "App secret Meta",
     "SECRET_HELP": "Tanpa ini pesan WhatsApp masuk akan ditolak. Salin dari aplikasi Meta Anda di App settings, Basic.",
     "SECRET_SET": "Secret sudah tersimpan. Masukkan yang baru untuk menggantinya.",
-    "SECRET_MISSING": "Belum ada secret tersimpan. Pesan masuk sedang ditolak.",
+    "SECRET_MISSING": "Belum ada secret untuk inbox ini. Pesan masuk ditolak kecuali server memiliki WHATSAPP_APP_SECRET.",
     "SECRET_SAVE": "Simpan secret"
   }
 }
