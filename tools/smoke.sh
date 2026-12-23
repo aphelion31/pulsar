@@ -36,4 +36,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' "$A/conversations")
 for p in labels canned_responses agents teams notifications/unread_count cache_keys contacts custom_attribute_definitions; do
   code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$A/$p"); echo "GET /$p $code"
 done
+j "$A/conversations/$CONV/inbox_assistant" | grep -q '"assistant"' || fail inbox_assistant
+for k in labels priority; do # 401 without captain_classifier, 422 without an LLM, 200 with both
+  code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$A/conversations/$CONV/suggestions/$k"); [[ "$code" =~ ^(200|401|422)$ ]] || fail "suggestions $k $code"
+done
+j -X POST "$A/data_imports/validate_source" -d '{"source_provider":"csv"}' | grep -q '"valid":false' || fail validate_source
 echo "SMOKE OK conv=$CONV"
