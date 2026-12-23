@@ -1,6 +1,6 @@
 # Chatwoot -> Pulsar Parity Audit & TODO
 
-> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`1f36012cb5`, post-`v4.20.3`, schema `20261214130124`).
+> Audit baseline: `pulsar` `develop` vs reference `/Users/beyondb/Halim/Projects/CEG/prjtss/references/chatwoot` (`be0edf5b33`, post-`v4.21.0`, schema `20261215125127`).
 > Shipped frontend verification via REA CLI (`rea analyze-javascript-application web/build/client --json`).
 
 ---
@@ -292,3 +292,14 @@
 
 - `a425e28838` (`#17000`): Pulsar does not render the conversation dashboard-app iframe. `9bcb9ed56a` (`#17144`): Captain has no label/priority tools. `6af96185fb` (`#16323`): Chatwoot Cloud Stripe trials, out of ADR-005 scope.
 - `6c6f47b476` (`#17033`, Vue widget/survey Tailwind entrypoints), deps bumps `33c7149e11` (Vite 6; Pulsar is on Vite 8), `405157bc48` (`markdown-it` unused), `3b092c6078` / `2fc2b74090` (Chatwoot Playwright workspace), `54cf5656bf` / `0a3eaf7ced` (pnpm overrides; Pulsar uses Bun), `bdab148b70` (Turbo unused), `d3f8bf1915` (Tailwind v3 PostCSS override; Pulsar uses Tailwind v4), `01da73a49a` / `b5325c3405` (cwctl + Ruby Docker libvips; Pulsar uses Rust storage), `e89f79392e` / `825696659a` (Chatwoot version metadata).
+
+### P17 — Captain Stripe: Billing Reads, Settings and Confirmed Refunds (`d372548ec7..be0edf5b33`)
+
+Orbit must embed and apply `migrations/0016_captain_state.sql` (`pulsar_captain_state`, expiring state Chatwoot keeps in Redis) before using this code. All of it needs the account features `captain_stripe` and `stripe_integration`, a Stripe app client ID and secret, an enabled Stripe connection and an admin turning Captain on.
+
+- [x] `765f3a5d43` (`#17126`): read tools for the customer who verified an email by one-time code, and `GET/PATCH /captain/stripe_settings` (admin only, validated, audited). Adds the email verification and the bounded tool loop Pulsar did not have (`src/captain_stripe/`, `src/listeners/captain.rs`). Assistants without tools reply as before.
+- [ ] `49135e8754` (`#17127`): Stripe settings page (`web/`), delivered on its own branch.
+- [x] `be0edf5b33` (`#17128`): full refunds after the customer confirms (widget buttons or typed list and yes), with rules checked against Stripe, a request marker, a per-customer lock and an idempotency key. The widget needs to render `input_select` for the buttons (`web/`).
+- Differences from upstream: a sent refund with an unknown outcome stays blocked for 24 hours (upstream 10 minutes). Prompts are also bound to the conversation status and Stripe connection they were asked under. Captain's answers are English only. There is no response credit accounting, scenario routing or playground execution for these tools.
+- [x] Checks: unit tests in `src/captain_stripe/` and `tools/captain-stripe-test.py` (mock Stripe, LLM and SMTP against a throwaway database).
+

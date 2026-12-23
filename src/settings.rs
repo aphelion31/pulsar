@@ -1864,6 +1864,9 @@ async fn app_json(st: &AppState, au: &AccountUser, def: &AppDef) -> Result<Value
                 let mut filtered = serde_json::Map::new();
                 if let Some(Value::Object(map)) = h.5 {
                     for (k, v) in map {
+                        if k == "refresh_token" {
+                            continue;
+                        }
                         if def.visible_properties.is_empty()
                             || def.visible_properties.contains(&k.as_str())
                         {

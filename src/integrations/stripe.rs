@@ -179,6 +179,122 @@ async fn callback(
     Redirect::temporary(&dest).into_response()
 }
 
+/// Stripe OAuth can be used on this installation: an app client and its secret are set.
+pub(crate) fn oauth_configured() -> bool {
+    let set = |names: [&str; 2]| {
+        names
+            .iter()
+            .any(|n| std::env::var(n).is_ok_and(|v| !v.trim().is_empty()))
+    };
+    set(["STRIPE_APP_CLIENT_ID", "STRIPE_CLIENT_ID"])
+        && set(["STRIPE_APP_SECRET_KEY", "STRIPE_SECRET_KEY"])
+}
+
+/// The App secret's mode, when one is configured. A connection of the other mode cannot be used.
+pub(crate) fn app_livemode() -> Option<bool> {
+    let key = std::env::var("STRIPE_APP_SECRET_KEY").ok()?;
+    if key.starts_with("sk_live_") {
+        Some(true)
+    } else {
+        key.starts_with("sk_test_").then_some(false)
+    }
+}
+
+pub(crate) async fn mark_reauthorization_required(db: &sqlx::PgPool, account_id: i64) {
+    if let Err(error) = sqlx::query(
+        "UPDATE integrations_hooks SET settings = COALESCE(settings, '{}'::jsonb) || '{\"reauthorization_required\": true}', updated_at = now()
+         WHERE account_id = $1 AND app_id = 'stripe'",
+    )
+    .bind(account_id)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(%error, account_id, "could not mark the Stripe connection for reauthorization");
+    }
+}
+
+/// The access token of the account's connection. Chatwoot stores Stripe App credentials as JSON with a short-lived
+/// token, which is refreshed here; Pulsar's own connections store the token itself. None when it cannot be used.
+pub(crate) async fn api_token(
+    db: &sqlx::PgPool,
+    account_id: i64,
+) -> anyhow::Result<Option<String>> {
+    let mut tx = db.begin().await?;
+    // The row lock keeps two requests from spending the same refresh token
+    let stored: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT access_token FROM integrations_hooks
+         WHERE account_id = $1 AND app_id = 'stripe' AND status = 1 ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .bind(account_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(token) = stored
+        .flatten()
+        .map(|s| crate::ar_encryption::decrypt(&s))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let credentials = serde_json::from_str::<Value>(&token)
+        .ok()
+        .filter(|v| v["access_token"].is_string());
+    let Some(credentials) = credentials else {
+        return Ok(Some(token));
+    };
+    let access = credentials["access_token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if credentials["expires_at"]
+        .as_i64()
+        .is_none_or(|at| at > chrono::Utc::now().timestamp() + 60)
+    {
+        return Ok(Some(access));
+    }
+    let (Some(refresh), Ok(secret)) = (
+        credentials["refresh_token"].as_str(),
+        std::env::var("STRIPE_APP_SECRET_KEY"),
+    ) else {
+        return Ok(None);
+    };
+    let url = format!("{}/v1/oauth/token", crate::captain_stripe::api_base());
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", refresh)
+        .finish();
+    let response = reqwest::Client::new()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
+        .basic_auth(&secret, Some(""))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await?;
+    // Only a refusal means the admin must reconnect. An outage or a rate limit passes on its own.
+    if matches!(response.status().as_u16(), 400 | 401 | 403) {
+        return Ok(None);
+    }
+    let fresh: Value = serde_json::from_slice(&response.error_for_status()?.bytes().await?)?;
+    let Some(access) = fresh["access_token"].as_str() else {
+        return Ok(None);
+    };
+    let stored = json!({
+        "access_token": access,
+        "refresh_token": fresh["refresh_token"].as_str().unwrap_or(refresh),
+        "expires_at": chrono::Utc::now().timestamp() + 3600,
+    });
+    sqlx::query(
+        "UPDATE integrations_hooks SET access_token = $2, updated_at = now()
+         WHERE account_id = $1 AND app_id = 'stripe' AND status = 1",
+    )
+    .bind(account_id)
+    .bind(crate::ar_encryption::encrypt(&stored.to_string()))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(access.to_string()))
+}
+
 async fn stripe_get(token: &str, path: &str, query: &[(&str, &str)]) -> Result<Value, ApiError> {
     let resp = reqwest::Client::new()
         .get(format!("{}{path}", api_base()))
@@ -214,13 +330,13 @@ async fn customer(
         .and_then(|s| s.parse::<i64>().ok())
         .filter(|&id| id > 0)
         .ok_or_else(|| ApiError::bad("conversation_id must be a positive integer"))?;
-    let hook = load_hook(&st.db, account_id, "stripe")
+    load_hook(&st.db, account_id, "stripe")
         .await?
         .filter(|h| h.4 == 1)
         .ok_or_else(ApiError::not_found)?;
-    let token = hook
-        .1
-        .filter(|s| !s.is_empty())
+    let token = api_token(&st.db, account_id)
+        .await
+        .map_err(|_| ApiError::bad("stripe_unavailable"))?
         .ok_or_else(|| ApiError::bad("stripe_reauthorization_required"))?;
 
     let email: Option<String> = sqlx::query_scalar(

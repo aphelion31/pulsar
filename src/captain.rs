@@ -375,12 +375,25 @@ pub(crate) async fn call_llm_chat(
     messages: Vec<Value>,
     temperature: f64,
 ) -> Result<(String, Value), ApiError> {
+    call_llm_tools(cfg, messages, temperature, &[]).await
+}
+
+/// `call_llm_chat` with function tools. The raw response carries `tool_calls`.
+pub(crate) async fn call_llm_tools(
+    cfg: &LlmConfig,
+    messages: Vec<Value>,
+    temperature: f64,
+    tools: &[Value],
+) -> Result<(String, Value), ApiError> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let payload = json!({
+    let mut payload = json!({
         "model": cfg.model,
         "messages": messages,
         "temperature": temperature,
     });
+    if !tools.is_empty() {
+        payload["tools"] = json!(tools);
+    }
     let bytes = serde_json::to_vec(&payload).map_err(|_| ApiError::bad("LLM serialize error"))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -938,6 +951,16 @@ async fn assistants_tools(
         json!({ "id": "add_private_note", "title": "Add Private Note", "description": "Adds an internal note for agents.", "type": "builtin" }),
         json!({ "id": "update_contact", "title": "Update Contact", "description": "Updates contact attributes.", "type": "builtin" }),
     ];
+
+    let mut builtin = builtin;
+    if let Some(stripe) = crate::captain_stripe::Settings::active(&st.db, account_id).await? {
+        let enabled = stripe.enabled_tools();
+        for (id, title, description) in crate::captain_stripe::CATALOG {
+            if enabled.contains(&id) {
+                builtin.push(json!({ "id": id, "title": title, "description": description, "type": "builtin" }));
+            }
+        }
+    }
 
     let custom_rows = sqlx::query(
         "SELECT slug, title, description FROM captain_custom_tools WHERE account_id = $1 AND assistant_id = $2 AND enabled = true ORDER BY id DESC",
