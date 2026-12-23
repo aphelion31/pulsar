@@ -11,7 +11,6 @@
     "TEMPLATE_SELECT": "Elegí una plantilla",
     "TEMPLATE_NONE": "No hay plantillas aprobadas. Sincronizalas desde la configuración de la bandeja.",
     "TEMPLATE_VARIABLE": "Variable {n}",
-    "TEMPLATE_MEDIA_UNSUPPORTED": "Las plantillas con encabezado de imagen, video o documento todavía no se pueden enviar desde aquí.",
     "TEMPLATE_PREVIEW": "Vista previa",
     "CANCEL": "Cancelar",
     "SEND": "Enviar",

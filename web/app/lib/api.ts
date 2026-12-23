@@ -128,7 +128,7 @@ export type Agent = {
   availability_status: string;
   thumbnail?: string;
 };
-export type Attachment = { id: number; file_type: string; data_url: string; thumb_url: string; extension: string | null; file_size: number };
+export type Attachment = { id: number; file_type: string; data_url: string; thumb_url: string; extension: string | null; file_size: number; coordinates_lat?: number | null; coordinates_long?: number | null; fallback_title?: string | null; meta?: { first_name?: string; last_name?: string; firstName?: string; lastName?: string; is_contact_info_response?: boolean } | null };
 export type Message = {
   id: number;
   content: string | null;
@@ -150,7 +150,10 @@ export type Message = {
     is_reaction?: boolean;
     items?: Array<{ title: string; value?: string }>;
     button_label?: string;
+    is_unsupported?: boolean;
+    external_error?: string | null;
   };
+  external_error?: string | null;
 };
 export type Conversation = {
   id: number;
