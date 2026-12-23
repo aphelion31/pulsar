@@ -182,7 +182,7 @@ async fn create(
     st.hub.invalidate_cache(account, "inbox");
     let mut result = crate::inboxes::inbox_json(&st.db, account, inbox, true).await?;
     result["provider"] = json!("whatsapp_cloud");
-    result["provider_config"] = config;
+    result["provider_config"] = crate::inboxes::hide_app_secret(Some(config)).into();
     result["message_templates"] = json!([]);
     result["reauthorization_required"] = json!(false);
     Ok(Json(result))

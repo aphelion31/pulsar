@@ -1816,7 +1816,7 @@ async fn contactable_inboxes(
     user: CurrentUser,
     State(st): State<AppState>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     let contact = sqlx::query_as::<_, ContactRow>(
         "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
@@ -1830,9 +1830,13 @@ async fn contactable_inboxes(
     .ok_or_else(ApiError::not_found)?;
 
     let inboxes = sqlx::query_as::<_, InboxSlimRow>(
-        "SELECT id, name, channel_type FROM inboxes WHERE account_id = $1 ORDER BY id ASC",
+        "SELECT id, name, channel_type FROM inboxes i WHERE account_id = $1
+           AND ($2 OR EXISTS (SELECT 1 FROM inbox_members m WHERE m.inbox_id = i.id AND m.user_id = $3))
+         ORDER BY id ASC",
     )
     .bind(account_id)
+    .bind(au.is_admin())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
 
