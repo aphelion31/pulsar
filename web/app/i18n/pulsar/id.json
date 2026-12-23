@@ -41,5 +41,97 @@
     "SECRET_SET": "Secret sudah tersimpan. Masukkan yang baru untuk menggantinya.",
     "SECRET_MISSING": "Belum ada secret untuk inbox ini. Pesan masuk ditolak kecuali server memiliki WHATSAPP_APP_SECRET.",
     "SECRET_SAVE": "Simpan secret"
+  },
+  "STRIPE_INTEGRATION": {
+    "DISCONNECT_TITLE": "Putuskan Stripe",
+    "SIDEBAR": {
+      "BILLING_CARD": {
+        "TITLE": "Kartu tagihan untuk agen",
+        "NOTE": "Agen melihat langganan dan faktur pelanggan di samping percakapan.",
+        "VISIBLE": "Terlihat"
+      }
+    },
+    "CAPTAIN": {
+      "TITLE": "Captain",
+      "NOTE": "Pengaturan ini berlaku untuk semua asisten Captain di akun ini. Pelanggan harus memverifikasi email sebelum Captain mengakses Stripe.",
+      "BILLING": {
+        "TITLE": "Pertanyaan tagihan",
+        "NOTE": "Jawab pertanyaan dengan akses baca saja ke Stripe.",
+        "ADVANCED": "Izin",
+        "ACCESS": "{enabled} dari {total} izin aktif"
+      },
+      "TOOLS": {
+        "FIND_CUSTOMER": {
+          "TITLE": "Detail pelanggan",
+          "NOTE": "Cari profil tagihan pelanggan berdasarkan email terverifikasinya."
+        },
+        "PAYMENT_LIST": {
+          "TITLE": "Pembayaran",
+          "NOTE": "Baca pembayaran terbaru, jumlah, tanggal, dan status pengembalian dana."
+        },
+        "INVOICE_LIST": {
+          "TITLE": "Faktur",
+          "NOTE": "Baca faktur terbaru, total, jumlah terutang, dan tautan faktur."
+        },
+        "SUBSCRIPTION_LIST": {
+          "TITLE": "Langganan",
+          "NOTE": "Baca langganan, paket, harga, dan tanggal perpanjangan."
+        }
+      },
+      "REFUNDS": {
+        "TITLE": "Proses pengembalian dana",
+        "NOTE": "Captain dapat mengembalikan dana penuh sesuai batas Anda. Untuk permintaan lain, Captain menawarkan untuk menghubungkan pelanggan dengan agen.",
+        "LOCKED": "Aktifkan pertanyaan tagihan terlebih dahulu.",
+        "MAX_AMOUNT": {
+          "TITLE": "Pengembalian dana maksimum per pembayaran",
+          "CURRENCY": "Mata uang",
+          "AMOUNT": "Jumlah maksimum",
+          "ADD": "Tambah mata uang",
+          "REMOVE": "Hapus mata uang"
+        },
+        "PAYMENT_AGE": {
+          "TITLE": "Jangka waktu pengembalian dana",
+          "AFTER": "hari setelah pembayaran | hari setelah pembayaran"
+        },
+        "COUNT": {
+          "TITLE": "Pengembalian dana per pelanggan",
+          "PERIOD": "Periode pengembalian dana (hari)",
+          "WITHIN": "pengembalian dana dalam | pengembalian dana dalam",
+          "DAYS": "hari | hari",
+          "HEADING": "Batas per pelanggan"
+        },
+        "INVALID_AMOUNT": "Masukkan jumlah positif dalam {currency} dengan paling banyak {digits} angka desimal, maksimal {maximum}.",
+        "INVALID_DAYS": "Masukkan bilangan bulat dari 1 sampai 365 untuk setiap batas waktu.",
+        "INVALID_COUNT": "Masukkan bilangan bulat dari 1 sampai 100 untuk pengembalian dana per pelanggan.",
+        "EDIT_LIMITS": "Ubah batas",
+        "SUMMARY": {
+          "PER_CUSTOMER": "Per pelanggan",
+          "MORE_CURRENCIES": "{amounts} dan {count} mata uang lain | {amounts} dan {count} mata uang lain",
+          "PAYMENT_AGE": "{count} hari setelah pembayaran | {count} hari setelah pembayaran",
+          "COUNT": "{refunds} dalam setiap {period}",
+          "DAYS": "{count} hari | {count} hari",
+          "REFUNDS": "{count} pengembalian dana | {count} pengembalian dana",
+          "PREVIEW": "Captain dapat mengembalikan dana hingga {amounts} per pembayaran dalam {age} sejak pembelian. Setiap pelanggan dapat menerima hingga {limit}."
+        },
+        "DIALOG": {
+          "TITLE": "Batas pengembalian dana",
+          "NOTE": "Captain hanya mengembalikan dana dalam mata uang yang terdaftar. Pengembalian dana yang dibuat tim Anda di Stripe juga dihitung.",
+          "SAVE": "Simpan batas",
+          "ENABLE": "Aktifkan pengembalian dana"
+        },
+        "DISABLE_NOTE": "Menonaktifkan tagihan atau pengembalian dana akan menghapus batas yang tersimpan."
+      },
+      "API": {
+        "SUCCESS": "Pengaturan Captain untuk Stripe disimpan",
+        "ERROR": "Tidak dapat menyimpan pengaturan Captain untuk Stripe. Periksa batasnya lalu coba lagi.",
+        "CONFLICT": "Pengaturan Captain untuk Stripe diubah di tempat lain. Tinjau pengaturan terbaru lalu coba lagi.",
+        "LOAD_ERROR": "Tidak dapat memuat pengaturan Captain untuk Stripe."
+      }
+    }
+  },
+  "AUDIT_LOGS": {
+    "STRIPE_CAPTAIN": {
+      "EDIT": "{agentName} mengubah hal yang dapat dilakukan Captain di Stripe"
+    }
   }
 }

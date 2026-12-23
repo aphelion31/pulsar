@@ -17,7 +17,7 @@ export function clearSession() {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public body?: unknown) {
     super(message);
   }
 }
@@ -52,7 +52,7 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
     clearSession();
     if (!location.pathname.endsWith("/login")) location.assign("/app/login");
   }
-  if (!res.ok) throw new ApiError(res.status, errorMessage(data, res.status));
+  if (!res.ok) throw new ApiError(res.status, errorMessage(data, res.status), data);
   return data as T;
 }
 
