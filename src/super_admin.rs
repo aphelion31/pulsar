@@ -253,13 +253,11 @@ async fn super_admin_sign_in(
         ));
     }
     let sa_scope = body.get("super_admin").filter(|v| v.is_object());
-    let body_email = sa_scope.and_then(|s| s.get("email")).or_else(|| body.get("email"));
-    let throttle_email = auth::normalized_auth_email(
-        q.get("email").map(String::as_str),
-        body_email,
-        None,
-        false,
-    );
+    let body_email = sa_scope
+        .and_then(|s| s.get("email"))
+        .or_else(|| body.get("email"));
+    let throttle_email =
+        auth::normalized_auth_email(q.get("email").map(String::as_str), body_email, None, false);
     if let Some(tkey) = throttle_email.as_deref()
         && auth::check_rate_limit(&db, &format!("super_admin:{tkey}"), false).await >= 10
     {
@@ -304,14 +302,30 @@ async fn super_admin_sign_in(
     .fetch_optional(&db)
     .await?;
     let Some((id, uid, enc, tokens, user_type)) = row else {
-        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
+        auth::check_rate_limit(
+            &db,
+            &format!(
+                "super_admin:{}",
+                throttle_email.as_deref().unwrap_or(&email)
+            ),
+            true,
+        )
+        .await;
         return Err(ApiError::unauthorized());
     };
 
     let rehash_pw = auth::needs_rehash(&enc).then(|| password.clone());
     let ok = auth::verify_password_async(password, enc).await;
     if !ok {
-        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
+        auth::check_rate_limit(
+            &db,
+            &format!(
+                "super_admin:{}",
+                throttle_email.as_deref().unwrap_or(&email)
+            ),
+            true,
+        )
+        .await;
         return Err(ApiError::unauthorized());
     }
     if user_type.as_deref() != Some("SuperAdmin") {

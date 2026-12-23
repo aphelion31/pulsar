@@ -108,6 +108,11 @@ for (const loc of allCodes) {
     const parsed = JSON.parse(raw);
     Object.assign(merged, parsed);
   }
+  // Pulsar-only strings (not in Chatwoot) live in web/app/i18n/pulsar/<loc>.json.
+  const overlay = join(pulsarRoot, "web/app/i18n/pulsar", `${loc}.json`);
+  try {
+    Object.assign(merged, JSON.parse(readFileSync(overlay, "utf8")));
+  } catch {}
   const dest = join(outDir, `${loc}.json`);
   writeFileSync(dest, JSON.stringify(merged));
 }

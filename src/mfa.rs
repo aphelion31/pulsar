@@ -484,14 +484,16 @@ mod tests {
         assert_eq!(verify_mfa_token(&format!("{tok}=")), None);
         assert_eq!(verify_mfa_token("invalid"), None);
 
-        let expired_claims = json!({ "uid": 42, "typ": MFA_TOKEN_TYPE, "exp": chrono::Utc::now().timestamp() - 10 });
+        let expired_claims =
+            json!({ "uid": 42, "typ": MFA_TOKEN_TYPE, "exp": chrono::Utc::now().timestamp() - 10 });
         let exp_payload = URL_SAFE_NO_PAD.encode(expired_claims.to_string());
         assert_eq!(
             verify_mfa_token(&format!("{exp_payload}.{}", mfa_sig(&exp_payload))),
             None
         );
 
-        let setup_claims = json!({ "uid": 42, "typ": "mfa_setup", "exp": chrono::Utc::now().timestamp() + 60 });
+        let setup_claims =
+            json!({ "uid": 42, "typ": "mfa_setup", "exp": chrono::Utc::now().timestamp() + 60 });
         let setup_payload = URL_SAFE_NO_PAD.encode(setup_claims.to_string());
         assert_eq!(
             verify_mfa_token(&format!("{setup_payload}.{}", mfa_sig(&setup_payload))),

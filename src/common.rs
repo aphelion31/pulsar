@@ -334,7 +334,11 @@ const CONNECTION_OAUTH_TTL: i64 = 15 * 60;
 
 pub(crate) fn secret_key_base_is_placeholder(value: Option<&str>) -> bool {
     matches!(
-        value.unwrap_or_default().trim().replace(['\'', '"'], "").as_str(),
+        value
+            .unwrap_or_default()
+            .trim()
+            .replace(['\'', '"'], "")
+            .as_str(),
         "" | "pulsar-dev-secret-change-me"
             | "replace_with_lengthy_secure_hex"
             | "replace_with_your_own_secret_string"
@@ -353,8 +357,17 @@ pub(crate) fn secret_key_base_status() -> &'static str {
     }
 }
 
-fn oauth_browser_cookie(provider: &str, value: &str, ttl: i64, frontend: &str) -> axum::http::HeaderValue {
-    let secure = if frontend.starts_with("https://") { "; Secure" } else { "" };
+fn oauth_browser_cookie(
+    provider: &str,
+    value: &str,
+    ttl: i64,
+    frontend: &str,
+) -> axum::http::HeaderValue {
+    let secure = if frontend.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
     axum::http::HeaderValue::from_str(&format!(
         "pulsar_{provider}_connection_state={value}; Path=/{provider}/callback; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure}"
     )).expect("static provider and URL-safe cookie value")
@@ -365,16 +378,28 @@ fn oauth_browser_digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
-pub(crate) fn start_connection_oauth(provider: &str, frontend: &str, mut claims: Value) -> (String, axum::http::HeaderValue) {
+pub(crate) fn start_connection_oauth(
+    provider: &str,
+    frontend: &str,
+    mut claims: Value,
+) -> (String, axum::http::HeaderValue) {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     claims["browser"] = json!(oauth_browser_digest(&nonce));
     claims["provider"] = json!(provider);
     claims["exp"] = json!(chrono::Utc::now().timestamp() + CONNECTION_OAUTH_TTL);
-    (sign_oauth_claims(&claims), oauth_browser_cookie(provider, &nonce, CONNECTION_OAUTH_TTL, frontend))
+    (
+        sign_oauth_claims(&claims),
+        oauth_browser_cookie(provider, &nonce, CONNECTION_OAUTH_TTL, frontend),
+    )
 }
 
-pub(crate) fn connection_oauth_claims(provider: &str, headers: &axum::http::HeaderMap, state: Option<&String>) -> Option<Value> {
-    let cookie = crate::super_admin::cookie_value(headers, &format!("pulsar_{provider}_connection_state"))?;
+pub(crate) fn connection_oauth_claims(
+    provider: &str,
+    headers: &axum::http::HeaderMap,
+    state: Option<&String>,
+) -> Option<Value> {
+    let cookie =
+        crate::super_admin::cookie_value(headers, &format!("pulsar_{provider}_connection_state"))?;
     let claims = verify_oauth_claims(state?)?;
     let digest = claims["browser"].as_str()?;
     let expiration = claims["exp"].as_i64()?;
@@ -387,8 +412,15 @@ pub(crate) fn connection_oauth_claims(provider: &str, headers: &axum::http::Head
     Some(claims)
 }
 
-pub(crate) fn consume_connection_oauth(provider: &str, frontend: &str, mut response: Response) -> Response {
-    response.headers_mut().append(axum::http::header::SET_COOKIE, oauth_browser_cookie(provider, "", 0, frontend));
+pub(crate) fn consume_connection_oauth(
+    provider: &str,
+    frontend: &str,
+    mut response: Response,
+) -> Response {
+    response.headers_mut().append(
+        axum::http::header::SET_COOKIE,
+        oauth_browser_cookie(provider, "", 0, frontend),
+    );
     response
 }
 
@@ -402,28 +434,53 @@ mod upstream_guard_tests {
         for provider in ["google", "microsoft", "instagram", "tiktok", "notion"] {
             let base = "https://example.test";
             let (state, cookie) = start_connection_oauth(provider, base, json!({"account_id": 42}));
-            let (other_state, _) = start_connection_oauth(provider, base, json!({"account_id": 42}));
+            let (other_state, _) =
+                start_connection_oauth(provider, base, json!({"account_id": 42}));
             assert_ne!(state, other_state);
             let mut headers = HeaderMap::new();
             assert!(connection_oauth_claims(provider, &headers, Some(&state)).is_none());
             let cookie = cookie.to_str().unwrap();
             assert!(cookie.contains(&format!("Path=/{provider}/callback")));
             assert!(cookie.contains("HttpOnly; SameSite=Lax; Max-Age=900; Secure"));
-            headers.insert(header::COOKIE, cookie.split(';').next().unwrap().parse().unwrap());
+            headers.insert(
+                header::COOKIE,
+                cookie.split(';').next().unwrap().parse().unwrap(),
+            );
             assert!(connection_oauth_claims(provider, &headers, Some(&other_state)).is_none());
             assert!(connection_oauth_claims(provider, &headers, None).is_none());
-            assert_eq!(connection_oauth_claims(provider, &headers, Some(&state)).unwrap()["account_id"], 42);
+            assert_eq!(
+                connection_oauth_claims(provider, &headers, Some(&state)).unwrap()["account_id"],
+                42
+            );
             let response = consume_connection_oauth(provider, base, StatusCode::OK.into_response());
-            assert!(response.headers()[header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
         }
     }
 
     #[test]
     fn detects_known_secret_placeholders_not_configured_values() {
-        for key in [None, Some(""), Some(" \"replace_with_lengthy_secure_hex\"\n"), Some("replace_with_your_own_secret_string"), Some("replace_with_your_super_duper_secret_key_base"), Some("wsedrfghjhygtfrdecfvbhnygtfvbtyftctdrxresxcygvujhb"), Some("precompile_placeholder"), Some("<long-secret-key>"), Some("pulsar-dev-secret-change-me")] {
+        for key in [
+            None,
+            Some(""),
+            Some(" \"replace_with_lengthy_secure_hex\"\n"),
+            Some("replace_with_your_own_secret_string"),
+            Some("replace_with_your_super_duper_secret_key_base"),
+            Some("wsedrfghjhygtfrdecfvbhnygtfvbtyftctdrxresxcygvujhb"),
+            Some("precompile_placeholder"),
+            Some("<long-secret-key>"),
+            Some("pulsar-dev-secret-change-me"),
+        ] {
             assert!(secret_key_base_is_placeholder(key));
         }
-        for key in [uuid::Uuid::new_v4().simple().to_string(), format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4())] {
+        for key in [
+            uuid::Uuid::new_v4().simple().to_string(),
+            format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+        ] {
             assert!(!secret_key_base_is_placeholder(Some(&key)));
         }
     }

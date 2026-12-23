@@ -302,10 +302,14 @@ async fn webhook(
     if let Some((user, pass)) = parse_basic_auth(&headers)
         && ct_eq(&user, "chatwoot")
     {
-        authed = callback_channels
-            .iter()
-            .any(|c| c.secret.as_deref().is_some_and(|sec| !sec.is_empty() && ct_eq(&pass, sec)));
-        if !authed && let Some(ref app_id) = target.application_id.as_deref().filter(|s| !s.is_empty()) {
+        authed = callback_channels.iter().any(|c| {
+            c.secret
+                .as_deref()
+                .is_some_and(|sec| !sec.is_empty() && ct_eq(&pass, sec))
+        });
+        if !authed
+            && let Some(ref app_id) = target.application_id.as_deref().filter(|s| !s.is_empty())
+        {
             let app_secrets: Vec<Option<String>> = sqlx::query_scalar(
                 "SELECT secret FROM channel_sms
                  WHERE account_id = $1 AND provider_config->>'application_id' = $2 AND id <> $3

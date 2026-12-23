@@ -15,7 +15,8 @@ use std::collections::HashMap;
 
 use crate::{
     common::{
-        ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth,
+        ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth,
+        require_account, start_connection_oauth,
     },
     integrations::{delete_hook, post_form_json, upsert_hook},
 };
@@ -57,10 +58,13 @@ async fn authorization(
         ser.append_pair("state", &state);
         ser.finish()
     };
-    Ok(([(SET_COOKIE, cookie)], Json(json!({
-        "success": true,
-        "url": format!("https://api.notion.com/v1/oauth/authorize?{qs}"),
-    }))))
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({
+            "success": true,
+            "url": format!("https://api.notion.com/v1/oauth/authorize?{qs}"),
+        })),
+    ))
 }
 
 async fn destroy(

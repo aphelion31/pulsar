@@ -19,7 +19,10 @@ use crate::{
     channels::facebook::{
         find_or_create_social_contact, find_or_create_social_conversation, graph_base,
     },
-    common::{ApiError, ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth},
+    common::{
+        ApiError, ApiResult, AppState, CurrentUser, connection_oauth_claims,
+        consume_connection_oauth, require_account, start_connection_oauth,
+    },
     conversations::insert_message,
     events::Event,
 };
@@ -71,7 +74,11 @@ fn load_pending_connection(
     account_id: i64,
     token: &str,
 ) -> Result<(String, Vec<PendingIgAccount>), ApiError> {
-    if token.len() != 64 || !token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if token.len() != 64
+        || !token
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Instagram connection expired".into(),
@@ -123,12 +130,22 @@ async fn connections_create(
     let ig_id = body["instagram_id"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Invalid Instagram account".into()))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid Instagram account".into(),
+            )
+        })?;
     let (return_to, accounts) = load_pending_connection(account_id, token)?;
     let acct = accounts
         .into_iter()
         .find(|a| a.instagram_id == ig_id)
-        .ok_or_else(|| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "Invalid Instagram account".into()))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid Instagram account".into(),
+            )
+        })?;
 
     let mut tx = st.db.begin().await?;
     let existing: Option<(i64, i64)> = sqlx::query_as(
@@ -216,7 +233,11 @@ async fn authorization(
     let app_id = std::env::var("INSTAGRAM_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
     let redirect_uri = format!("{base}/instagram/callback");
-    let (state, cookie) = start_connection_oauth("instagram", base, json!({"account_id": account_id, "return_to": body["return_to"].as_str().unwrap_or("web")}));
+    let (state, cookie) = start_connection_oauth(
+        "instagram",
+        base,
+        json!({"account_id": account_id, "return_to": body["return_to"].as_str().unwrap_or("web")}),
+    );
     let scopes = "instagram_business_basic,instagram_business_manage_messages,instagram_business_manage_comments";
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &app_id);
@@ -227,7 +248,10 @@ async fn authorization(
     ser.append_pair("response_type", "code");
     ser.append_pair("state", &state);
     let url = format!("https://www.instagram.com/oauth/authorize?{}", ser.finish());
-    Ok(([(SET_COOKIE, cookie)], Json(json!({ "success": true, "url": url }))))
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({ "success": true, "url": url })),
+    ))
 }
 
 async fn callback(
@@ -241,11 +265,22 @@ async fn callback(
     let Some(account_id) = claims["account_id"].as_i64() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let response = callback_inner(&st, q, account_id, claims["return_to"].as_str().unwrap_or("web")).await;
+    let response = callback_inner(
+        &st,
+        q,
+        account_id,
+        claims["return_to"].as_str().unwrap_or("web"),
+    )
+    .await;
     consume_connection_oauth("instagram", &st.frontend_url, response)
 }
 
-async fn callback_inner(st: &AppState, q: HashMap<String, String>, account_id: i64, return_to: &str) -> Response {
+async fn callback_inner(
+    st: &AppState,
+    q: HashMap<String, String>,
+    account_id: i64,
+    return_to: &str,
+) -> Response {
     let base = st.frontend_url.trim_end_matches('/');
     if let Some(err) = q.get("error") {
         return Redirect::temporary(&format!(

@@ -7,6 +7,7 @@ import {
   AlertCircle,
   BellOff,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -22,6 +23,7 @@ import {
   Reply,
   RotateCcw,
   Send,
+  SmilePlus,
   Trash2,
   UserCheck,
   X,
@@ -31,6 +33,9 @@ import { Link, useLocation, useNavigate, useOutletContext, useParams } from "rea
 import Avatar from "~/components/next/Avatar";
 import { ConversationSidebar } from "~/components/next/conversation/ConversationSidebar";
 import { ReplyBox } from "~/components/next/conversation/ReplyBox";
+import { ContactAttachment, LocationAttachment, MessageError, UnsupportedContent } from "~/components/next/conversation/MessageExtras";
+import { QUICK_REACTIONS } from "~/components/next/conversation/WhatsappExtras";
+import { t } from "~/lib/i18n";
 import {
   type PendingUnverifiedLink,
   UnverifiedLinkPrompt,
@@ -539,6 +544,11 @@ export function Thread({
     }
   }
 
+  async function retryMessage(mid: number) {
+    const sent = await api<Message>(`${base}/messages/${mid}/retry`, { method: "POST" });
+    setMessages((prev) => prev.map((x) => (x.id === sent.id ? sent : x)));
+  }
+
   async function deleteMessage(mid: number) {
     await api(`${base}/messages/${mid}`, { method: "DELETE" }).catch(() => {});
     setMessages((prev) =>
@@ -548,11 +558,26 @@ export function Thread({
     );
   }
 
+  async function react(target: Message, emoji: string) {
+    const m = await api<Message>(`${base}/messages`, {
+      method: "POST",
+      json: { content: emoji, echo_id: crypto.randomUUID(), content_attributes: { is_reaction: true, in_reply_to: target.id } },
+    }).catch(() => null);
+    if (m) setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+  }
+
   if (error) return <Empty title="Could not load this conversation">{error}</Empty>;
   if (!conv) return <div className="p-6 text-sm text-n-slate-10">Loading...</div>;
 
   const inbox = inboxes[conv.inbox_id];
   const msgMap = Object.fromEntries(messages.map((m) => [m.id, m]));
+  // Reactions are messages pointing at another one; they show as chips under their target.
+  const reactionsByTarget: Record<number, Message[]> = {};
+  for (const m of messages) {
+    const target = m.content_attributes?.is_reaction ? m.content_attributes.in_reply_to : null;
+    if (target && msgMap[target]) (reactionsByTarget[target] ??= []).push(m);
+  }
+  const canReact = inbox?.channel_type === "Channel::Whatsapp" && conv.can_reply !== false;
   const isUnverified = isUnverifiedWebWidgetSession(conv, inbox?.channel_type);
 
   const interceptUnverifiedAnchor = (event: React.MouseEvent) => {
@@ -871,6 +896,7 @@ export function Thread({
               const curDay = dayDividerLabel(m.created_at);
               const showDate = curDay !== prevDay;
               const quoted = m.content_attributes?.in_reply_to ? msgMap[m.content_attributes.in_reply_to] : undefined;
+              if (m.content_attributes?.is_reaction && quoted) return null;
 
               return (
                 <div key={m.id}>
@@ -885,8 +911,13 @@ export function Thread({
                     m={m}
                     grouped={groupWithNext(m, messages[idx + 1])}
                     quoted={quoted}
+                    reactions={reactionsByTarget[m.id]}
+                    onReact={canReact && m.message_type === 0 && m.source_id ? (emoji) => void react(m, emoji) : undefined}
                     onReply={() => setReplyTo(m)}
                     onDelete={() => void deleteMessage(m.id)}
+                    onRetry={() => retryMessage(m.id)}
+                    accountId={accountId}
+                    channel={inbox?.channel_type}
                   />
                 </div>
               );
@@ -944,16 +975,27 @@ function Bubble({
   m,
   grouped,
   quoted,
+  reactions,
+  onReact,
   onReply,
   onDelete,
+  onRetry,
+  accountId,
+  channel,
 }: {
   m: Message;
   grouped: boolean;
   quoted?: Message;
+  reactions?: Message[];
+  onReact?: (emoji: string) => void;
   onReply: () => void;
   onDelete: () => void;
+  onRetry: () => Promise<void>;
+  accountId: number;
+  channel?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const [reactOpen, setReactOpen] = useState(false);
 
   if (m.message_type === 2) {
     return (
@@ -972,6 +1014,9 @@ function Bubble({
   }
 
   const out = m.message_type === 1;
+  const failed = out && !m.private && m.status === "failed";
+  const unsupported = !!m.content_attributes?.is_unsupported;
+  const who = m.sender?.name || "Contact";
   const tone = m.private
     ? "bg-n-solid-amber border border-n-amber-6/50 text-n-slate-12"
     : out
@@ -981,7 +1026,7 @@ function Bubble({
   return (
     <li
       data-message-id={m.id}
-      className={`group flex items-end gap-2 ${out ? "justify-end" : "justify-start"}`}
+      className={`group flex flex-wrap items-end gap-2 ${out ? "justify-end" : "justify-start"}`}
     >
       {!out && (
         <div className="mb-1 shrink-0">
@@ -1001,6 +1046,36 @@ function Bubble({
               out ? "right-2" : "left-2"
             } z-10 flex items-center gap-0.5 rounded-lg border border-n-weak bg-n-solid-1 px-1 py-0.5 text-n-slate-11 opacity-0 shadow-sm transition group-hover:pointer-events-auto group-hover:opacity-100`}
           >
+            {onReact && (
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setReactOpen((v) => !v)}
+                  title={t("PULSAR_WHATSAPP.REACT")}
+                  aria-label={t("PULSAR_WHATSAPP.REACT")}
+                  className="grid size-6 place-items-center rounded hover:bg-n-alpha-2 hover:text-n-slate-12"
+                >
+                  <SmilePlus className="size-3" />
+                </button>
+                {reactOpen && (
+                  <div className="absolute bottom-full left-0 mb-1 flex gap-0.5 rounded-lg border border-n-weak bg-n-solid-1 p-1 shadow-lg">
+                    {QUICK_REACTIONS.map((e) => (
+                      <button
+                        key={e}
+                        type="button"
+                        onClick={() => {
+                          setReactOpen(false);
+                          onReact(e);
+                        }}
+                        className="grid size-7 place-items-center rounded text-base hover:bg-n-alpha-2"
+                      >
+                        {e}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             <button
               type="button"
               onClick={onReply}
@@ -1048,7 +1123,9 @@ function Bubble({
           </div>
         )}
 
-        {m.content_attributes?.email?.html_content?.full && !m.content_attributes.deleted ? (
+        {unsupported ? (
+          <UnsupportedContent channel={channel} />
+        ) : m.content_attributes?.email?.html_content?.full && !m.content_attributes.deleted ? (
           <EmailMessage html={m.content_attributes.email.html_content.full} />
         ) : m.content && (
           m.content_attributes?.deleted ? (
@@ -1063,8 +1140,27 @@ function Bubble({
           )
         )}
 
-        {m.attachments?.map((a) =>
-          a.file_type === "image" ? (
+        {m.content_type === "input_select" && !!m.content_attributes?.items?.length && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {m.content_attributes.items.map((item, i) => (
+              <span
+                key={i}
+                className={`rounded-full border px-2.5 py-0.5 text-xs ${
+                  out && !m.private ? "border-white/40 text-white" : "border-n-weak text-n-slate-12"
+                }`}
+              >
+                {item.title}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {!unsupported && m.attachments?.map((a) =>
+          a.file_type === "location" ? (
+            <LocationAttachment key={a.id} a={a} sender={who} />
+          ) : a.file_type === "contact" ? (
+            <ContactAttachment key={a.id} a={a} sender={who} accountId={accountId} />
+          ) : a.file_type === "image" ? (
             <a key={a.id} href={a.data_url} target="_blank" rel="noreferrer" className="mt-2 block">
               <img src={a.thumb_url || a.data_url} alt="Attached image" className="max-h-64 rounded-lg object-cover" />
             </a>
@@ -1095,9 +1191,35 @@ function Bubble({
           {m.private && <Lock className="size-2.5" />}
           {m.sender?.name && `${m.sender.name} • `}
           {clock(m.created_at)}
-          {out && !m.private && m.status && <span title={m.status} aria-label={m.status}>{m.status === "failed" ? <AlertCircle className="size-3" /> : <Check className="size-3" />}</span>}
+          {out && !m.private && m.status && <span title={m.status} aria-label={m.status}>{m.status === "failed" ? (
+            <AlertCircle className="size-3" />
+          ) : m.status === "read" ? (
+            <CheckCheck className="size-3.5 text-white" strokeWidth={3} />
+          ) : m.status === "delivered" ? (
+            <CheckCheck className="size-3 opacity-70" />
+          ) : (
+            <Check className="size-3 opacity-70" />
+          )}</span>}
         </p>}
+        {!!reactions?.length && (
+          <div className={`absolute -bottom-3 ${out ? "left-2" : "right-2"} flex gap-0.5`}>
+            {reactions.map((r) => (
+              <span
+                key={r.id}
+                title={r.sender?.name || undefined}
+                className="rounded-full border border-n-weak bg-n-solid-1 px-1.5 text-xs shadow-2xs"
+              >
+                {r.content}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
+      {failed && (
+        <div className="flex basis-full justify-end">
+          <MessageError m={m} onRetry={onRetry} />
+        </div>
+      )}
     </li>
   );
 }

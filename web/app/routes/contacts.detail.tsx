@@ -11,6 +11,7 @@ import Spinner from "~/components/next/Spinner";
 import TabBar from "~/components/next/TabBar";
 import ContactNotes from "~/components/next/Contacts/ContactNotes";
 import ContactConversations from "~/components/next/Contacts/ContactConversations";
+import NewConversationDialog from "~/components/next/Contacts/NewConversationDialog";
 import ContactMergeDialog from "~/components/next/Contacts/ContactMergeDialog";
 import ConfirmContactDeleteDialog from "~/components/next/Contacts/ConfirmContactDeleteDialog";
 import type { ContactItem } from "~/components/next/Contacts/types";
@@ -27,6 +28,7 @@ export default function ContactDetailPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [composing, setComposing] = useState(false);
 
   // Profile form state
   const [firstName, setFirstName] = useState("");
@@ -253,9 +255,7 @@ export default function ContactDetailPage() {
               color="blue"
               size="sm"
               label={t("CONTACTS_LAYOUT.HEADER.SEND_MESSAGE")}
-              onClick={() => {
-                navigate(`/accounts/${accountId}/conversations`);
-              }}
+              onClick={() => setComposing(true)}
             />
           </div>
         </div>
@@ -500,6 +500,8 @@ export default function ContactDetailPage() {
           navigate(`/accounts/${accountId}/contacts/${baseId}`);
         }}
       />
+
+      {composing && <NewConversationDialog accountId={accountId} contact={contact} onClose={() => setComposing(false)} />}
 
       {/* Delete Dialog */}
       <ConfirmContactDeleteDialog

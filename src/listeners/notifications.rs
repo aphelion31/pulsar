@@ -481,9 +481,7 @@ async fn email(st: &AppState, id: i64) -> anyhow::Result<()> {
             ),
         ),
         4 => (
-            format!(
-                "{subject_name}, You have been mentioned in conversation [ID - {display_id}]"
-            ),
+            format!("{subject_name}, You have been mentioned in conversation [ID - {display_id}]"),
             format!(
                 "<p>Hi {name}, </p><p>You've been mentioned in a conversation.</p>{quote}<p>{link}View Message</a></p>"
             ),
@@ -716,10 +714,11 @@ async fn deliver_push(
                 let Some(token) = attrs["push_token"].as_str().filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let Some(endpoint) = fcm_url
-                    .as_deref()
-                    .or_else(|| fcm_key.as_ref().map(|_| "https://fcm.googleapis.com/fcm/send"))
-                else {
+                let Some(endpoint) = fcm_url.as_deref().or_else(|| {
+                    fcm_key
+                        .as_ref()
+                        .map(|_| "https://fcm.googleapis.com/fcm/send")
+                }) else {
                     continue;
                 };
                 let payload = json!({

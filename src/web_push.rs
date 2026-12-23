@@ -80,7 +80,14 @@ pub(crate) fn encrypt_aes128gcm(
     let mut salt = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut salt);
     let as_secret = SecretKey::random(&mut rand::thread_rng());
-    encrypt_aes128gcm_with_key_and_salt(&ua_pub, &auth, &as_secret, &salt, plaintext, DEFAULT_RECORD_SIZE)
+    encrypt_aes128gcm_with_key_and_salt(
+        &ua_pub,
+        &auth,
+        &as_secret,
+        &salt,
+        plaintext,
+        DEFAULT_RECORD_SIZE,
+    )
 }
 
 pub(crate) fn encrypt_aes128gcm_with_key_and_salt(
@@ -98,7 +105,10 @@ pub(crate) fn encrypt_aes128gcm_with_key_and_salt(
     );
     let ua_pub = PublicKey::from_sec1_bytes(ua_pub_bytes)?;
     let ua_sec1 = ua_pub.to_encoded_point(false);
-    anyhow::ensure!(ua_sec1.as_bytes().len() == 65, "invalid uncompressed UA key");
+    anyhow::ensure!(
+        ua_sec1.as_bytes().len() == 65,
+        "invalid uncompressed UA key"
+    );
     let as_sec1 = as_secret.public_key().to_encoded_point(false);
     let as_bytes = as_sec1.as_bytes();
     anyhow::ensure!(as_bytes.len() == 65, "invalid uncompressed AS key");
@@ -193,7 +203,9 @@ pub(crate) fn sign_vapid_header(
     let signing_input = format!("{header_b64}.{claims_b64}");
     let sig: Signature = signing_key.sign(signing_input.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
-    Ok(format!("vapid t={signing_input}.{sig_b64}, k={pub_key_b64}"))
+    Ok(format!(
+        "vapid t={signing_input}.{sig_b64}, k={pub_key_b64}"
+    ))
 }
 
 const BROWSER_PUSH_HOSTS: &[&str] = &["fcm.googleapis.com", "jmt17.google.com"];
@@ -288,7 +300,10 @@ mod tests {
         assert_eq!(&encrypted[0..16], &salt);
         assert_eq!(&encrypted[16..20], &4096u32.to_be_bytes());
         assert_eq!(encrypted[20], 65);
-        assert_eq!(&encrypted[21..86], as_key.public_key().to_encoded_point(false).as_bytes());
+        assert_eq!(
+            &encrypted[21..86],
+            as_key.public_key().to_encoded_point(false).as_bytes()
+        );
         assert_eq!(encrypted.len(), 86 + plaintext.len() + 1 + 16);
 
         let shared = diffie_hellman(
@@ -314,7 +329,8 @@ mod tests {
     #[test]
     fn roundtrip_encrypt_decrypt_and_vapid_es256() {
         let ua_secret = SecretKey::random(&mut rand::thread_rng());
-        let ua_pub_b64 = URL_SAFE_NO_PAD.encode(ua_secret.public_key().to_encoded_point(false).as_bytes());
+        let ua_pub_b64 =
+            URL_SAFE_NO_PAD.encode(ua_secret.public_key().to_encoded_point(false).as_bytes());
         let mut auth = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut auth);
         let auth_b64 = URL_SAFE_NO_PAD.encode(auth);

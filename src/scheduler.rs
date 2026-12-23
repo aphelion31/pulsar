@@ -220,15 +220,6 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
             .unwrap_or(json!([]));
         let template_params: Option<Value> = row.try_get("template_params")?;
 
-        let channel_type: String = sqlx::query_scalar(
-            "SELECT channel_type FROM inboxes WHERE id = $1 AND account_id = $2",
-        )
-        .bind(inbox_id)
-        .bind(account_id)
-        .fetch_optional(&st.db)
-        .await?
-        .unwrap_or_default();
-
         let label_ids: Vec<i64> = audience
             .as_array()
             .into_iter()
@@ -242,11 +233,11 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
             .filter_map(|a| a["id"].as_i64())
             .collect();
 
-        let contacts: Vec<(i64, Option<String>, Option<String>)> = if label_ids.is_empty() {
+        let contacts: Vec<(i64, Option<String>)> = if label_ids.is_empty() {
             Vec::new()
         } else {
             sqlx::query_as(
-                "SELECT DISTINCT c.id::bigint, c.phone_number, c.name
+                "SELECT DISTINCT c.id::bigint, c.phone_number
                  FROM contacts c
                  JOIN taggings tg ON tg.taggable_type = 'Contact' AND tg.taggable_id = c.id AND tg.context = 'labels'
                  JOIN tags t ON t.id = tg.tag_id
@@ -260,88 +251,28 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
             .await?
         };
 
-        for (contact_id, phone_opt, _name) in contacts {
-            let phone = phone_opt.as_deref().map(str::trim).unwrap_or("");
-            if phone.is_empty() {
+        for (contact_id, phone) in contacts {
+            let campaign = Campaign {
+                id: campaign_id,
+                account_id,
+                inbox_id,
+                sender_id,
+                message: &message,
+                template_params: template_params.as_ref().filter(|v| v.is_object()),
+            };
+            // One contact must not stop the rest of the audience.
+            if let Err(error) = campaign.send_to(st, contact_id, phone.as_deref()).await {
+                tracing::warn!(campaign_id, contact_id, %error, "campaign send failed");
                 sqlx::query(
-                    "INSERT INTO campaign_recipients
-                     (account_id, campaign_id, contact_id, inbox_id, status, error_code, error_title, error_message, message_content, failed_at, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, 3, 'missing_phone', 'Missing phone number', 'Contact has no phone number', $5, now(), now(), now())",
+                    "UPDATE campaign_recipients SET status = 5, failed_at = now(), error_message = $3, updated_at = now()
+                     WHERE campaign_id = $1 AND contact_id = $2 AND status = 0",
                 )
-                .bind(account_id)
                 .bind(campaign_id)
                 .bind(contact_id)
-                .bind(inbox_id)
-                .bind(&message)
+                .bind(error.to_string())
                 .execute(&st.db)
                 .await?;
-                continue;
             }
-            let source_id = if channel_type == "Channel::Whatsapp" {
-                phone.trim_start_matches('+').to_string()
-            } else {
-                phone.to_string()
-            };
-            let ci_id: Option<i64> = sqlx::query_scalar(
-                "SELECT id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND contact_id = $2 LIMIT 1",
-            )
-            .bind(inbox_id)
-            .bind(contact_id)
-            .fetch_optional(&st.db)
-            .await?;
-            let ci_id = match ci_id {
-                Some(id) => id,
-                None => sqlx::query_scalar(
-                    "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, now(), now()) RETURNING id::bigint",
-                )
-                .bind(contact_id)
-                .bind(inbox_id)
-                .bind(&source_id)
-                .fetch_one(&st.db)
-                .await?,
-            };
-            let conv = crate::channels::facebook::find_or_create_social_conversation(
-                &st.db, account_id, inbox_id, contact_id, ci_id, false,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-
-            let mut content_attrs = json!({});
-            if let Some(tp) = template_params.as_ref().filter(|v| v.is_object()) {
-                content_attrs[conversations::EXTRA_ADDITIONAL_ATTRS_KEY] =
-                    json!({ "template_params": tp });
-            }
-            let sender = sender_id.map(|sid| ("User", sid));
-            let sent = conversations::insert_message(
-                st,
-                &conv,
-                sender,
-                &message,
-                1,
-                false,
-                0,
-                content_attrs,
-                None,
-            )
-            .await
-            .is_ok();
-            let status_code = if sent { 0 } else { 3 };
-            sqlx::query(
-                "INSERT INTO campaign_recipients
-                 (account_id, campaign_id, contact_id, inbox_id, source_id, contact_inbox_id, status, message_content, sent_at, send_attempted_at, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $7 = 0 THEN now() ELSE NULL END, now(), now(), now())",
-            )
-            .bind(account_id)
-            .bind(campaign_id)
-            .bind(contact_id)
-            .bind(inbox_id)
-            .bind(&source_id)
-            .bind(ci_id)
-            .bind(status_code)
-            .bind(&message)
-            .execute(&st.db)
-            .await?;
         }
 
         sqlx::query(
@@ -352,6 +283,142 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
         .await?;
     }
     Ok(())
+}
+
+struct Campaign<'a> {
+    id: i64,
+    account_id: i64,
+    inbox_id: i64,
+    sender_id: Option<i64>,
+    message: &'a str,
+    template_params: Option<&'a Value>,
+}
+
+impl Campaign<'_> {
+    /// Sends the campaign to one contact. The recipient row is queued first, so the channel listener
+    /// can record the provider's message id and delivery status on it.
+    async fn send_to(
+        &self,
+        st: &AppState,
+        contact_id: i64,
+        phone: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let recipient: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO campaign_recipients
+             (account_id, campaign_id, contact_id, inbox_id, status, message_content, send_attempted_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, 0, $5, now(), now(), now())
+             ON CONFLICT (campaign_id, contact_id) DO NOTHING RETURNING id",
+        )
+        .bind(self.account_id)
+        .bind(self.id)
+        .bind(contact_id)
+        .bind(self.inbox_id)
+        .bind(self.message)
+        .fetch_optional(&st.db)
+        .await?;
+        let Some(recipient) = recipient else {
+            return Ok(());
+        };
+        let skip = |reason: &'static str| {
+            sqlx::query("UPDATE campaign_recipients SET status = 1, error_message = $2, updated_at = now() WHERE id = $1")
+                .bind(recipient)
+                .bind(reason)
+                .execute(&st.db)
+        };
+        if phone.is_none_or(|p| p.trim().is_empty()) {
+            skip("Contact has no phone number").await?;
+            return Ok(());
+        }
+        let api = |e: crate::common::ApiError| anyhow::anyhow!("{e:?}");
+        // A WhatsApp contact can also have a business-scoped id; prefer the thread with history.
+        let ci: Option<i64> = sqlx::query_scalar(
+            "SELECT ci.id::bigint FROM contact_inboxes ci WHERE ci.inbox_id = $1 AND ci.contact_id = $2
+             ORDER BY EXISTS (SELECT 1 FROM conversations c WHERE c.contact_inbox_id = ci.id) DESC, ci.id LIMIT 1",
+        )
+        .bind(self.inbox_id)
+        .bind(contact_id)
+        .fetch_optional(&st.db)
+        .await?;
+        let ci = match ci {
+            Some(ci) => ci,
+            None => {
+                let mut conn = st.db.acquire().await?;
+                crate::contacts::build_contact_inbox(
+                    &mut conn,
+                    self.account_id,
+                    contact_id,
+                    self.inbox_id,
+                    None,
+                )
+                .await
+                .map_err(api)?
+                .0
+            }
+        };
+        let (locked, channel): (bool, String) = sqlx::query_as(
+            "SELECT lock_to_single_conversation, channel_type FROM inboxes WHERE id = $1",
+        )
+        .bind(self.inbox_id)
+        .fetch_one(&st.db)
+        .await?;
+        let mut conv = crate::channels::facebook::find_or_create_social_conversation(
+            &st.db,
+            self.account_id,
+            self.inbox_id,
+            contact_id,
+            ci,
+            locked,
+        )
+        .await
+        .map_err(api)?;
+
+        // In campaign text `agent` is the campaign's sender, not the conversation's assignee.
+        let assignee = std::mem::replace(&mut conv.assignee_id, self.sender_id);
+        let drops = crate::listeners::automation::load_template_drops(&st.db, &conv).await;
+        conv.assignee_id = assignee;
+        let message = crate::listeners::automation::render_liquid_str(self.message, &drops);
+        let mut extra = json!({ "campaign_id": self.id });
+        if let Some(tp) = self.template_params {
+            let Some(rendered) =
+                crate::listeners::automation::render_template_value_checked(tp, &drops)
+            else {
+                skip("A template variable is blank for this contact").await?;
+                return Ok(());
+            };
+            extra["template_params"] = rendered;
+        }
+        sqlx::query(
+            "UPDATE campaign_recipients SET contact_inbox_id = $2, message_content = $3 WHERE id = $1",
+        )
+        .bind(recipient)
+        .bind(ci)
+        .bind(&message)
+        .execute(&st.db)
+        .await?;
+        let mut attrs = json!({});
+        attrs[conversations::EXTRA_ADDITIONAL_ATTRS_KEY] = extra;
+        conversations::insert_message(
+            st,
+            &conv,
+            self.sender_id.map(|id| ("User", id)),
+            &message,
+            1,
+            false,
+            0,
+            attrs,
+            None,
+        )
+        .await
+        .map_err(api)?;
+        // Only the WhatsApp listener reports back per recipient.
+        if channel != "Channel::Whatsapp" {
+            sqlx::query("UPDATE campaign_recipients SET status = 2, sent_at = now(), updated_at = now() WHERE id = $1 AND status = 0")
+                .bind(recipient)
+                .execute(&st.db)
+                .await?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
