@@ -41,4 +41,5 @@ for k in labels priority; do # 401 without captain_classifier, 422 without an LL
   code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$A/conversations/$CONV/suggestions/$k"); [[ "$code" =~ ^(200|401|422)$ ]] || fail "suggestions $k $code"
 done
 j -X POST "$A/data_imports/validate_source" -d '{"source_provider":"csv"}' | grep -q '"valid":false' || fail validate_source
+code=$(curl -s -o /dev/null -w '%{http_code}' "${AUTH[@]}" "$A/captain/stripe_settings"); [ "$code" = 404 ] || fail "stripe_settings off $code"
 echo "SMOKE OK conv=$CONV"
