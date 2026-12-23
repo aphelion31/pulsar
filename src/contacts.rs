@@ -1148,7 +1148,7 @@ async fn create(
     State(st): State<AppState>,
     Json(body): Json<CreateContactBody>,
 ) -> Result<Response, ApiError> {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     // Chatwoot #15453 / PR #15496: check-then-insert raced, so two concurrent creates with the same phone
     // (or email/identifier) both passed. Serialize creates per account; schema is Chatwoot's, no new index.
@@ -1253,6 +1253,11 @@ async fn create(
     });
 
     if let Some(inbox_id) = body.inbox_id {
+        if !au.is_admin()
+            && !crate::conversations::is_inbox_member(&st.db, inbox_id, user.id).await?
+        {
+            return Err(ApiError::not_found());
+        }
         let inbox: Option<(i32, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, channel_type FROM inboxes WHERE account_id = $1 AND id = $2",
         )
@@ -1757,7 +1762,7 @@ async fn contact_inbox_create(
     State(st): State<AppState>,
     Json(body): Json<CreateContactInboxBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     // Verify contact belongs to account
     let contact_exists: Option<(i32,)> =
@@ -1767,6 +1772,13 @@ async fn contact_inbox_create(
             .fetch_optional(&st.db)
             .await?;
     if contact_exists.is_none() {
+        return Err(ApiError::not_found());
+    }
+
+    // A WhatsApp source id moves here from its current contact, so the inbox must be the agent's own.
+    if !au.is_admin()
+        && !crate::conversations::is_inbox_member(&st.db, body.inbox_id, user.id).await?
+    {
         return Err(ApiError::not_found());
     }
 

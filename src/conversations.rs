@@ -279,7 +279,11 @@ pub(crate) async fn reload(db: &PgPool, id: i64) -> Result<Conv, ApiError> {
     .await?)
 }
 
-async fn is_inbox_member(db: &PgPool, inbox_id: i64, user_id: i64) -> Result<bool, ApiError> {
+pub(crate) async fn is_inbox_member(
+    db: &PgPool,
+    inbox_id: i64,
+    user_id: i64,
+) -> Result<bool, ApiError> {
     let r: Option<i32> =
         sqlx::query_scalar("SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2")
             .bind(inbox_id)
@@ -1199,6 +1203,9 @@ pub(crate) async fn insert_message(
         .execute(&st.db)
         .await?;
     }
+    if message_type == 0 {
+        reopen_conversation(st, c.id).await?;
+    }
     let c = reload(&st.db, c.id).await?;
     let mut data = msg_json(&st.db, &m, &c).await;
     if let Some(e) = echo_id {
@@ -1206,6 +1213,47 @@ pub(crate) async fn insert_message(
     }
     emit(st, &c, "message.created", data.clone()).await;
     Ok(data)
+}
+
+/// Chatwoot `Message#reopen_conversation`: a customer reply opens a snoozed or resolved conversation,
+/// or hands a resolved one back to the inbox's bot as pending. Blocked contacts never reopen.
+async fn reopen_conversation(st: &AppState, id: i64) -> Result<(), ApiError> {
+    let row: Option<(i32, bool, bool)> = sqlx::query_as(
+        "SELECT c.status,
+                EXISTS (SELECT 1 FROM agent_bot_inboxes b WHERE b.inbox_id = c.inbox_id AND b.status = 0),
+                EXISTS (SELECT 1 FROM captain_inboxes ci WHERE ci.inbox_id = c.inbox_id)
+         FROM conversations c LEFT JOIN contacts ct ON ct.id = c.contact_id
+         WHERE c.id = $1 AND c.status IN (1, 3) AND NOT COALESCE(ct.blocked, false)",
+    )
+    .bind(id)
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((previous, bot, captain)) = row else {
+        return Ok(());
+    };
+    // Captain only answers when a model is configured; pending would hide the reply otherwise.
+    let to_bot = previous == 1
+        && (bot
+            || (captain
+                && crate::captain::resolve_llm_config(&st.db, None)
+                    .await
+                    .is_ok()));
+    let next = if to_bot { 2 } else { 0 };
+    let changed = sqlx::query(
+        "UPDATE conversations SET status = $2, snoozed_until = NULL, status_changed_at = now(), updated_at = now()
+         WHERE id = $1 AND status = $3",
+    )
+    .bind(id)
+    .bind(next)
+    .bind(previous)
+    .execute(&st.db)
+    .await?
+    .rows_affected();
+    if changed > 0 {
+        let change = json!({ "status": { "previous_value": previous, "current_value": next } });
+        emit_conv_changed(st, id, "conversation.status_changed", Some(change)).await?;
+    }
+    Ok(())
 }
 
 /// Re-broadcasts a message after a channel changed it (delivery status, late attachment).
@@ -2005,9 +2053,10 @@ async fn create(
             .await?;
     ok.ok_or_else(ApiError::not_found)?;
 
-    let ci: Option<i64> = sqlx::query_scalar("SELECT id FROM contact_inboxes WHERE contact_id = $1 AND inbox_id = $2 ORDER BY id LIMIT 1")
+    let ci: Option<i64> = sqlx::query_scalar("SELECT id FROM contact_inboxes WHERE contact_id = $1 AND inbox_id = $2 ORDER BY (source_id = $3) DESC NULLS LAST, id LIMIT 1")
         .bind(contact_id)
         .bind(inbox_id)
+        .bind(b["source_id"].as_str())
         .fetch_optional(&st.db)
         .await?;
     let ci = match ci {
@@ -2034,7 +2083,18 @@ async fn create(
     if let Some(a) = assignee {
         require_member(&st.db, account_id, a).await?;
     }
-    let id: i64 = sqlx::query_scalar(
+    // Chatwoot `ConversationBuilder`: a single-conversation inbox reuses the contact's last one.
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT c.id::bigint FROM conversations c JOIN inboxes i ON i.id = c.inbox_id
+         WHERE c.contact_inbox_id = $1 AND i.lock_to_single_conversation ORDER BY c.id DESC LIMIT 1",
+    )
+    .bind(ci)
+    .fetch_optional(&st.db)
+    .await?;
+    let c = if let Some(id) = existing {
+        reload(&st.db, id).await?
+    } else {
+        let id: i64 = sqlx::query_scalar(
         "INSERT INTO conversations (account_id, inbox_id, status, assignee_id, contact_id, contact_inbox_id, team_id,
             additional_attributes, custom_attributes, last_activity_at, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), now(), now()) RETURNING id::bigint",
@@ -2050,13 +2110,14 @@ async fn create(
     .bind(b.get("custom_attributes").filter(|v| v.is_object()).cloned().unwrap_or(json!({})))
     .fetch_one(&st.db)
     .await?;
-    // chatwoot#16151: labels in the create payload are applied before conversation.created fires,
-    // so listeners never see the conversation without them.
-    let labels = known_labels(&st.db, account_id, parse_labels(&b["labels"])).await?;
-    if !labels.is_empty() {
-        set_labels(&st.db, id, &labels).await?;
-    }
-    let c = emit_conv(&st, id, "conversation.created").await?;
+        // chatwoot#16151: labels in the create payload are applied before conversation.created fires,
+        // so listeners never see the conversation without them.
+        let labels = known_labels(&st.db, account_id, parse_labels(&b["labels"])).await?;
+        if !labels.is_empty() {
+            set_labels(&st.db, id, &labels).await?;
+        }
+        emit_conv(&st, id, "conversation.created").await?
+    };
     if let Some(content) = b["message"]["content"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -2074,7 +2135,7 @@ async fn create(
         )
         .await?;
     }
-    let c = reload(&st.db, id).await?;
+    let c = reload(&st.db, c.id).await?;
     Ok(Json(conv_json(&st.db, &c).await))
 }
 
@@ -3096,7 +3157,8 @@ async fn messages_retry(
     // Chatwoot clears source_id on retry for channels other than API and web widget. Those two keep it.
     let keep_source = is_api_or_widget(&st.db, c.inbox_id).await?;
     let claimed: Option<Msg> = sqlx::query_as(&format!(
-        "UPDATE messages AS m SET status = 0, source_id = CASE WHEN $2 THEN m.source_id ELSE NULL END, updated_at = now()
+        "UPDATE messages AS m SET status = 0, source_id = CASE WHEN $2 THEN m.source_id ELSE NULL END,
+            content_attributes = (content_attributes::jsonb - 'external_error')::json, updated_at = now()
          WHERE m.id = $1 AND m.status = 3 AND m.message_type = 1 RETURNING {MSG_COLS}"
     ))
     .bind(m.id)
@@ -4076,10 +4138,10 @@ async fn conversation_campaign_history(
         .filter_map(|r| {
             let status_int: i32 = r.try_get("status").ok()?;
             let status = match status_int {
-                1 => "sent",
-                2 => "delivered",
-                3 => "read",
-                4 => "failed",
+                2 => "sent",
+                3 => "delivered",
+                4 => "read",
+                5 => "failed",
                 _ => "pending",
             };
             Some(json!({

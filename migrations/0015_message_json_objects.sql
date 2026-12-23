@@ -15,3 +15,9 @@ BEGIN
    WHERE jsonb_typeof(external_source_ids) = 'string';
   COMMENT ON COLUMN messages.content_attributes IS 'pulsar:json-object';
 END $$;
+
+-- Pulsar up to 1.16 stored its own recipient codes (0 sent, 3 failed) and the contact's address as
+-- source_id. Chatwoot uses 2 sent, 3 delivered, 5 failed and the provider message id. Chatwoot rows never
+-- match: queued has no sent_at and delivered always has delivered_at.
+UPDATE campaign_recipients SET status = 2, source_id = NULL WHERE status = 0 AND sent_at IS NOT NULL;
+UPDATE campaign_recipients SET status = 5, source_id = NULL WHERE status = 3 AND delivered_at IS NULL;

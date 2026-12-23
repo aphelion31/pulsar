@@ -328,6 +328,17 @@ async fn webhook(
                         true
                     }
                 };
+                // Phone and id-only payloads of one new customer can arrive together; the user id is
+                // always locked last, so the two cannot deadlock.
+                let _alias_guard = match ids.last().filter(|id| *id != from) {
+                    Some(id) if !existing_conversation_only => tokio::time::timeout(
+                        whatsapp_sender_lock_timeout(),
+                        whatsapp_sender_lock(inbox, id).lock_owned(),
+                    )
+                    .await
+                    .ok(),
+                    _ => None,
+                };
                 process_message(
                     &st,
                     account,
@@ -382,6 +393,30 @@ async fn process_status(
     for (conv, message) in updated {
         crate::conversations::emit_message_updated(st, conv, message).await?;
     }
+    // Chatwoot `CampaignRecipient#update_from_whatsapp_status!`: forward only, and a delivered or
+    // read message never becomes failed.
+    let recipient = match n {
+        1 => 3,
+        2 => 4,
+        3 => 5,
+        _ => return Ok(()),
+    };
+    sqlx::query(
+        "UPDATE campaign_recipients SET status = $1, updated_at = now(),
+             delivered_at = CASE WHEN $1 = 3 THEN now() ELSE delivered_at END,
+             read_at = CASE WHEN $1 = 4 THEN now() ELSE read_at END,
+             failed_at = CASE WHEN $1 = 5 THEN now() ELSE failed_at END,
+             error_message = CASE WHEN $1 = 5 THEN $5 ELSE error_message END
+         WHERE account_id = $2 AND inbox_id = $3 AND source_id = $4
+           AND CASE WHEN $1 = 5 THEN status NOT IN (3, 4) ELSE status < $1 END",
+    )
+    .bind(recipient)
+    .bind(account)
+    .bind(inbox)
+    .bind(id)
+    .bind(status_error(status))
+    .execute(&st.db)
+    .await?;
     Ok(())
 }
 
@@ -400,7 +435,13 @@ fn status_error(status: &Value) -> Option<String> {
 /// The customer's identifiers for a message, phone first then business-scoped user ids. Echoes are
 /// sent by the business, so the customer is the recipient.
 fn peer_ids(msg: &Value, value: &Value, echo: bool) -> Vec<String> {
-    let contact = &value["contacts"][0];
+    let contacts = value["contacts"].as_array().map_or(&[][..], Vec::as_slice);
+    let same = |a: &Value, b: &Value| a.is_string() && a == b;
+    let contact = contacts
+        .iter()
+        .find(|c| same(&c["wa_id"], &msg["from"]) || same(&c["user_id"], &msg["from_user_id"]))
+        .or_else(|| contacts.first().filter(|_| contacts.len() == 1))
+        .unwrap_or(&Value::Null);
     let keys = if echo {
         [&msg["to"], &msg["to_parent_user_id"], &msg["to_user_id"]]
     } else {
@@ -929,6 +970,8 @@ async fn media(
                 || h.ends_with(".facebook.com")
                 || h == "fbcdn.net"
                 || h.ends_with(".fbcdn.net")
+                || h == "fbsbx.com"
+                || h.ends_with(".fbsbx.com")
         })
     {
         anyhow::bail!("untrusted media host")
@@ -1527,17 +1570,44 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     }.await;
     match result {
         Ok(source) => {
-            sqlx::query("UPDATE messages SET source_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3").bind(source).bind(id).bind(ev.account_id).execute(&st.db).await?;
+            sqlx::query("UPDATE messages SET source_id = $1, updated_at = now() WHERE id = $2 AND account_id = $3").bind(&source).bind(id).bind(ev.account_id).execute(&st.db).await?;
+            record_campaign_send(&st.db, id, ev.account_id, Ok(&source)).await?;
         }
         Err(e) => {
+            record_campaign_send(&st.db, id, ev.account_id, Err(&e.to_string())).await?;
             sqlx::query("UPDATE messages SET status = 3, content_attributes = COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('external_error', $1::text), updated_at = now() WHERE id = $2 AND account_id = $3").bind(e.to_string()).bind(id).bind(ev.account_id).execute(&st.db).await?;
         }
     }
     Ok(())
 }
 
+/// Records the provider result on the campaign recipient a message was sent for, if any.
+async fn record_campaign_send(
+    db: &PgPool,
+    message: i64,
+    account: i64,
+    result: Result<&str, &str>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE campaign_recipients r SET status = CASE WHEN $3::text IS NULL THEN 5 ELSE 2 END,
+             source_id = $3, error_message = $4, updated_at = now(),
+             sent_at = CASE WHEN $3::text IS NULL THEN r.sent_at ELSE now() END,
+             failed_at = CASE WHEN $3::text IS NULL THEN now() END
+         FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.id = $1 AND m.account_id = $2 AND r.account_id = m.account_id AND r.contact_id = c.contact_id
+           AND r.campaign_id::text = m.additional_attributes ->> 'campaign_id'",
+    )
+    .bind(message)
+    .bind(account)
+    .bind(result.ok())
+    .bind(result.err())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 /// `input_select` in Chatwoot's content type list.
-const INPUT_SELECT: i32 = 3;
+const INPUT_SELECT: i32 = 4;
 /// Meta limits: 3 reply buttons of 20 characters; lists take 10 rows of 24 characters and a
 /// 20-character menu button.
 const MAX_BUTTONS: usize = 3;

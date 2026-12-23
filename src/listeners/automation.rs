@@ -1359,7 +1359,7 @@ async fn execute_rule(
     Ok(())
 }
 
-async fn load_template_drops(
+pub(crate) async fn load_template_drops(
     db: &PgPool,
     conv: &Conv,
 ) -> std::collections::HashMap<String, String> {
