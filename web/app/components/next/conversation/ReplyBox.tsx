@@ -392,7 +392,10 @@ export function ReplyBox({
   async function send() {
     const content = text;
     if (!content.trim() && files.length === 0 && signedAttachments.length === 0) return;
-    if (replyLocked) return;
+    if (replyLocked) {
+      setError(t("PULSAR_WHATSAPP.WINDOW_CLOSED"));
+      return;
+    }
     typing.stop();
     setBusy(true);
     setError("");

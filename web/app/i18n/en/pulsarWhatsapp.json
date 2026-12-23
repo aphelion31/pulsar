@@ -2,7 +2,7 @@
   "PULSAR_WHATSAPP": {
     "WINDOW_OPEN": "Reply window closes in {time}",
     "WINDOW_CLOSING": "Reply window closes in {time}. After that, only approved templates can be sent.",
-    "WINDOW_CLOSED": "The 24-hour reply window is closed. Send an approved template to reopen the conversation.",
+    "WINDOW_CLOSED": "The 24-hour reply window is closed. Only approved templates can be sent until the customer replies.",
     "WINDOW_NEVER": "The customer hasn't written yet. Start the conversation with an approved template.",
     "HOURS_MINUTES": "{h} h {m} min",
     "MINUTES": "{m} min",

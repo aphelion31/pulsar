@@ -2,7 +2,7 @@
   "PULSAR_WHATSAPP": {
     "WINDOW_OPEN": "Jendela balasan ditutup dalam {time}",
     "WINDOW_CLOSING": "Jendela balasan ditutup dalam {time}. Setelah itu hanya template yang disetujui yang dapat dikirim.",
-    "WINDOW_CLOSED": "Jendela balasan 24 jam sudah ditutup. Kirim template yang disetujui untuk membuka kembali percakapan.",
+    "WINDOW_CLOSED": "Jendela balasan 24 jam sudah ditutup. Hanya template yang disetujui yang bisa dikirim sampai pelanggan membalas.",
     "WINDOW_NEVER": "Pelanggan belum pernah mengirim pesan. Mulai percakapan dengan template yang disetujui.",
     "HOURS_MINUTES": "{h} j {m} mnt",
     "MINUTES": "{m} mnt",

@@ -1576,6 +1576,15 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         Err(e) => {
             record_campaign_send(&st.db, id, ev.account_id, Err(&e.to_string())).await?;
             sqlx::query("UPDATE messages SET status = 3, content_attributes = COALESCE(content_attributes, '{}'::json)::jsonb || jsonb_build_object('external_error', $1::text), updated_at = now() WHERE id = $2 AND account_id = $3").bind(e.to_string()).bind(id).bind(ev.account_id).execute(&st.db).await?;
+            // The open thread shows the error and the retry button without a reload.
+            let conv: i64 =
+                sqlx::query_scalar("SELECT conversation_id::bigint FROM messages WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&st.db)
+                    .await?;
+            crate::conversations::emit_message_updated(st, conv, id)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         }
     }
     Ok(())

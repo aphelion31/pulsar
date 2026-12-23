@@ -2,7 +2,7 @@
   "PULSAR_WHATSAPP": {
     "WINDOW_OPEN": "La ventana de respuesta se cierra en {time}",
     "WINDOW_CLOSING": "La ventana de respuesta se cierra en {time}. Después solo se pueden enviar plantillas aprobadas.",
-    "WINDOW_CLOSED": "La ventana de respuesta de 24 horas está cerrada. Enviá una plantilla aprobada para reabrir la conversación.",
+    "WINDOW_CLOSED": "La ventana de respuesta de 24 horas está cerrada. Solo se pueden enviar plantillas aprobadas hasta que el cliente responda.",
     "WINDOW_NEVER": "El cliente todavía no escribió. Iniciá la conversación con una plantilla aprobada.",
     "HOURS_MINUTES": "{h} h {m} min",
     "MINUTES": "{m} min",
@@ -21,6 +21,25 @@
     "OPTIONS_ADD_ROW": "Agregar opción",
     "OPTIONS_LIST_LABEL": "Texto del botón de la lista",
     "OPTIONS_LIST_LABEL_DEFAULT": "Ver opciones",
-    "REACT": "Reaccionar"
+    "REACT": "Reaccionar",
+    "TEMPLATE_HEADER_UNSUPPORTED": "El tipo de encabezado de esta plantilla no se puede enviar desde aquí.",
+    "TEMPLATE_LOADING": "Cargando plantillas",
+    "HEADER_VARIABLE": "Variable de encabezado {n}",
+    "MEDIA_IMAGE": "URL de la imagen",
+    "MEDIA_VIDEO": "URL del video",
+    "MEDIA_DOCUMENT": "URL del documento",
+    "DOCUMENT_NAME": "Nombre del archivo (opcional)",
+    "BUTTON_URL": "Final del enlace para el botón {text}",
+    "BUTTON_CODE": "Código de oferta para el botón {text}",
+    "NEW_TITLE": "Nuevo mensaje para {name}",
+    "NEW_INBOX": "Bandeja",
+    "NEW_MESSAGE": "Mensaje",
+    "NEW_NO_INBOX": "Ninguna bandeja puede contactar a esta persona. Agregá primero un teléfono o un correo.",
+    "RETRY": "Intentar enviar de nuevo",
+    "SECRET_TITLE": "App secret de Meta",
+    "SECRET_HELP": "Sin él se rechazan los mensajes entrantes de WhatsApp. Copialo de tu app de Meta, en App settings, Basic.",
+    "SECRET_SET": "Hay un secret guardado. Ingresá uno nuevo para reemplazarlo.",
+    "SECRET_MISSING": "Esta bandeja no tiene un secret guardado. Los mensajes entrantes se rechazan salvo que el servidor tenga WHATSAPP_APP_SECRET.",
+    "SECRET_SAVE": "Guardar secret"
   }
 }

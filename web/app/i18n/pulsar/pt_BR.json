@@ -2,7 +2,7 @@
   "PULSAR_WHATSAPP": {
     "WINDOW_OPEN": "A janela de resposta fecha em {time}",
     "WINDOW_CLOSING": "A janela de resposta fecha em {time}. Depois disso, só é possível enviar modelos aprovados.",
-    "WINDOW_CLOSED": "A janela de resposta de 24 horas está fechada. Envie um modelo aprovado para reabrir a conversa.",
+    "WINDOW_CLOSED": "A janela de resposta de 24 horas está fechada. Só é possível enviar modelos aprovados até o cliente responder.",
     "WINDOW_NEVER": "O cliente ainda não escreveu. Inicie a conversa com um modelo aprovado.",
     "HOURS_MINUTES": "{h} h {m} min",
     "MINUTES": "{m} min",
@@ -21,6 +21,25 @@
     "OPTIONS_ADD_ROW": "Adicionar opção",
     "OPTIONS_LIST_LABEL": "Texto do botão da lista",
     "OPTIONS_LIST_LABEL_DEFAULT": "Ver opções",
-    "REACT": "Reagir"
+    "REACT": "Reagir",
+    "TEMPLATE_HEADER_UNSUPPORTED": "O tipo de cabeçalho deste modelo não pode ser enviado daqui.",
+    "TEMPLATE_LOADING": "Carregando modelos",
+    "HEADER_VARIABLE": "Variável de cabeçalho {n}",
+    "MEDIA_IMAGE": "URL da imagem",
+    "MEDIA_VIDEO": "URL do vídeo",
+    "MEDIA_DOCUMENT": "URL do documento",
+    "DOCUMENT_NAME": "Nome do arquivo (opcional)",
+    "BUTTON_URL": "Final do link do botão {text}",
+    "BUTTON_CODE": "Código da oferta do botão {text}",
+    "NEW_TITLE": "Nova mensagem para {name}",
+    "NEW_INBOX": "Caixa de entrada",
+    "NEW_MESSAGE": "Mensagem",
+    "NEW_NO_INBOX": "Nenhuma caixa de entrada alcança este contato. Adicione primeiro um telefone ou e-mail.",
+    "RETRY": "Tentar enviar novamente",
+    "SECRET_TITLE": "App secret da Meta",
+    "SECRET_HELP": "Sem ele, as mensagens recebidas do WhatsApp são rejeitadas. Copie-o do seu app da Meta, em App settings, Basic.",
+    "SECRET_SET": "Há um secret salvo. Digite um novo para substituí-lo.",
+    "SECRET_MISSING": "Esta caixa de entrada não tem um secret. As mensagens recebidas são rejeitadas, a menos que o servidor tenha WHATSAPP_APP_SECRET.",
+    "SECRET_SAVE": "Salvar secret"
   }
 }

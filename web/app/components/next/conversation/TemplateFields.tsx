@@ -76,6 +76,7 @@ export function TemplateFields({
         <label className="block text-xs text-n-slate-11">
           {t("PULSAR_WHATSAPP.TEMPLATE_SELECT")}
           <select
+            aria-label={t("PULSAR_WHATSAPP.TEMPLATE_SELECT")}
             value={selected}
             onChange={(e) => {
               setSelected(e.target.value);

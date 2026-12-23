@@ -7,6 +7,7 @@ import {
   AlertCircle,
   BellOff,
   Check,
+  CheckCheck,
   CheckCircle2,
   ChevronDown,
   Clock,
@@ -1190,7 +1191,15 @@ function Bubble({
           {m.private && <Lock className="size-2.5" />}
           {m.sender?.name && `${m.sender.name} • `}
           {clock(m.created_at)}
-          {out && !m.private && m.status && <span title={m.status} aria-label={m.status}>{m.status === "failed" ? <AlertCircle className="size-3" /> : <Check className="size-3" />}</span>}
+          {out && !m.private && m.status && <span title={m.status} aria-label={m.status}>{m.status === "failed" ? (
+            <AlertCircle className="size-3" />
+          ) : m.status === "read" ? (
+            <CheckCheck className="size-3.5 text-white" strokeWidth={3} />
+          ) : m.status === "delivered" ? (
+            <CheckCheck className="size-3 opacity-70" />
+          ) : (
+            <Check className="size-3 opacity-70" />
+          )}</span>}
         </p>}
         {!!reactions?.length && (
           <div className={`absolute -bottom-3 ${out ? "left-2" : "right-2"} flex gap-0.5`}>
