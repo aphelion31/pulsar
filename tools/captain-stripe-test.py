@@ -713,6 +713,17 @@ def run(base, binary, env):
     settle()
     check(len(STRIPE.refunds) == 1, f"concurrent yes messages refund once ({len(STRIPE.refunds)})")
 
+    if os.environ.get("PLAYWRIGHT"):
+        print("widget buttons in a browser")
+        fresh()
+        v = Visitor()
+        v.verify()
+        v.say("refund please", refund_call(), "x")
+        out = subprocess.run(["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "e2e-widget-refund.js")],
+                             env=os.environ | {"BASE": base, "WEBSITE_TOKEN": web["website_token"], "AUTH_TOKEN": v.h["X-Auth-Token"]},
+                             capture_output=True, text=True)
+        check(out.returncode == 0 and len(STRIPE.refunds) == 1, f"tapping the buttons refunds once ({out.stdout}{out.stderr[-600:]})")
+
     print("token refresh")
     fresh()
     t = ApiConversation()
