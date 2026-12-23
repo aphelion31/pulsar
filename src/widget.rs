@@ -1292,7 +1292,9 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1 AND account_id = $3",
+               updated_at = now() WHERE id = $1 AND account_id = $3
+               AND NOT (COALESCE(additional_attributes, '{}'::jsonb) ? 'captain_stripe_refund_prompt'
+                        AND COALESCE(content_attributes::jsonb, '{}'::jsonb) ? 'submitted_values')",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))

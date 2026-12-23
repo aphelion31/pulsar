@@ -509,6 +509,12 @@ def run(base, binary, env):
     check("on its way" in v.public()[-1]["content"], "customer told")
     notes = [m for m in messages(v.conv) if m["private"]]
     check(len(notes) == 1 and "re_1" in notes[0]["content"], "private note with refund ID")
+    posted = len(v.public())
+    for retry in (token, p2["attrs"]["items"][1]["value"]):  # the widget resends after a lost response
+        v.tap(p2["id"], retry)
+    stored = next(m for m in messages(v.conv) if m["id"] == p2["id"])["attrs"]["submitted_values"][0]["value"]
+    check(len(STRIPE.refunds) == 1 and stored == token and len(v.public()) == posted,
+          "a repeated or changed PATCH neither refunds again nor replaces the accepted answer")
     v.say("refund again", [("stripe_refund_payment", {"payment_id": "ch_1", "confirmed": True})], "done")
     check(len(STRIPE.refunds) == 1 and any("Refunded 15.00 USD" in r for r in tool_results()), "same payment again returns the earlier result")
 
