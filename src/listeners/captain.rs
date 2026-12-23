@@ -48,7 +48,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let private: bool = r.try_get("private")?;
     let assignee_id: Option<i64> = r.try_get("assignee_id")?;
     let status: i32 = r.try_get("status")?;
-    let content: String = r.try_get::<Option<String>, _>("content")?.unwrap_or_default();
+    let content: String = r
+        .try_get::<Option<String>, _>("content")?
+        .unwrap_or_default();
     if msg_type != 0
         || private
         || content.trim().is_empty()
@@ -64,7 +66,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let assistant_id: i64 = r.try_get("assistant_id")?;
     let assistant_name: String = r.try_get("assistant_name")?;
     let description: Option<String> = r.try_get("description")?;
-    let config: Value = r.try_get::<Option<Value>, _>("config")?.unwrap_or(json!({}));
+    let config: Value = r
+        .try_get::<Option<Value>, _>("config")?
+        .unwrap_or(json!({}));
     let instructions = config["instructions"]
         .as_str()
         .or(description.as_deref())
@@ -99,7 +103,8 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .try_get::<Option<Value>, _>("contact_add_attrs")?
         .unwrap_or(json!({}));
     let mut attr_sections = Vec::new();
-    if let Some(block) = format_delimited_attributes(&contact_custom_attrs, &contact_add_attrs, &[]) {
+    if let Some(block) = format_delimited_attributes(&contact_custom_attrs, &contact_add_attrs, &[])
+    {
         attr_sections.push(format!("Contact Attributes:\n{block}"));
     }
     if let Some(block) = format_delimited_attributes(

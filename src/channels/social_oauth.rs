@@ -20,7 +20,10 @@ use std::collections::HashMap;
 use crate::{
     ar_encryption,
     channels::facebook::{find_or_create_social_contact, find_or_create_social_conversation},
-    common::{ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth, require_account, start_connection_oauth},
+    common::{
+        ApiResult, AppState, CurrentUser, connection_oauth_claims, consume_connection_oauth,
+        require_account, start_connection_oauth,
+    },
     conversations::insert_message,
     events::Event,
 };
@@ -72,17 +75,24 @@ async fn tiktok_auth(
         .require_admin()?;
     let client_key = std::env::var("TIKTOK_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let (state, cookie) = start_connection_oauth("tiktok", base, json!({"account_id": account_id, "extra": body["return_to"].as_str().unwrap_or("web")}));
+    let (state, cookie) = start_connection_oauth(
+        "tiktok",
+        base,
+        json!({"account_id": account_id, "extra": body["return_to"].as_str().unwrap_or("web")}),
+    );
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_key", &client_key);
     ser.append_pair("response_type", "code");
     ser.append_pair("scope", "user.info.basic,im.message.send,im.message.read");
     ser.append_pair("redirect_uri", &format!("{base}/tiktok/callback"));
     ser.append_pair("state", &state);
-    Ok(([(SET_COOKIE, cookie)], Json(json!({
-        "success": true,
-        "url": format!("https://www.tiktok.com/v2/auth/authorize/?{}", ser.finish()),
-    }))))
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({
+            "success": true,
+            "url": format!("https://www.tiktok.com/v2/auth/authorize/?{}", ser.finish()),
+        })),
+    ))
 }
 
 async fn twitter_auth(
@@ -116,7 +126,11 @@ async fn google_auth(
         .require_admin()?;
     let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let (state, cookie) = start_connection_oauth("google", base, json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}));
+    let (state, cookie) = start_connection_oauth(
+        "google",
+        base,
+        json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}),
+    );
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &client_id);
     ser.append_pair("redirect_uri", &format!("{base}/google/callback"));
@@ -125,10 +139,13 @@ async fn google_auth(
     ser.append_pair("access_type", "offline");
     ser.append_pair("prompt", "consent");
     ser.append_pair("state", &state);
-    Ok(([(SET_COOKIE, cookie)], Json(json!({
-        "success": true,
-        "url": format!("https://accounts.google.com/o/oauth2/v2/auth?{}", ser.finish()),
-    }))))
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({
+            "success": true,
+            "url": format!("https://accounts.google.com/o/oauth2/v2/auth?{}", ser.finish()),
+        })),
+    ))
 }
 
 async fn microsoft_auth(
@@ -142,7 +159,11 @@ async fn microsoft_auth(
         .require_admin()?;
     let client_id = std::env::var("AZURE_APP_ID").unwrap_or_default();
     let base = st.frontend_url.trim_end_matches('/');
-    let (state, cookie) = start_connection_oauth("microsoft", base, json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}));
+    let (state, cookie) = start_connection_oauth(
+        "microsoft",
+        base,
+        json!({"account_id": account_id, "extra": body["email"].as_str().unwrap_or("")}),
+    );
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     ser.append_pair("client_id", &client_id);
     ser.append_pair("redirect_uri", &format!("{base}/microsoft/callback"));
@@ -150,10 +171,13 @@ async fn microsoft_auth(
     ser.append_pair("scope", "offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send User.Read");
     ser.append_pair("prompt", "select_account");
     ser.append_pair("state", &state);
-    Ok(([(SET_COOKIE, cookie)], Json(json!({
-        "success": true,
-        "url": format!("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?{}", ser.finish()),
-    }))))
+    Ok((
+        [(SET_COOKIE, cookie)],
+        Json(json!({
+            "success": true,
+            "url": format!("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?{}", ser.finish()),
+        })),
+    ))
 }
 
 // ---------- OAuth callbacks ----------
@@ -173,7 +197,11 @@ async fn tiktok_callback(
     consume_connection_oauth("tiktok", &st.frontend_url, response)
 }
 
-async fn tiktok_callback_inner(st: &AppState, q: HashMap<String, String>, account_id: i64) -> Response {
+async fn tiktok_callback_inner(
+    st: &AppState,
+    q: HashMap<String, String>,
+    account_id: i64,
+) -> Response {
     let base = st.frontend_url.trim_end_matches('/');
     let Some(code) = q.get("code").filter(|s| !s.is_empty()) else {
         return Redirect::temporary(&format!(

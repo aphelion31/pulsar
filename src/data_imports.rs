@@ -901,9 +901,7 @@ async fn upsert_contact(
     ] {
         attrs.remove(key);
     }
-    if preserve_company_domain
-        && let Some(ref raw_cd) = company_domain
-    {
+    if preserve_company_domain && let Some(ref raw_cd) = company_domain {
         attrs.insert("company_domain".into(), json!(raw_cd));
     }
 

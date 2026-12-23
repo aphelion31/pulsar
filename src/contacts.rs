@@ -1852,7 +1852,11 @@ async fn notes_index(
     Query(q): Query<NotesPage>,
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
-    let page = q.page.and_then(|p| p.parse::<i64>().ok()).unwrap_or(1).max(1);
+    let page = q
+        .page
+        .and_then(|p| p.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
     let offset = (page - 1).saturating_mul(NOTES_PER_PAGE);
 
     let total_count: i64 = sqlx::query_scalar(
@@ -1881,7 +1885,9 @@ async fn notes_index(
 
     let payload: Vec<Value> = rows.iter().map(note_to_json).collect();
     let total_pages = (total_count + NOTES_PER_PAGE - 1) / NOTES_PER_PAGE;
-    Ok(Json(json!({"payload": payload, "meta": {"total_count": total_count, "page": page, "total_pages": total_pages}})))
+    Ok(Json(
+        json!({"payload": payload, "meta": {"total_count": total_count, "page": page, "total_pages": total_pages}}),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2175,9 +2181,17 @@ pub(crate) async fn merge_contacts_in_tx(
     if base_id == mergee_id {
         return Ok(());
     }
-    let valid: i64 = sqlx::query_scalar("SELECT count(*) FROM contacts WHERE account_id = $1 AND id IN ($2, $3)")
-        .bind(account_id).bind(base_id).bind(mergee_id).fetch_one(&mut **tx).await?;
-    if valid != 2 { return Err(ApiError::not_found()); }
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM contacts WHERE account_id = $1 AND id IN ($2, $3)",
+    )
+    .bind(account_id)
+    .bind(base_id)
+    .bind(mergee_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if valid != 2 {
+        return Err(ApiError::not_found());
+    }
 
     // 1. Reassign conversations
     sqlx::query(
@@ -2207,7 +2221,10 @@ pub(crate) async fn merge_contacts_in_tx(
 
     // Preserve individual sessions even when they share an inbox. Source IDs are unique per inbox.
     sqlx::query("UPDATE contact_inboxes SET contact_id = $1 WHERE contact_id = $2")
-        .bind(base_id).bind(mergee_id).execute(&mut **tx).await?;
+        .bind(base_id)
+        .bind(mergee_id)
+        .execute(&mut **tx)
+        .await?;
 
     let base: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
         "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
@@ -2289,7 +2306,10 @@ pub(crate) async fn merge_contacts_in_tx(
     .execute(&mut **tx)
     .await?;
 
-    if crate::contact_identity::identity_verified(&merged_verified_marks, final_identifier.as_deref()) {
+    if crate::contact_identity::identity_verified(
+        &merged_verified_marks,
+        final_identifier.as_deref(),
+    ) {
         crate::contact_identity::clear_hmac_sessions_tx(tx, base_id).await?;
     }
 

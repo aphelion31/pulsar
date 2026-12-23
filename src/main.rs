@@ -617,7 +617,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if common::secret_key_base_status() == "placeholder" {
-        tracing::warn!("SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links.");
+        tracing::warn!(
+            "SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links."
+        );
     }
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
@@ -706,10 +708,12 @@ async fn main() -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
 
-    sqlx::raw_sql(include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
+    sqlx::raw_sql(include_str!(
+        "../migrations/0014_contact_inbox_verified_identifier.sql"
+    ))
+    .execute(&db)
+    .await
+    .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {

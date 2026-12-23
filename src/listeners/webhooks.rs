@@ -39,7 +39,12 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
             let s = ip.segments();
             // Block NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), Teredo (2001::/32),
             // benchmarking/ORCHIDv2 (2001:2::/48, 2001:10::/28, 2001:20::/28), docs (2001:db8::/32), 6to4 (2002::/16).
-            let reserved_range = (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+            let reserved_range = (s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0)
                 || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
                 || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
                 || (s[0] == 0x2001 && s[1] == 0)
@@ -59,7 +64,10 @@ pub(crate) fn public_ip(ip: IpAddr) -> bool {
     }
 }
 
-pub(crate) async fn validated_client(raw_url: &str, timeout_secs: u64) -> anyhow::Result<(url::Url, reqwest::Client)> {
+pub(crate) async fn validated_client(
+    raw_url: &str,
+    timeout_secs: u64,
+) -> anyhow::Result<(url::Url, reqwest::Client)> {
     let url = url::Url::parse(raw_url)?;
     anyhow::ensure!(
         matches!(url.scheme(), "http" | "https")
@@ -193,7 +201,8 @@ pub(crate) async fn build_event_payload(
             .await
             .map_err(|e| anyhow::anyhow!("conversation reload: {e:?}"))?;
         let mut conversation = crate::conversations::conv_json(db, &conv).await;
-        let account = json!({"id": ev.account_id, "name": row.try_get::<String,_>("account_name")?});
+        let account =
+            json!({"id": ev.account_id, "name": row.try_get::<String,_>("account_name")?});
         conversation["account"] = account.clone();
         inbox_id = Some(row.try_get("inbox_id")?);
         let original = payload;
@@ -267,11 +276,10 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     if matches!(
         event.as_str(),
         "contact_updated" | "inbox_updated" | "article_updated"
-    )
-        && ev
-            .changed
-            .as_ref()
-            .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|o| o.is_empty()))
+    ) && ev
+        .changed
+        .as_ref()
+        .is_none_or(|v| v.is_null() || v.as_object().is_some_and(|o| o.is_empty()))
     {
         return Ok(());
     }

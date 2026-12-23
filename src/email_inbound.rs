@@ -106,7 +106,9 @@ pub(crate) fn filter_mail_addrs(
     anyhow::ensure!(!addrs.is_empty(), "mail host resolved to no addresses");
     if enforce_public {
         anyhow::ensure!(
-            addrs.iter().all(|a| crate::listeners::webhooks::public_ip(a.ip())),
+            addrs
+                .iter()
+                .all(|a| crate::listeners::webhooks::public_ip(a.ip())),
             "mail server address is not public"
         );
     }
@@ -127,7 +129,11 @@ pub(crate) async fn resolve_mail_host(host: &str, port: u16) -> anyhow::Result<V
     filter_mail_addrs(addrs, enforce_public)
 }
 
-async fn connect_mail_tcp(addrs: &[SocketAddr], host: &str, port: u16) -> anyhow::Result<TcpStream> {
+async fn connect_mail_tcp(
+    addrs: &[SocketAddr],
+    host: &str,
+    port: u16,
+) -> anyhow::Result<TcpStream> {
     let mut last_err = None;
     for addr in addrs {
         match TcpStream::connect(addr).await {
@@ -138,7 +144,7 @@ async fn connect_mail_tcp(addrs: &[SocketAddr], host: &str, port: u16) -> anyhow
     Err(last_err
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow!("no addresses to connect for {host}:{port}")))
-        .with_context(|| format!("connect {host}:{port}"))
+    .with_context(|| format!("connect {host}:{port}"))
 }
 
 /// Connect (TLS when imap_enable_ssl), log in, SEARCH SINCE yesterday, ingest each message before fetching the next (#16823).
@@ -319,8 +325,7 @@ where
             // Save each email before fetching the next one so large syncs hold one body in memory (#16823).
             for raw in bodies {
                 count += 1;
-                if let Err(e) =
-                    ingest_raw(st, ch.account_id as i64, ch.inbox_id as i64, &raw).await
+                if let Err(e) = ingest_raw(st, ch.account_id as i64, ch.inbox_id as i64, &raw).await
                 {
                     tracing::error!("[IMAP] inbox {} ingest failed: {e:#}", ch.inbox_id);
                 }
@@ -377,12 +382,10 @@ pub(crate) fn first_header_value(msg: &mail_parser::Message<'_>, name: &str) -> 
         .find(|h| h.name().as_str().eq_ignore_ascii_case(name))
         .and_then(|h| match h.value() {
             mail_parser::HeaderValue::Text(s) => Some(s.trim().to_string()),
-            mail_parser::HeaderValue::Address(addr) => addr
-                .first()
-                .and_then(|a| a.address().map(str::to_string)),
-            mail_parser::HeaderValue::TextList(list) => {
-                list.first().map(|s| s.trim().to_string())
+            mail_parser::HeaderValue::Address(addr) => {
+                addr.first().and_then(|a| a.address().map(str::to_string))
             }
+            mail_parser::HeaderValue::TextList(list) => list.first().map(|s| s.trim().to_string()),
             mail_parser::HeaderValue::DateTime(dt) => Some(dt.to_rfc3339()),
             _ => None,
         })
@@ -495,8 +498,7 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
     let x_forwarded_for = first_header_value(&msg, "X-Forwarded-For");
     let is_auto_reply = first_header_value(&msg, "Auto-Submitted")
         .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
-        || first_header_value(&msg, "X-Autoreply")
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        || first_header_value(&msg, "X-Autoreply").is_some_and(|v| v.eq_ignore_ascii_case("yes"));
     let is_bounced = first_header_value(&msg, "X-Failed-Recipients").is_some();
     Ok(ParsedMail {
         message_id,
@@ -814,7 +816,10 @@ mod tests {
         assert!(filter_mail_addrs(loopback, true).is_err());
 
         let mixed = vec![
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 993),
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
+                993,
+            ),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 993),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)), 993),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 36)), 993),
@@ -1160,7 +1165,9 @@ async fn mandrill_inbound(State(st): State<AppState>, body: Bytes) -> StatusCode
             let mid = msg["headers"]["Message-Id"]
                 .as_str()
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("mandrill-{}@pulsar.local", uuid::Uuid::new_v4().simple()));
+                .unwrap_or_else(|| {
+                    format!("mandrill-{}@pulsar.local", uuid::Uuid::new_v4().simple())
+                });
             let raw = synth_rfc822(from, to, subject, &mid, text);
             let _ = route_raw_email(&st, &raw, &hints).await;
         }

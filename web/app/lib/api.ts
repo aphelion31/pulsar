@@ -139,12 +139,17 @@ export type Message = {
   sender?: { id: number; name: string; type: "user" | "contact"; thumbnail?: string };
   attachments?: Attachment[];
   echo_id?: string;
+  source_id?: string | null;
   content_type?: string;
   status?: string;
   content_attributes?: {
     deleted?: boolean;
     in_reply_to?: number | null;
     email?: { subject?: string; from?: string[]; to?: string[]; cc?: string[]; bcc?: string[]; html_content?: { full?: string } };
+    in_reply_to_external_id?: string | null;
+    is_reaction?: boolean;
+    items?: Array<{ title: string; value?: string }>;
+    button_label?: string;
   };
 };
 export type Conversation = {
@@ -159,6 +164,8 @@ export type Conversation = {
   snoozed_until?: number | null;
   muted?: boolean;
   can_reply?: boolean;
+  /** Epoch seconds when the 24-hour reply window closes (WhatsApp, Facebook, Instagram). */
+  messaging_window_ends_at?: number | null;
   additional_attributes?: Record<string, unknown>;
   custom_attributes?: Record<string, unknown>;
   messages: Message[];

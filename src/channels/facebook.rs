@@ -90,7 +90,10 @@ async fn exchange_long_lived_token(short_token: &str) -> Result<String, ApiError
         .unwrap_or_else(|| short_token.to_string()))
 }
 
-async fn verify_page_token(page_access_token: &str, expected_page_id: &str) -> Result<(), ApiError> {
+async fn verify_page_token(
+    page_access_token: &str,
+    expected_page_id: &str,
+) -> Result<(), ApiError> {
     let resp = reqwest::Client::new()
         .get(format!("{}/me", graph_base()))
         .query(&[("fields", "id"), ("access_token", page_access_token)])

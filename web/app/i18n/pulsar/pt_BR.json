@@ -1,0 +1,27 @@
+{
+  "PULSAR_WHATSAPP": {
+    "WINDOW_OPEN": "A janela de resposta fecha em {time}",
+    "WINDOW_CLOSING": "A janela de resposta fecha em {time}. Depois disso, só é possível enviar modelos aprovados.",
+    "WINDOW_CLOSED": "A janela de resposta de 24 horas está fechada. Envie um modelo aprovado para reabrir a conversa.",
+    "WINDOW_NEVER": "O cliente ainda não escreveu. Inicie a conversa com um modelo aprovado.",
+    "HOURS_MINUTES": "{h} h {m} min",
+    "MINUTES": "{m} min",
+    "SEND_TEMPLATE": "Enviar modelo",
+    "TEMPLATE_TITLE": "Enviar um modelo do WhatsApp",
+    "TEMPLATE_SELECT": "Escolha um modelo",
+    "TEMPLATE_NONE": "Não há modelos aprovados. Sincronize-os nas configurações da caixa de entrada.",
+    "TEMPLATE_VARIABLE": "Variável {n}",
+    "TEMPLATE_MEDIA_UNSUPPORTED": "Modelos com cabeçalho de imagem, vídeo ou documento ainda não podem ser enviados daqui.",
+    "TEMPLATE_PREVIEW": "Pré-visualização",
+    "CANCEL": "Cancelar",
+    "SEND": "Enviar",
+    "OPTIONS_ADD": "Adicionar opções de resposta",
+    "OPTIONS_TITLE": "Opções de resposta",
+    "OPTIONS_HINT": "Até 3 opções são enviadas como botões; de 4 a 10, como lista.",
+    "OPTIONS_PLACEHOLDER": "Opção {n}",
+    "OPTIONS_ADD_ROW": "Adicionar opção",
+    "OPTIONS_LIST_LABEL": "Texto do botão da lista",
+    "OPTIONS_LIST_LABEL_DEFAULT": "Ver opções",
+    "REACT": "Reagir"
+  }
+}

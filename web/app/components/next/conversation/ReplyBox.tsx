@@ -3,6 +3,7 @@ import {
   BookOpen,
   FileText,
   Image as ImageIcon,
+  ListChecks,
   Maximize2,
   Mic,
   Minimize2,
@@ -29,6 +30,13 @@ import {
 import { bytes } from "~/lib/format";
 import { t } from "~/lib/i18n";
 import { renderSafeMarkdown } from "~/lib/markdown";
+import {
+  ReplyOptionsEditor,
+  ReplyWindowBanner,
+  TemplateSender,
+  useReplyWindow,
+  useTypingIndicator,
+} from "~/components/next/conversation/WhatsappExtras";
 
 const EMOJI_GROUPS: Array<{ name: string; emojis: string[] }> = [
   { name: "Smileys", emojis: ["😀", "😄", "😊", "😉", "😍", "🥳", "🤔", "😅", "🙏", "👍", "👏", "❤️", "🎉", "🔥", "✨", "✅"] },
@@ -68,6 +76,16 @@ export function ReplyBox({
   const [signedAttachments, setSignedAttachments] = useState<CannedFile[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+
+  // WhatsApp: 24-hour reply window, templates, reply options, typing indicator
+  const win = useReplyWindow(conversation);
+  const typing = useTypingIndicator(base);
+  const isWhatsapp = inbox?.channel_type === "Channel::Whatsapp";
+  const replyLocked = !note && win.windowed && !win.open;
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [options, setOptions] = useState<string[] | null>(null);
+  const [listLabel, setListLabel] = useState(() => t("PULSAR_WHATSAPP.OPTIONS_LIST_LABEL_DEFAULT"));
+  const filledOptions = (options ?? []).map((o) => o.trim()).filter(Boolean);
 
   // Captain AI
   const [aiOpen, setAiOpen] = useState(false);
@@ -180,6 +198,7 @@ export function ReplyBox({
 
   function handleTextChange(val: string) {
     setText(val);
+    if (!note && val.trim()) typing.ping();
     const pos = textareaRef.current?.selectionStart ?? val.length;
     const before = val.slice(0, pos);
 
@@ -372,6 +391,8 @@ export function ReplyBox({
   async function send() {
     const content = text;
     if (!content.trim() && files.length === 0 && signedAttachments.length === 0) return;
+    if (replyLocked) return;
+    typing.stop();
     setBusy(true);
     setError("");
     setText("");
@@ -395,7 +416,18 @@ export function ReplyBox({
             private: note,
             echo_id,
             ...(signedAttachments.length ? { attachments: signedAttachments.map((f) => f.signed_id) } : {}),
-            ...(inReplyTo?.id ? { content_attributes: { in_reply_to: inReplyTo.id } } : {}),
+            ...(!note && filledOptions.length
+              ? {
+                  content_type: "input_select",
+                  content_attributes: {
+                    items: filledOptions.map((title) => ({ title, value: title })),
+                    ...(filledOptions.length > 3 && listLabel.trim() ? { button_label: listLabel.trim() } : {}),
+                    ...(inReplyTo?.id ? { in_reply_to: inReplyTo.id } : {}),
+                  },
+                }
+              : inReplyTo?.id
+                ? { content_attributes: { in_reply_to: inReplyTo.id } }
+                : {}),
           },
         });
       }
@@ -404,6 +436,7 @@ export function ReplyBox({
       setSignedAttachments([]);
       setNoReplyReason(null);
       setAgentNote("");
+      setOptions(null);
       onClearReplyTo?.();
     } catch (e) {
       setText(content);
@@ -722,6 +755,14 @@ export function ReplyBox({
           </div>
         </div>
 
+        {!note && (
+          <ReplyWindowBanner
+            win={win}
+            neverWrote={conversation?.messaging_window_ends_at == null}
+            onSendTemplate={isWhatsapp && inboxId ? () => setTemplateOpen(true) : undefined}
+          />
+        )}
+
         {/* Quoted Reply-To Preview */}
         {inReplyTo && (
           <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-n-weak bg-n-alpha-1 px-2.5 py-1.5 text-xs">
@@ -814,6 +855,16 @@ export function ReplyBox({
             }}
           />
 
+          {options && !note && (
+            <ReplyOptionsEditor
+              options={options}
+              listLabel={listLabel}
+              onChange={setOptions}
+              onListLabelChange={setListLabel}
+              onRemove={() => setOptions(null)}
+            />
+          )}
+
           {(files.length > 0 || signedAttachments.length > 0) && (
             <ul className="mb-2 flex flex-wrap gap-2">
               {files.map((f, i) => (
@@ -902,6 +953,19 @@ export function ReplyBox({
             >
               <Slash className="size-4" />
             </button>
+            {isWhatsapp && !note && files.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setOptions((o) => (o ? null : ["", ""]))}
+                title={t("PULSAR_WHATSAPP.OPTIONS_ADD")}
+                aria-label={t("PULSAR_WHATSAPP.OPTIONS_ADD")}
+                className={`grid size-7 place-items-center rounded-lg hover:bg-n-alpha-2 hover:text-n-slate-12 ${
+                  options ? "text-n-blue-11" : "text-n-slate-11"
+                }`}
+              >
+                <ListChecks className="size-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void openArticles()}
@@ -930,7 +994,7 @@ export function ReplyBox({
           <button
             type="button"
             onClick={() => void send()}
-            disabled={busy || (!text.trim() && files.length === 0 && signedAttachments.length === 0)}
+            disabled={busy || replyLocked || (!text.trim() && files.length === 0 && signedAttachments.length === 0)}
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white shadow-xs transition disabled:opacity-40 ${
               note
                 ? "bg-n-amber-9 hover:bg-n-amber-10"
@@ -943,6 +1007,15 @@ export function ReplyBox({
           </button>
         </div>
       </div>
+      {templateOpen && inboxId && (
+        <TemplateSender
+          accountId={accountId}
+          inboxId={inboxId}
+          base={base}
+          onSent={onSent}
+          onClose={() => setTemplateOpen(false)}
+        />
+      )}
     </div>
   );
 }
