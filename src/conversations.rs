@@ -1079,6 +1079,9 @@ pub(crate) async fn attach_label_by_name(
 
 /// Internal carrier for messages.source_id through insert_message; never stored in content_attributes.
 const SOURCE_ID_KEY: &str = "__pulsar_source_id";
+/// Internal carrier for blob-less attachments (location, contact card) saved with the message, so
+/// `message.created` already contains them. Items: {file_type, lat, long, title, url, meta}.
+pub(crate) const ATTACHMENTS_KEY: &str = "__pulsar_attachments";
 /// Internal carrier for merging into messages.additional_attributes inside insert_message.
 pub(crate) const EXTRA_ADDITIONAL_ATTRS_KEY: &str = "__pulsar_additional_attributes";
 
@@ -1099,6 +1102,9 @@ pub(crate) async fn insert_message(
         .as_object_mut()
         .and_then(|o| o.remove(SOURCE_ID_KEY))
         .and_then(|v| v.as_str().map(str::to_string));
+    let attachments = content_attributes
+        .as_object_mut()
+        .and_then(|o| o.remove(ATTACHMENTS_KEY));
     let mut extra_add_attrs = content_attributes
         .as_object_mut()
         .and_then(|o| o.remove(EXTRA_ADDITIONAL_ATTRS_KEY))
@@ -1155,6 +1161,27 @@ pub(crate) async fn insert_message(
     .bind(source_id)
     .fetch_one(&mut *tx)
     .await?;
+    for a in attachments
+        .as_ref()
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        sqlx::query(
+            "INSERT INTO attachments (file_type, message_id, account_id, coordinates_lat, coordinates_long, fallback_title, external_url, meta, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), now())",
+        )
+        .bind(a["file_type"].as_i64().unwrap_or(5) as i32)
+        .bind(m.id as i32)
+        .bind(c.account_id as i32)
+        .bind(a["lat"].as_f64().unwrap_or(0.0))
+        .bind(a["long"].as_f64().unwrap_or(0.0))
+        .bind(a["title"].as_str())
+        .bind(a["url"].as_str())
+        .bind(a.get("meta").cloned().unwrap_or_else(|| json!({})))
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     if message_type != 2 {
         // outgoing public reply: first reply + clear waiting; incoming: start waiting
@@ -1179,6 +1206,25 @@ pub(crate) async fn insert_message(
     }
     emit(st, &c, "message.created", data.clone()).await;
     Ok(data)
+}
+
+/// Re-broadcasts a message after a channel changed it (delivery status, late attachment).
+pub(crate) async fn emit_message_updated(
+    st: &AppState,
+    conv_id: i64,
+    message_id: i64,
+) -> Result<(), ApiError> {
+    let c = reload(&st.db, conv_id).await?;
+    let m: Msg = sqlx::query_as(&format!(
+        "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2"
+    ))
+    .bind(message_id)
+    .bind(c.id)
+    .fetch_one(&st.db)
+    .await?;
+    let data = msg_json(&st.db, &m, &c).await;
+    emit(st, &c, "message.updated", data).await;
+    Ok(())
 }
 
 async fn activity(st: &AppState, c: &Conv, content: String) -> Result<(), ApiError> {
@@ -2855,6 +2901,7 @@ async fn messages_create(
     if let Some(o) = attrs.as_object_mut() {
         o.remove(SOURCE_ID_KEY);
         o.remove(EXTRA_ADDITIONAL_ATTRS_KEY);
+        o.remove(ATTACHMENTS_KEY);
     }
     if let Some(sid) = b["source_id"].as_str().filter(|s| !s.is_empty()) {
         attrs[SOURCE_ID_KEY] = json!(sid);
