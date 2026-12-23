@@ -437,13 +437,9 @@ impl Canned {
         })
     }
 }
-const CANNED_COLS: &str =
-    "id::bigint AS id, account_id::bigint AS account_id, short_code, content, visibility, created_by_id, created_at, updated_at";
+const CANNED_COLS: &str = "id::bigint AS id, account_id::bigint AS account_id, short_code, content, visibility, created_by_id, created_at, updated_at";
 
-async fn canned_files_batch(
-    db: &sqlx::PgPool,
-    ids: &[i64],
-) -> HashMap<i64, Vec<Value>> {
+async fn canned_files_batch(db: &sqlx::PgPool, ids: &[i64]) -> HashMap<i64, Vec<Value>> {
     let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
     if ids.is_empty() {
         return out;
@@ -501,8 +497,7 @@ async fn parse_canned_files(
     }
     let mut blob_ids = Vec::with_capacity(signed_ids.len());
     for sid in signed_ids.iter().take(MAX_CANNED_FILES + 1) {
-        let Some((blob_id, _, _)) =
-            crate::storage::find_account_blob(db, account_id, sid).await?
+        let Some((blob_id, _, _)) = crate::storage::find_account_blob(db, account_id, sid).await?
         else {
             return Err(ApiError::bad("Attachment is invalid"));
         };
@@ -1146,9 +1141,15 @@ impl Notif {
             let obj = out.as_object_mut().expect("object");
             obj.insert("push_message_title".into(), json!(""));
             obj.insert("push_message_body".into(), json!(""));
-            obj.insert("primary_actor".into(), json!({ "id": self.primary_actor_id }));
+            obj.insert(
+                "primary_actor".into(),
+                json!({ "id": self.primary_actor_id }),
+            );
             obj.insert("secondary_actor".into(), Value::Null);
-            obj.insert("user".into(), json!({ "id": user.id, "name": user.name, "type": "user" }));
+            obj.insert(
+                "user".into(),
+                json!({ "id": user.id, "name": user.name, "type": "user" }),
+            );
             obj.insert("meta".into(), self.meta.clone().unwrap_or(json!({})));
         }
         out
@@ -1863,6 +1864,9 @@ async fn app_json(st: &AppState, au: &AccountUser, def: &AppDef) -> Result<Value
                 let mut filtered = serde_json::Map::new();
                 if let Some(Value::Object(map)) = h.5 {
                     for (k, v) in map {
+                        if k == "refresh_token" {
+                            continue;
+                        }
                         if def.visible_properties.is_empty()
                             || def.visible_properties.contains(&k.as_str())
                         {
@@ -2154,15 +2158,31 @@ mod tests {
     #[test]
     fn canned_visibility_parsing() {
         assert_eq!(parse_canned_visibility(&json!({})).unwrap(), None);
-        assert_eq!(parse_canned_visibility(&json!({ "visibility": null })).unwrap(), None);
-        assert_eq!(parse_canned_visibility(&json!({ "visibility": "shared" })).unwrap(), Some(0));
-        assert_eq!(parse_canned_visibility(&json!({ "visibility": "personal" })).unwrap(), Some(1));
         assert_eq!(
-            parse_canned_visibility(&json!({ "canned_response": { "visibility": "personal" } })).unwrap(),
+            parse_canned_visibility(&json!({ "visibility": null })).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_canned_visibility(&json!({ "visibility": "shared" })).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_canned_visibility(&json!({ "visibility": "personal" })).unwrap(),
             Some(1)
         );
-        assert_eq!(parse_canned_visibility(&json!({ "visibility": 0 })).unwrap(), Some(0));
-        assert_eq!(parse_canned_visibility(&json!({ "visibility": 1 })).unwrap(), Some(1));
+        assert_eq!(
+            parse_canned_visibility(&json!({ "canned_response": { "visibility": "personal" } }))
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            parse_canned_visibility(&json!({ "visibility": 0 })).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_canned_visibility(&json!({ "visibility": 1 })).unwrap(),
+            Some(1)
+        );
         assert!(parse_canned_visibility(&json!({ "visibility": "team" })).is_err());
         assert!(parse_canned_visibility(&json!({ "visibility": 2 })).is_err());
         assert!(parse_canned_visibility(&json!({ "visibility": true })).is_err());

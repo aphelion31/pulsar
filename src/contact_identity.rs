@@ -272,16 +272,12 @@ pub fn verify_at(input: &VerifyInput<'_>, strategies: &[Strategy], now_unix: i64
 
     match presented.as_slice() {
         [] => Proof::none(),
-        [Strategy::Hmac] => verify_hmac_proof(
-            input.hmac_token,
-            input.identifier,
-            input.identifier_hash,
-        ),
-        [Strategy::Jwt] => verify_jwt_proof_at(
-            input.identity_token,
-            input.signing_secrets,
-            now_unix,
-        ),
+        [Strategy::Hmac] => {
+            verify_hmac_proof(input.hmac_token, input.identifier, input.identifier_hash)
+        }
+        [Strategy::Jwt] => {
+            verify_jwt_proof_at(input.identity_token, input.signing_secrets, now_unix)
+        }
         _ => Proof::invalid(),
     }
 }
@@ -290,7 +286,10 @@ pub fn verify(input: &VerifyInput<'_>, strategies: &[Strategy]) -> Proof {
     verify_at(input, strategies, chrono::Utc::now().timestamp())
 }
 
-pub async fn load_inbox_signing_secrets(db: &PgPool, inbox_id: i64) -> Result<Vec<String>, ApiError> {
+pub async fn load_inbox_signing_secrets(
+    db: &PgPool,
+    inbox_id: i64,
+) -> Result<Vec<String>, ApiError> {
     let rows: Vec<String> = sqlx::query_scalar(
         "SELECT secret FROM contact_identity_signing_keys WHERE inbox_id = $1 ORDER BY id ASC",
     )
@@ -311,13 +310,12 @@ pub async fn create_signing_key(
 ) -> Result<(i64, String), ApiError> {
     let mut tx = db.begin().await?;
     // Lock the inbox row so concurrent key creations cannot bypass MAX_KEYS_PER_INBOX.
-    let inbox_exists: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM inboxes WHERE id = $1 AND account_id = $2 FOR UPDATE",
-    )
-    .bind(inbox_id)
-    .bind(account_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let inbox_exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM inboxes WHERE id = $1 AND account_id = $2 FOR UPDATE")
+            .bind(inbox_id)
+            .bind(account_id)
+            .fetch_optional(&mut *tx)
+            .await?;
 
     if inbox_exists.is_none() {
         return Err(ApiError::not_found());
@@ -689,15 +687,15 @@ pub async fn verified_identify(
                 .await?;
             } else {
                 let own_email = compare_email.as_deref().or(contact.email.as_deref());
-                let holds_other_email = o
-                    .email
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|oe| {
-                        own_email
-                            .filter(|s| !s.is_empty())
-                            .is_some_and(|me| !oe.eq_ignore_ascii_case(me))
-                    });
+                let holds_other_email =
+                    o.email
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|oe| {
+                            own_email
+                                .filter(|s| !s.is_empty())
+                                .is_some_and(|me| !oe.eq_ignore_ascii_case(me))
+                        });
                 if holds_other_email {
                     signed_phone = None;
                 } else {
@@ -729,9 +727,7 @@ pub async fn verified_identify(
     if let Some(ref p) = signed_phone {
         updates.push(("phone_number", p.as_str()));
     }
-    let existing_marks = contact
-        .verified_attributes
-        .unwrap_or_else(|| json!({}));
+    let existing_marks = contact.verified_attributes.unwrap_or_else(|| json!({}));
     let new_marks = merge_verified_marks(&existing_marks, &updates, &params.source)?;
 
     let mut merged_custom = contact.custom_attributes.unwrap_or_else(|| json!({}));
@@ -764,13 +760,15 @@ pub async fn verified_identify(
     .await?;
 
     clear_hmac_sessions_tx(&mut tx, contact.id).await?;
-    sqlx::query("UPDATE contact_inboxes ci SET verified_identifier = $2, updated_at = now()
-        FROM inboxes i WHERE ci.id = $1 AND ci.inbox_id = i.id AND i.account_id = $3")
-        .bind(params.contact_inbox_id)
-        .bind(&identifier)
-        .bind(params.account_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE contact_inboxes ci SET verified_identifier = $2, updated_at = now()
+        FROM inboxes i WHERE ci.id = $1 AND ci.inbox_id = i.id AND i.account_id = $3",
+    )
+    .bind(params.contact_inbox_id)
+    .bind(&identifier)
+    .bind(params.account_id)
+    .execute(&mut *tx)
+    .await?;
 
     tx.commit().await?;
     Ok(contact.id)
@@ -915,7 +913,10 @@ mod tests {
             URL_SAFE_NO_PAD.encode(b"{\"alg\":\"none\"}"),
             URL_SAFE_NO_PAD.encode(b"{\"identifier\":\"u1\"}")
         );
-        assert!(verify_jwt_proof_at(Some(&Value::String(unsigned_b64)), &secrets, 1_700_000_000).is_invalid());
+        assert!(
+            verify_jwt_proof_at(Some(&Value::String(unsigned_b64)), &secrets, 1_700_000_000)
+                .is_invalid()
+        );
 
         let wrong_alg = sign_hs256(
             json!({ "alg": "HS512" }),
@@ -923,8 +924,13 @@ mod tests {
             "secret-one",
         );
         assert!(verify_jwt_proof_at(Some(&wrong_alg), &secrets, 1_700_000_000).is_invalid());
-        assert!(verify_jwt_proof_at(Some(&json!("not-a-token")), &secrets, 1_700_000_000).is_invalid());
-        assert!(verify_jwt_proof_at(Some(&json!({ "nested": "value" })), &secrets, 1_700_000_000).is_invalid());
+        assert!(
+            verify_jwt_proof_at(Some(&json!("not-a-token")), &secrets, 1_700_000_000).is_invalid()
+        );
+        assert!(
+            verify_jwt_proof_at(Some(&json!({ "nested": "value" })), &secrets, 1_700_000_000)
+                .is_invalid()
+        );
         assert!(verify_jwt_proof_at(Some(&valid), &[], 1_700_000_000).is_invalid());
 
         for bad_payload in [
@@ -1000,8 +1006,16 @@ mod tests {
         let marks = merge_verified_marks(&empty, &updates, "jwt").unwrap();
 
         assert!(identity_verified(&marks, Some("user-42")));
-        assert!(attribute_verified(&marks, "email", Some("alice@example.com")));
-        assert!(!attribute_verified(&marks, "email", Some("bob@example.com")));
+        assert!(attribute_verified(
+            &marks,
+            "email",
+            Some("alice@example.com")
+        ));
+        assert!(!attribute_verified(
+            &marks,
+            "email",
+            Some("bob@example.com")
+        ));
         assert!(!attribute_verified(&marks, "name", Some("Alice")));
         assert!(any_attribute_verified(
             &marks,
@@ -1012,9 +1026,19 @@ mod tests {
         ));
 
         // Stale email mark drops when email changed, while valid identifier mark survives.
-        let cleaned = drop_stale_marks(&marks, Some("user-42"), None, Some("other@example.com"), None);
+        let cleaned = drop_stale_marks(
+            &marks,
+            Some("user-42"),
+            None,
+            Some("other@example.com"),
+            None,
+        );
         assert!(identity_verified(&cleaned, Some("user-42")));
-        assert!(!attribute_verified(&cleaned, "email", Some("alice@example.com")));
+        assert!(!attribute_verified(
+            &cleaned,
+            "email",
+            Some("alice@example.com")
+        ));
 
         // Deterministic advisory lock key matches Chatwoot [account_id, identifier].to_json hashing.
         let k1 = advisory_lock_key(1, "user-42");

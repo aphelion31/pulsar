@@ -22,14 +22,13 @@ const FEATURE_BITS: [(&str, i64); 4] = [
 pub const DEFAULT_CSAT_RESPONSE_WINDOW_DAYS: i64 = 14;
 
 pub async fn csat_response_window_days(db: &PgPool, inbox_id: i64) -> i64 {
-    let raw: Option<Value> = sqlx::query_scalar(
-        "SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1",
-    )
-    .bind(inbox_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
+    let raw: Option<Value> =
+        sqlx::query_scalar("SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1")
+            .bind(inbox_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
     raw.and_then(|v| v.as_i64())
         .filter(|&d| d >= 1)
         .unwrap_or(DEFAULT_CSAT_RESPONSE_WINDOW_DAYS)
@@ -53,9 +52,7 @@ fn validate_and_normalize_csat_config(raw: &Value) -> Result<Value, ApiError> {
     if let Some(v) = out.get("response_window_days")
         && !v.is_null()
     {
-        let valid_int = v
-            .as_i64()
-            .filter(|&n| n >= 1 && (v.is_i64() || v.is_u64()));
+        let valid_int = v.as_i64().filter(|&n| n >= 1 && (v.is_i64() || v.is_u64()));
         let Some(n) = valid_int else {
             return Err(ApiError::bad(
                 "response_window_days must be a positive integer",
@@ -385,7 +382,10 @@ async fn validate_email_channel_before_update(ch: &Value) -> Result<(), ApiError
     }
     if std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1") {
         if ch["imap_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["imap_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["imap_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["imap_port"]
                 .as_i64()
@@ -399,7 +399,10 @@ async fn validate_email_channel_before_update(ch: &Value) -> Result<(), ApiError
             }
         }
         if ch["smtp_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["smtp_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["smtp_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["smtp_port"]
                 .as_i64()
@@ -431,8 +434,10 @@ async fn validate_email_channel_before_update(ch: &Value) -> Result<(), ApiError
         let ssl_tls = ch["smtp_enable_ssl_tls"].as_bool().unwrap_or(false);
         let starttls_auto = ch["smtp_enable_starttls_auto"].as_bool().unwrap_or(true);
         let mut builder = match smtp_tls_mode(ssl_tls, starttls_auto) {
-            SmtpTlsMode::Tls => lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(addr)
-                .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?,
+            SmtpTlsMode::Tls => {
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(addr)
+                    .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?
+            }
             SmtpTlsMode::StartTls => {
                 lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(addr)
                     .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?
@@ -535,7 +540,10 @@ async fn update_email_channel(
     }
     if std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1") {
         if ch["imap_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["imap_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["imap_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["imap_port"]
                 .as_i64()
@@ -549,7 +557,10 @@ async fn update_email_channel(
             }
         }
         if ch["smtp_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["smtp_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["smtp_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["smtp_port"]
                 .as_i64()
@@ -606,6 +617,20 @@ async fn update_email_channel(
     sqlx::query("UPDATE channel_email c SET (email, imap_enabled, imap_address, imap_port, imap_login, imap_password, imap_enable_ssl, imap_authentication, smtp_enabled, smtp_address, smtp_port, smtp_login, smtp_password, smtp_domain, smtp_enable_starttls_auto, smtp_authentication, smtp_openssl_verify_mode, smtp_enable_ssl_tls, updated_at) = (SELECT x.email, x.imap_enabled, x.imap_address, x.imap_port, x.imap_login, x.imap_password, x.imap_enable_ssl, x.imap_authentication, x.smtp_enabled, x.smtp_address, x.smtp_port, x.smtp_login, x.smtp_password, x.smtp_domain, x.smtp_enable_starttls_auto, x.smtp_authentication, x.smtp_openssl_verify_mode, x.smtp_enable_ssl_tls, now() FROM jsonb_populate_record(c, $3::jsonb) x) WHERE c.id = $1 AND c.account_id::bigint = $2")
         .bind(id).bind(account_id).bind(Value::Object(fields)).execute(&mut **tx).await?;
     Ok(())
+}
+
+/// The Meta app secret is write-only (Pulsar-only key): clients learn whether it is set, not its value.
+pub(crate) fn hide_app_secret(cfg: Option<Value>) -> Option<Value> {
+    let mut cfg = cfg?;
+    if let Some(o) = cfg.as_object_mut() {
+        let secret = o.remove("app_secret");
+        let set = secret
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        o.insert("app_secret_configured".into(), json!(set));
+    }
+    Some(cfg)
 }
 
 /// Mirrors api/v1/models/_inbox.json.jbuilder (+ channel-specific attrs).
@@ -1078,7 +1103,10 @@ pub(crate) async fn inbox_json(
                 obj.insert("message_templates".into(), tmpl);
                 let cfg = c.try_get::<Option<Value>, _>("provider_config")?;
                 if admin {
-                    obj.insert("provider_config".into(), cfg.clone().into());
+                    obj.insert(
+                        "provider_config".into(),
+                        hide_app_secret(cfg.clone()).into(),
+                    );
                 }
                 let is_embedded = cfg
                     .as_ref()
@@ -1214,13 +1242,17 @@ pub(crate) async fn lock_and_check_inbox_limit(
     if let Some(limit) = limits
         .as_ref()
         .and_then(|v| v.get("inboxes"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
         .filter(|&n| n >= 0)
     {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM inboxes WHERE account_id = $1")
-            .bind(account_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM inboxes WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_one(&mut **tx)
+                .await?;
         if count >= limit {
             return Err(ApiError(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1549,7 +1581,9 @@ async fn inbox_update(
                                 .iter()
                                 .any(|k| patch_cfg.get(*k).is_some_and(|v| obj.get(*k) != Some(v)));
                             for (k, v) in patch_cfg {
-                                obj.insert(k.clone(), v.clone());
+                                if k != "app_secret_configured" {
+                                    obj.insert(k.clone(), v.clone());
+                                }
                             }
                             if creds_changed {
                                 obj.remove("messaging_account_id");
@@ -2163,18 +2197,27 @@ async fn find_agent_custom_role(
     if !auth::enabled_features(flags, flags_ext).contains_key("custom_roles") {
         return Ok(None);
     }
-    let id = value.as_i64().or_else(|| value.as_str()?.parse().ok()).ok_or_else(ApiError::not_found)?;
-    let role = sqlx::query_scalar("SELECT id FROM custom_roles WHERE account_id = $1 AND id = $2 FOR SHARE")
-        .bind(account_id)
-        .bind(id)
-        .fetch_one(&mut **tx)
-        .await?;
+    let id = value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .ok_or_else(ApiError::not_found)?;
+    let role = sqlx::query_scalar(
+        "SELECT id FROM custom_roles WHERE account_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
     Ok(Some(Some(role)))
 }
 
 /// A user's name is shared by every account they belong to (Chatwoot CW-6818). An admin may rename an agent
 /// only when the agent belongs to no other account; a request that keeps the current name is never blocked.
-fn shared_agent_rename_blocked(current_name: &str, requested: Option<&str>, other_memberships: i64) -> bool {
+fn shared_agent_rename_blocked(
+    current_name: &str,
+    requested: Option<&str>,
+    other_memberships: i64,
+) -> bool {
     matches!(requested, Some(name) if name != current_name) && other_memberships > 0
 }
 
@@ -2638,9 +2681,24 @@ mod tests {
     fn csat_expiry_boundary() {
         let created = 1_700_000_000;
         let window = 7;
-        assert!(!csat_survey_expired(9, created, created + window * 86_400 - 1, window));
-        assert!(csat_survey_expired(9, created, created + window * 86_400, window));
-        assert!(!csat_survey_expired(0, created, created + 30 * 86_400, window));
+        assert!(!csat_survey_expired(
+            9,
+            created,
+            created + window * 86_400 - 1,
+            window
+        ));
+        assert!(csat_survey_expired(
+            9,
+            created,
+            created + window * 86_400,
+            window
+        ));
+        assert!(!csat_survey_expired(
+            0,
+            created,
+            created + 30 * 86_400,
+            window
+        ));
     }
 
     #[test]

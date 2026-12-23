@@ -415,5 +415,11 @@
     "enabled": false,
     "chatwoot_internal": true,
     "column": "feature_flags_ext_1"
+  },
+  {
+    "name": "captain_stripe",
+    "enabled": false,
+    "premium": true,
+    "column": "feature_flags_ext_1"
   }
 ]

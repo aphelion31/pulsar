@@ -7,11 +7,13 @@ mod bots;
 mod cable;
 mod capacity_policies;
 mod captain;
+mod captain_stripe;
 mod channels;
 mod common;
 mod companies;
 mod contact_identity;
 mod contacts;
+mod conversation_extras;
 mod conversations;
 mod custom_domains;
 mod data_exports;
@@ -56,6 +58,7 @@ use tower_http::services::{ServeDir, ServeFile};
 fn account_routes() -> Router<AppState> {
     Router::new()
         .merge(conversations::routes())
+        .merge(conversation_extras::routes())
         .merge(contacts::routes())
         .merge(inboxes::routes())
         .merge(inbox_actions::routes())
@@ -84,6 +87,7 @@ fn account_routes() -> Router<AppState> {
         .merge(integrations::notion::account_routes())
         .merge(integrations::stripe::account_routes())
         .merge(captain::account_routes())
+        .merge(captain_stripe::account_routes())
         .merge(monitors::account_routes())
         .merge(voice::account_routes())
         .fallback(web::not_implemented)
@@ -617,23 +621,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if common::secret_key_base_status() == "placeholder" {
-        tracing::warn!("SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links.");
-    }
-
-    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261215125127";
-    let db_schema: Option<String> =
-        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
-            .fetch_one(&db)
-            .await
-            .ok()
-            .flatten();
-    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
         tracing::warn!(
-            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Upgrade Chatwoot first, or apply migrations/0001_schema.sql column additions",
-            db_schema.as_deref().unwrap_or("unknown")
+            "SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links."
         );
     }
+
+    // One instance migrates at a time. The lock belongs to this connection, so a crash releases it.
+    let mut migration_lock = db.acquire().await?.detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtext('pulsar_startup_migrations'))")
+        .execute(&mut migration_lock)
+        .await?;
+
+    // Chatwoot 4.15.1 databases are upgraded first (no-op otherwise); older ones are refused.
+    sqlx::raw_sql(include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("upgrading chatwoot 4.15.1 schema: {e}"))?;
 
     // Released Chatwoot 4.19.1 lacks account_users.accepts_conversations/accepts_calls (added later on main).
     let has_wp: bool = sqlx::query_scalar(
@@ -706,10 +709,37 @@ async fn main() -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
 
-    sqlx::raw_sql(include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"))
+    sqlx::raw_sql(include_str!(
+        "../migrations/0014_contact_inbox_verified_identifier.sql"
+    ))
+    .execute(&db)
+    .await
+    .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
+
+    sqlx::raw_sql(include_str!("../migrations/0015_message_json_objects.sql"))
         .execute(&db)
         .await
-        .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("unwrapping message attributes: {e}"))?;
+    sqlx::raw_sql(include_str!("../migrations/0016_captain_state.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("creating pulsar_captain_state: {e}"))?;
+    sqlx::Connection::close(migration_lock).await?;
+
+    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
+    const SCHEMA: &str = "20261215125127";
+    let db_schema: Option<String> =
+        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
+            .fetch_one(&db)
+            .await
+            .ok()
+            .flatten();
+    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
+        tracing::warn!(
+            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Load migrations/0001_schema.sql on a new database, or upgrade Chatwoot to 4.15.1 or later",
+            db_schema.as_deref().unwrap_or("unknown")
+        );
+    }
 
     let hub = cable::Hub::with_db(db.clone());
     let state = AppState {

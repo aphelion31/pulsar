@@ -575,7 +575,10 @@ fn whatsapp_template_err() -> ApiError {
 }
 
 fn whatsapp_variables(component: Option<&Value>) -> Vec<String> {
-    let Some(text) = component.and_then(|c| c.get("text")).and_then(Value::as_str) else {
+    let Some(text) = component
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+    else {
         return Vec::new();
     };
     let mut keys = Vec::new();

@@ -498,9 +498,6 @@ pub async fn user_json(db: &PgPool, user_id: i64) -> Result<Value, ApiError> {
             .fetch_optional(db)
             .await?;
     let active = accounts.first();
-    let api_enabled = accounts
-        .iter()
-        .any(|a| enabled_features(a.10, a.11).contains_key("api_and_webhooks"));
     let presence = crate::cable::presence_snapshot();
     let accs: Vec<Value> = accounts
         .iter()
@@ -514,13 +511,13 @@ pub async fn user_json(db: &PgPool, user_id: i64) -> Result<Value, ApiError> {
                 "availability": availability_name(a.5),
                 "availability_status": if online { availability_name(a.5) } else { "offline" },
                 "auto_offline": a.6, "accepts_conversations": a.7, "accepts_calls": a.8,
-                "api_and_webhooks": enabled_features(a.10, a.11).contains_key("api_and_webhooks"),
+                "api_and_webhooks": true, // the flag only applies on Chatwoot Cloud
             })
         })
         .collect();
     let name = u.1.clone();
     let mut v = json!({
-        "access_token": if api_enabled { access_token.map(|t| t.0).unwrap_or_default() } else { String::new() },
+        "access_token": access_token.map(|t| t.0).unwrap_or_default(),
         "account_id": active.map(|a| a.0),
         "available_name": u.2.clone().filter(|s| !s.is_empty()).unwrap_or(name),
         "avatar_url": crate::storage::avatar_url(db, "User", user_id).await,
@@ -693,10 +690,7 @@ fn is_trusted_proxy_ip(ip: std::net::IpAddr) -> bool {
 }
 
 /// Extracts client IP using right-to-left proxy hop stripping like Rack's `remote_ip` (#16889).
-pub(crate) fn extract_remote_ip(
-    headers: &HeaderMap,
-    peer: Option<std::net::SocketAddr>,
-) -> String {
+pub(crate) fn extract_remote_ip(headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> String {
     let explicit_proxies = std::env::var("NUM_PROXIES")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok());
@@ -822,7 +816,9 @@ pub async fn request_password_reset(
         .unwrap_or_default()
         .trim()
         .to_lowercase();
-    if !email.is_empty() && check_login_failures(&db, &format!("reset:{email}"), true).await <= LOGIN_FAILURE_LIMIT {
+    if !email.is_empty()
+        && check_login_failures(&db, &format!("reset:{email}"), true).await <= LOGIN_FAILURE_LIMIT
+    {
         let token = random_token(24);
         let row: Option<(String,)> = sqlx::query_as("UPDATE users SET reset_password_token=$1, reset_password_sent_at=now(), updated_at=now() WHERE lower(email)=$2 AND provider='email' RETURNING email")
             .bind(reset_digest(&token)).bind(&email).fetch_optional(&db).await?;
@@ -891,7 +887,10 @@ pub async fn sign_in(
     let body = body.map(|b| b.0).unwrap_or_default();
     let remote_ip = extract_remote_ip(&headers, peer);
     // Query params take precedence over JSON body to match controller parsing (#16890).
-    let query_mfa = q.get("mfa_token").filter(|s| !s.is_empty()).map(String::as_str);
+    let query_mfa = q
+        .get("mfa_token")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str);
     if let Some(mfa_token) = query_mfa.or_else(|| body["mfa_token"].as_str()) {
         return sign_in_mfa(&db, &remote_ip, mfa_token, &body).await;
     }
@@ -1273,9 +1272,14 @@ pub async fn resend_confirmation(
     user: CurrentUser,
 ) -> ApiResult<StatusCode> {
     let remote_ip = extract_remote_ip(&headers, peer);
-    if check_window_rate_limit(&db, &format!("resend_confirmation_auth:ip:{remote_ip}"), 1800, 5)
-        .await
-        .is_some()
+    if check_window_rate_limit(
+        &db,
+        &format!("resend_confirmation_auth:ip:{remote_ip}"),
+        1800,
+        5,
+    )
+    .await
+    .is_some()
     {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1661,7 +1665,10 @@ pub(crate) async fn issue_sso_token(db: &PgPool, user_id: i64) -> Result<String,
 }
 
 /// POST /auth/sso_exchange {email?, sso_auth_token}
-pub async fn sso_exchange(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiResult<Response> {
+pub async fn sso_exchange(
+    State(db): State<PgPool>,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
     let raw = body["sso_auth_token"]
         .as_str()
         .or_else(|| body["token"].as_str())
@@ -1686,14 +1693,18 @@ pub async fn sso_exchange(State(db): State<PgPool>, Json(body): Json<Value>) -> 
         ));
     };
 
-    let row: Option<(String, String, Option<Value>, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-        "SELECT uid, email, tokens::jsonb, confirmed_at FROM users WHERE id = $1::bigint",
-    )
-    .bind(user_id)
-    .fetch_optional(&db)
-    .await?;
+    let row: Option<(String, String, Option<Value>, Option<chrono::NaiveDateTime>)> =
+        sqlx::query_as(
+            "SELECT uid, email, tokens::jsonb, confirmed_at FROM users WHERE id = $1::bigint",
+        )
+        .bind(user_id)
+        .fetch_optional(&db)
+        .await?;
     let Some((uid, user_email, tokens, confirmed)) = row else {
-        return Err(ApiError(StatusCode::UNAUTHORIZED, "Invalid SSO user".into()));
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "Invalid SSO user".into(),
+        ));
     };
     if let Some(ref want) = email_filter
         && user_email.trim().to_lowercase() != *want
@@ -1704,10 +1715,12 @@ pub async fn sso_exchange(State(db): State<PgPool>, Json(body): Json<Value>) -> 
         ));
     }
     if confirmed.is_none() {
-        sqlx::query("UPDATE users SET confirmed_at = now(), updated_at = now() WHERE id = $1::bigint")
-            .bind(user_id)
-            .execute(&db)
-            .await?;
+        sqlx::query(
+            "UPDATE users SET confirmed_at = now(), updated_at = now() WHERE id = $1::bigint",
+        )
+        .bind(user_id)
+        .execute(&db)
+        .await?;
     }
     let (client, token, expiry) = issue_token(&db, user_id, tokens).await?;
     sqlx::query(
@@ -1761,8 +1774,9 @@ fn google_state_cookie(value: &str, max_age: i64) -> HeaderValue {
 }
 
 fn google_state_bound(headers: &HeaderMap, state: &str) -> bool {
-    crate::super_admin::cookie_value(headers, GOOGLE_STATE_COOKIE)
-        .is_some_and(|bound| !bound.is_empty() && crate::mfa::ct_eq(bound.as_bytes(), state.as_bytes()))
+    crate::super_admin::cookie_value(headers, GOOGLE_STATE_COOKIE).is_some_and(|bound| {
+        !bound.is_empty() && crate::mfa::ct_eq(bound.as_bytes(), state.as_bytes())
+    })
 }
 
 fn google_redirect_uri(st: &AppState) -> String {
@@ -1807,8 +1821,10 @@ pub async fn google_omniauth_start(State(st): State<AppState>) -> Response {
         .finish();
     let sep = if auth_url.contains('?') { "&" } else { "?" };
     let mut resp = Redirect::to(&format!("{auth_url}{sep}{qs}")).into_response();
-    resp.headers_mut()
-        .insert(header::SET_COOKIE, google_state_cookie(&state, GOOGLE_STATE_TTL_SECS));
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        google_state_cookie(&state, GOOGLE_STATE_TTL_SECS),
+    );
     resp
 }
 
@@ -1894,8 +1910,8 @@ async fn google_omniauth_callback_inner(
     if !tok_resp.status().is_success() {
         return fail("omniauth_token_exchange_failed");
     }
-    let tok_json: Value = serde_json::from_slice(&tok_resp.bytes().await.unwrap_or_default())
-        .unwrap_or(Value::Null);
+    let tok_json: Value =
+        serde_json::from_slice(&tok_resp.bytes().await.unwrap_or_default()).unwrap_or(Value::Null);
     let Some(access_token) = tok_json["access_token"].as_str().filter(|s| !s.is_empty()) else {
         return fail("omniauth_token_missing");
     };
@@ -1922,12 +1938,13 @@ async fn google_omniauth_callback_inner(
     else {
         return fail("omniauth_email_missing");
     };
-    let user_id: Option<i64> =
-        sqlx::query_scalar("SELECT id::bigint FROM users WHERE lower(email) = $1 ORDER BY id LIMIT 1")
-            .bind(&email)
-            .fetch_optional(&st.db)
-            .await
-            .unwrap_or(None);
+    let user_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id::bigint FROM users WHERE lower(email) = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(&email)
+    .fetch_optional(&st.db)
+    .await
+    .unwrap_or(None);
     let Some(uid) = user_id else {
         return fail("omniauth_user_not_found");
     };
@@ -1993,7 +2010,10 @@ mod tests {
         let flipped = if sig.ends_with('0') { '1' } else { '0' };
         let tampered = format!("{ts_nonce}.{}{flipped}", &sig[..sig.len() - 1]);
         assert!(!verify_oauth_state(&tampered));
-        assert!(!verify_oauth_state(&sign_oauth_state(now - 3600, "nonce123")));
+        assert!(!verify_oauth_state(&sign_oauth_state(
+            now - 3600,
+            "nonce123"
+        )));
     }
 
     #[test]
@@ -2005,7 +2025,12 @@ mod tests {
         assert!(set.contains("SameSite=Lax"));
         assert!(set.contains("Path=/omniauth/google_oauth2"));
         assert!(set.contains("Max-Age=600"));
-        assert!(google_state_cookie("", 0).to_str().unwrap().contains("Max-Age=0"));
+        assert!(
+            google_state_cookie("", 0)
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
     }
 
     #[test]
@@ -2051,18 +2076,18 @@ mod tests {
                 .is_err()
         );
         assert!(
-            validate_and_merge_copilot_settings(
-                Some(&existing),
-                &json!({"show_on_home": "yes"})
-            )
-            .is_err()
+            validate_and_merge_copilot_settings(Some(&existing), &json!({"show_on_home": "yes"}))
+                .is_err()
         );
     }
 
     #[test]
     fn remote_ip_and_auth_email_normalization() {
         let mut hdrs = HeaderMap::new();
-        hdrs.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4, 203.0.113.9"));
+        hdrs.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
         let local_peer = Some("127.0.0.1:44321".parse().expect("addr"));
         assert_eq!(extract_remote_ip(&hdrs, local_peer), "203.0.113.9");
 

@@ -483,9 +483,14 @@ pub async fn resend_confirmation(
 ) -> Result<StatusCode, ApiError> {
     let body = body.map(|b| b.0).unwrap_or_default();
     let remote_ip = crate::auth::extract_remote_ip(&headers, peer);
-    if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:ip:{remote_ip}"), 1800, 5)
-        .await
-        .is_some()
+    if crate::auth::check_window_rate_limit(
+        &db,
+        &format!("resend_confirmation:ip:{remote_ip}"),
+        1800,
+        5,
+    )
+    .await
+    .is_some()
     {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -493,10 +498,17 @@ pub async fn resend_confirmation(
         ));
     }
     let query_email = q.get("email").map(String::as_str);
-    if let Some(tkey) = crate::auth::normalized_auth_email(query_email, body.get("email"), None, false) {
-        if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:{tkey}"), 3600, 5)
-            .await
-            .is_some()
+    if let Some(tkey) =
+        crate::auth::normalized_auth_email(query_email, body.get("email"), None, false)
+    {
+        if crate::auth::check_window_rate_limit(
+            &db,
+            &format!("resend_confirmation:{tkey}"),
+            3600,
+            5,
+        )
+        .await
+        .is_some()
         {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,

@@ -1549,14 +1549,20 @@ async fn run_article_bulk_action(
             .bind(matched_ids)
             .fetch_all(&mut *tx)
             .await?;
-            for (aid, acc_id, cur_status, title, content, draft_title, draft_content, updated_at) in rows {
+            for (aid, acc_id, cur_status, title, content, draft_title, draft_content, updated_at) in
+                rows
+            {
                 let has_unpublished =
                     cur_status == 1 && (draft_title.is_some() || draft_content.is_some());
                 if has_unpublished {
                     if status_num == 1 {
                         let next_title = draft_title.or_else(|| title.clone());
                         let next_content = draft_content.or_else(|| content.clone());
-                        if next_content.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                        if next_content
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
                             if skip_invalid {
                                 continue;
                             }
@@ -2113,7 +2119,12 @@ fn render_portal_password_response(
         let html = format!(
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>{name}</title></head><body style=\"font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:16px\"><main style=\"width:100%;max-width:360px\"><h1 style=\"font-size:20px;margin:0 0 6px\">This help center is password protected</h1><p style=\"font-size:14px;color:#475569;margin:0 0 16px\">Enter the password to continue.</p><form method=\"post\" action=\"/hc/{slug}/unlock\"><input type=\"hidden\" name=\"return_to\" value=\"{ret}\"><input type=\"password\" name=\"password\" required autofocus autocomplete=\"current-password\" placeholder=\"Password\" style=\"width:100%;box-sizing:border-box;height:40px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px\">{err_html}<button type=\"submit\" style=\"width:100%;height:40px;margin-top:12px;border:0;border-radius:8px;background:#1f93ff;color:#fff;font-weight:500;cursor:pointer\">Continue</button></form></main></body></html>"
         );
-        (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response()
     } else {
         let msg = if invalid_password {
             "That password is incorrect. Try again."
@@ -2131,8 +2142,10 @@ fn attach_no_store_noindex(resp: &mut Response) {
         "x-robots-tag",
         header::HeaderValue::from_static("noindex, nofollow"),
     );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
 }
 
 fn enforce_portal_access(
@@ -2170,7 +2183,8 @@ async fn public_redirect(
     if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}")) {
         return Ok(*resp);
     }
-    let mut resp = Redirect::temporary(&format!("/hc/{}/{}", slug, default_locale(&p))).into_response();
+    let mut resp =
+        Redirect::temporary(&format!("/hc/{}/{}", slug, default_locale(&p))).into_response();
     if portal_visibility(&p) == "private_with_password" {
         attach_no_store_noindex(&mut resp);
     }
@@ -2254,7 +2268,11 @@ async fn public_portal_unlock(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.contains("application/json"))
     {
-        (StatusCode::OK, Json(json!({ "unlocked": true, "redirect_to": target }))).into_response()
+        (
+            StatusCode::OK,
+            Json(json!({ "unlocked": true, "redirect_to": target })),
+        )
+            .into_response()
     } else {
         Redirect::to(&target).into_response()
     };
@@ -2512,7 +2530,8 @@ async fn public_article(
     Query(q): Query<Params>,
 ) -> Result<Response, ApiError> {
     let p = public_portal_row(&st.db, &slug).await?;
-    if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/articles/{article}"))
+    if let Err(resp) =
+        enforce_portal_access(&p, &headers, &format!("/hc/{slug}/articles/{article}"))
     {
         return Ok(*resp);
     }
@@ -2869,8 +2888,8 @@ fn should_record_article_version(
     old_content: Option<&str>,
     new_content: Option<&str>,
 ) -> bool {
-    let published_text_changed =
-        new_status == 1 && (old_status != 1 || old_title != new_title || old_content != new_content);
+    let published_text_changed = new_status == 1
+        && (old_status != 1 || old_title != new_title || old_content != new_content);
     let left_published = old_status == 1 && new_status != 1;
     published_text_changed || left_published
 }
@@ -2926,10 +2945,9 @@ async fn record_article_version(
     .bind(article_id)
     .fetch_optional(&mut *conn)
     .await?;
-    if latest
-        .as_ref()
-        .is_some_and(|(lt, lc)| lt.as_deref() == new_title.as_deref() && lc.as_deref() == new_content.as_deref())
-    {
+    if latest.as_ref().is_some_and(|(lt, lc)| {
+        lt.as_deref() == new_title.as_deref() && lc.as_deref() == new_content.as_deref()
+    }) {
         return Ok(());
     }
     sqlx::query(
@@ -3216,11 +3234,16 @@ mod tests {
             safe_return_path("docs", Some("/hc/docs/en/articles")),
             "/hc/docs/en/articles"
         );
-        assert_eq!(safe_return_path("docs", Some("https://evil.com")), "/hc/docs");
+        assert_eq!(
+            safe_return_path("docs", Some("https://evil.com")),
+            "/hc/docs"
+        );
         assert_eq!(safe_return_path("docs", Some("/hc/other/en")), "/hc/docs");
 
         assert!(validate_portal_visibility(&json!({"visibility": "public"})).is_ok());
-        assert!(validate_portal_visibility(&json!({"visibility": "private_with_password"})).is_ok());
+        assert!(
+            validate_portal_visibility(&json!({"visibility": "private_with_password"})).is_ok()
+        );
         assert!(validate_portal_visibility(&json!({"visibility": "bogus"})).is_err());
 
         let portal = json!({
@@ -3232,7 +3255,11 @@ mod tests {
         let salt = portal_password_salt(&portal).unwrap();
         let tok = sign_portal_access_token(7, salt, now_ts);
         assert!(verify_portal_access_token(&portal, &tok, now_ts + 100));
-        assert!(!verify_portal_access_token(&portal, &tok, now_ts + PORTAL_ACCESS_TTL_SECS));
+        assert!(!verify_portal_access_token(
+            &portal,
+            &tok,
+            now_ts + PORTAL_ACCESS_TTL_SECS
+        ));
 
         // Password change rotates trailing salt and invalidates earlier token.
         let rotated = json!({

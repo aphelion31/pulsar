@@ -44,7 +44,11 @@ fn consume_slack_state(account_id: i64, user_id: i64, state: Option<&str>) -> bo
     let Some(state) = state else {
         return false;
     };
-    if state.len() != 64 || !state.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if state.len() != 64
+        || !state
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return false;
     }
     let key = slack_state_key(account_id, user_id, state);

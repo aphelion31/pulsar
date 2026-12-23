@@ -1530,13 +1530,12 @@ async fn transcribe_call(
     body: Option<Json<Value>>,
 ) -> ApiResult {
     require_account(&st.db, &user, account_id).await?;
-    let row: Option<(Option<Value>, Option<String>)> = sqlx::query_as(
-        "SELECT meta, transcript FROM calls WHERE account_id = $1 AND id = $2",
-    )
-    .bind(account_id)
-    .bind(id)
-    .fetch_optional(&st.db)
-    .await?;
+    let row: Option<(Option<Value>, Option<String>)> =
+        sqlx::query_as("SELECT meta, transcript FROM calls WHERE account_id = $1 AND id = $2")
+            .bind(account_id)
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
     let (meta, existing_transcript) = row.ok_or_else(ApiError::not_found)?;
     if let Some(t) = existing_transcript.filter(|s| !s.trim().is_empty()) {
         let mut call = call_json(&st.db, account_id, id).await?;
@@ -1556,13 +1555,16 @@ async fn transcribe_call(
         .await
         .map_err(|_| ApiError::bad("Failed to fetch call recording"))?;
     let text = call_whisper_transcribe(&st.db, "call-recording.mp3", &ct, &bytes).await?;
-    sqlx::query("UPDATE calls SET transcript = $1, updated_at = now() WHERE account_id = $2 AND id = $3")
-        .bind(&text)
-        .bind(account_id)
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    sqlx::query(
+        "UPDATE calls SET transcript = $1, updated_at = now() WHERE account_id = $2 AND id = $3",
+    )
+    .bind(&text)
+    .bind(account_id)
+    .bind(id)
+    .execute(&st.db)
+    .await?;
     let val = call_json(&st.db, account_id, id).await?;
-    st.hub.to_account(account_id, "voice_call.updated", val.clone());
+    st.hub
+        .to_account(account_id, "voice_call.updated", val.clone());
     Ok(Json(val))
 }

@@ -792,7 +792,8 @@ async fn apply_contact(db: &PgPool, w: &Wd, cid: i64, src: &Value) -> ApiResult<
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let name = if crate::contact_identity::attribute_verified(&marks, "name", existing.0.as_deref()) {
+    let name = if crate::contact_identity::attribute_verified(&marks, "name", existing.0.as_deref())
+    {
         None
     } else {
         clean("name")
@@ -1291,7 +1292,9 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1 AND account_id = $3",
+               updated_at = now() WHERE id = $1 AND account_id = $3
+               AND NOT (COALESCE(additional_attributes, '{}'::jsonb) ? 'captain_stripe_refund_prompt'
+                        AND COALESCE(content_attributes::jsonb, '{}'::jsonb) ? 'submitted_values')",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
@@ -1435,11 +1438,17 @@ async fn apply_contact_with_identity(
                 .await?;
         }
         if must_verify {
-            sqlx::query("UPDATE contact_inboxes ci SET hmac_verified = true FROM contacts c
+            sqlx::query(
+                "UPDATE contact_inboxes ci SET hmac_verified = true FROM contacts c
                 WHERE ci.id = $1 AND ci.inbox_id = $2 AND c.id = ci.contact_id
-                  AND c.account_id = $3 AND c.identifier = $4")
-                .bind(s.c.ci_id).bind(w.inbox_id).bind(w.account_id).bind(id)
-                .execute(&st.db).await?;
+                  AND c.account_id = $3 AND c.identifier = $4",
+            )
+            .bind(s.c.ci_id)
+            .bind(w.inbox_id)
+            .bind(w.account_id)
+            .bind(id)
+            .execute(&st.db)
+            .await?;
         }
     }
     contact_response(st, w, &s.c.source_id, s.c.ci_id, s.iat, s.c.contact_id).await
@@ -1599,7 +1608,8 @@ async fn conv_transcript(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
-    if crate::auth::check_rate_limit(&st.db, &format!("widget_transcript:{}", c.account_id), true).await
+    if crate::auth::check_rate_limit(&st.db, &format!("widget_transcript:{}", c.account_id), true)
+        .await
         > limit
     {
         return Err(ApiError(

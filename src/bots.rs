@@ -563,13 +563,15 @@ async fn resolve_campaign_id(
     .ok_or_else(ApiError::not_found)
 }
 
+/// Chatwoot `CampaignRecipient.statuses`.
 fn recipient_status_name(code: i32) -> &'static str {
     match code {
-        0 => "sent",
-        1 => "delivered",
-        2 => "read",
-        3 => "failed",
-        _ => "skipped",
+        1 => "skipped",
+        2 => "sent",
+        3 => "delivered",
+        4 => "read",
+        5 => "failed",
+        _ => "queued",
     }
 }
 
@@ -599,11 +601,12 @@ async fn campaign_analytics_metrics(
         total += cnt;
         status_counts.insert(recipient_status_name(st_code).into(), json!(cnt));
         match st_code {
-            0 => sent += cnt,
-            1 => delivered += cnt,
-            2 => read += cnt,
-            3 => failed += cnt,
-            _ => skipped += cnt,
+            1 => skipped += cnt,
+            2 => sent += cnt,
+            3 => delivered += cnt,
+            4 => read += cnt,
+            5 => failed += cnt,
+            _ => {}
         }
     }
     Ok(Json(json!({
@@ -638,11 +641,12 @@ async fn campaign_analytics_contacts(
         .clamp(1, 100);
     let offset = (page - 1) * per_page;
     let status_filter = q.get("status").and_then(|s| match s.as_str() {
-        "sent" => Some(0i32),
-        "delivered" => Some(1),
-        "read" => Some(2),
-        "failed" => Some(3),
-        "skipped" => Some(4),
+        "queued" => Some(0i32),
+        "skipped" => Some(1),
+        "sent" => Some(2),
+        "delivered" => Some(3),
+        "read" => Some(4),
+        "failed" => Some(5),
         _ => None,
     });
 

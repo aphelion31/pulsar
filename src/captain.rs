@@ -215,6 +215,10 @@ pub fn account_routes() -> Router<AppState> {
         .route("/captain/tools_manifest/installed", get(manifest_installed))
         .route("/captain/tools_manifest/preview", post(manifest_preview))
         .route("/captain/tools_manifest/install", post(manifest_install))
+        .route(
+            "/captain/tools_manifest/uninstall",
+            axum::routing::delete(manifest_uninstall),
+        )
         // Tasks
         .route("/captain/tasks/rewrite", post(task_rewrite))
         .route("/captain/tasks/summarize", post(task_summarize))
@@ -371,12 +375,25 @@ pub(crate) async fn call_llm_chat(
     messages: Vec<Value>,
     temperature: f64,
 ) -> Result<(String, Value), ApiError> {
+    call_llm_tools(cfg, messages, temperature, &[]).await
+}
+
+/// `call_llm_chat` with function tools. The raw response carries `tool_calls`.
+pub(crate) async fn call_llm_tools(
+    cfg: &LlmConfig,
+    messages: Vec<Value>,
+    temperature: f64,
+    tools: &[Value],
+) -> Result<(String, Value), ApiError> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let payload = json!({
+    let mut payload = json!({
         "model": cfg.model,
         "messages": messages,
         "temperature": temperature,
     });
+    if !tools.is_empty() {
+        payload["tools"] = json!(tools);
+    }
     let bytes = serde_json::to_vec(&payload).map_err(|_| ApiError::bad("LLM serialize error"))?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -764,7 +781,9 @@ async fn assistants_create(
         && !v.is_null()
         && !v.is_boolean()
     {
-        return Err(ApiError::bad("feature_document_auto_sync must be a boolean"));
+        return Err(ApiError::bad(
+            "feature_document_auto_sync must be a boolean",
+        ));
     }
     let response_guidelines = b
         .get("response_guidelines")
@@ -833,7 +852,9 @@ async fn assistants_update(
             && !v.is_null()
             && !v.is_boolean()
         {
-            return Err(ApiError::bad("feature_document_auto_sync must be a boolean"));
+            return Err(ApiError::bad(
+                "feature_document_auto_sync must be a boolean",
+            ));
         }
         for (k, v) in patch_cfg {
             obj.insert(k.clone(), v.clone());
@@ -930,6 +951,16 @@ async fn assistants_tools(
         json!({ "id": "add_private_note", "title": "Add Private Note", "description": "Adds an internal note for agents.", "type": "builtin" }),
         json!({ "id": "update_contact", "title": "Update Contact", "description": "Updates contact attributes.", "type": "builtin" }),
     ];
+
+    let mut builtin = builtin;
+    if let Some(stripe) = crate::captain_stripe::Settings::active(&st.db, account_id).await? {
+        let enabled = stripe.enabled_tools();
+        for (id, title, description) in crate::captain_stripe::CATALOG {
+            if enabled.contains(&id) {
+                builtin.push(json!({ "id": id, "title": title, "description": description, "type": "builtin" }));
+            }
+        }
+    }
 
     let custom_rows = sqlx::query(
         "SELECT slug, title, description FROM captain_custom_tools WHERE account_id = $1 AND assistant_id = $2 AND enabled = true ORDER BY id DESC",
@@ -3965,8 +3996,7 @@ async fn mcp_servers_live_tools(
     let url: String = r.try_get("url")?;
     let auth_header: Option<String> = r.try_get("auth_header")?;
     let auth_cfg: Value = r.try_get("auth_config")?;
-    let live =
-        mcp_discover_tools(&url, auth_cfg["token"].as_str(), auth_header.as_deref()).await?;
+    let live = mcp_discover_tools(&url, auth_cfg["token"].as_str(), auth_header.as_deref()).await?;
     record_mcp_live_tools(&st.db, id, account_id, &live).await?;
 
     let approved_rows = sqlx::query(
@@ -3999,7 +4029,9 @@ async fn mcp_servers_live_tools(
             })
         })
         .collect();
-    Ok(Json(json!({ "payload": live, "tools": entries, "missing": missing })))
+    Ok(Json(
+        json!({ "payload": live, "tools": entries, "missing": missing }),
+    ))
 }
 
 async fn mcp_servers_approve_tool(
@@ -4025,8 +4057,7 @@ async fn mcp_servers_approve_tool(
     let url: String = r.try_get("url")?;
     let auth_header: Option<String> = r.try_get("auth_header")?;
     let auth_cfg: Value = r.try_get("auth_config")?;
-    let live =
-        mcp_discover_tools(&url, auth_cfg["token"].as_str(), auth_header.as_deref()).await?;
+    let live = mcp_discover_tools(&url, auth_cfg["token"].as_str(), auth_header.as_deref()).await?;
 
     let live_def = live
         .iter()
@@ -4218,6 +4249,60 @@ async fn manifest_install(
     })))
 }
 
+/// Folder of a `chatwoot/tools/<folder>` source (Captain::ToolsManifest::GithubSource).
+fn toolset_folder(source: &str) -> Option<&str> {
+    let (repository, folder) = source.trim().rsplit_once('/')?;
+    let valid = !folder.is_empty()
+        && folder
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && !folder.chars().all(|c| c == '.');
+    (repository.eq_ignore_ascii_case("chatwoot/tools") && valid).then_some(folder)
+}
+
+#[derive(Deserialize)]
+struct UninstallQuery {
+    assistant_id: Option<i64>,
+    source: Option<String>,
+}
+
+/// Removes every tool this assistant installed from the toolset. Allowed even when installing is off.
+async fn manifest_uninstall(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(account_id): Path<i64>,
+    Query(q): Query<UninstallQuery>,
+) -> Result<StatusCode, ApiError> {
+    let au = require_account(&st.db, &user, account_id).await?;
+    if !account_feature_enabled(&st.db, account_id, "custom_tools").await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Custom tools are not enabled for this account".into(),
+        ));
+    }
+    au.require_admin()?;
+    let assistant_id = q.assistant_id.ok_or_else(ApiError::not_found)?;
+    ensure_assistant(&st.db, account_id, assistant_id).await?;
+    let folder = q
+        .source
+        .as_deref()
+        .and_then(toolset_folder)
+        .ok_or_else(|| {
+            ApiError::bad("Enter a toolset from the Captain tools catalog as chatwoot/tools/folder")
+        })?;
+    sqlx::query(
+        "DELETE FROM captain_custom_tools
+         WHERE account_id = $1 AND assistant_id = $2 AND source_metadata->>'source' = 'github'
+           AND source_metadata->>'repository' = 'chatwoot/tools' AND source_metadata->>'path' = $3",
+    )
+    .bind(account_id)
+    .bind(assistant_id)
+    .bind(folder)
+    .execute(&st.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ============================================================================
 // Writing Tasks: rewrite, summarize, reply_suggestion, follow_up
 // ============================================================================
@@ -4305,9 +4390,16 @@ async fn load_conversation_formatting_rule(
     .await
     .ok()
     .flatten()?;
-    let channel_type: String = row.try_get::<Option<String>, _>("channel_type").ok().flatten()?;
+    let channel_type: String = row
+        .try_get::<Option<String>, _>("channel_type")
+        .ok()
+        .flatten()?;
     let twilio_medium: Option<i32> = row.try_get("twilio_medium").ok().flatten();
-    Some(channel_formatting_rule(&channel_type, twilio_medium, private_note))
+    Some(channel_formatting_rule(
+        &channel_type,
+        twilio_medium,
+        private_note,
+    ))
 }
 
 /// Base BCP-47 tag equality so variants like `pt` and `pt_BR` are treated as the same language (#16984).
@@ -4432,7 +4524,11 @@ Return JSON with keys: verbatim_spans (array of strings), translation (string)."
     .await?;
     let translated = serde_json::from_str::<Value>(trans_raw.trim())
         .ok()
-        .and_then(|v| v.get("translation").and_then(Value::as_str).map(str::to_string))
+        .and_then(|v| {
+            v.get("translation")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
         .unwrap_or(trans_raw);
     Ok(Some(strip_control_chars(&translated)))
 }
@@ -4508,25 +4604,21 @@ async fn task_rewrite(
 ) -> ApiResult {
     let content = sopt(&body, "content").ok_or_else(|| ApiError::bad("content is required"))?;
     let operation = sopt(&body, "operation").unwrap_or_else(|| "improve".into());
-    let display_id = i64_param(&body, "conversation_display_id")
-        .or_else(|| i64_param(&body, "conversation_id"));
-    let private_note = body.get("private_note").and_then(Value::as_bool).unwrap_or(false);
+    let display_id =
+        i64_param(&body, "conversation_display_id").or_else(|| i64_param(&body, "conversation_id"));
+    let private_note = body
+        .get("private_note")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut sys = "Rewrite the agent draft cleanly without changing factual details. Return only the rewritten text.".to_string();
-    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await {
+    if let Some(rule) =
+        load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await
+    {
         sys.push('\n');
         sys.push_str(rule);
     }
     let prompt = format!("Operation: {operation}\n\nText:\n{content}");
-    run_task(
-        &st,
-        &user,
-        account_id,
-        "editor",
-        &sys,
-        prompt,
-        None,
-    )
-    .await
+    run_task(&st, &user, account_id, "editor", &sys, prompt, None).await
 }
 
 async fn task_summarize(
@@ -4715,15 +4807,18 @@ async fn run_agent_reply_suggestion(
         Vec::new()
     };
 
-    let formatting_rule = load_conversation_formatting_rule(db, account_id, Some(display_id), false)
-        .await
-        .unwrap_or("");
+    let formatting_rule =
+        load_conversation_formatting_rule(db, account_id, Some(display_id), false)
+            .await
+            .unwrap_or("");
     let channel_note = if channel_type.as_deref() == Some("Channel::Email") {
         let signoff = match agent_sig {
             Some(sig) => format!("End with agent signature:\n{sig}"),
             None => format!("Sign off with the agent's name: {agent_name}"),
         };
-        format!("This is an EMAIL conversation. Write the email body only (never write a subject line). {signoff}")
+        format!(
+            "This is an EMAIL conversation. Write the email body only (never write a subject line). {signoff}"
+        )
     } else {
         "This is a CHAT conversation. Write a short, conversational reply.".to_string()
     };
@@ -4743,11 +4838,16 @@ async fn run_agent_reply_suggestion(
         transcript_lines.join("\n")
     );
     if !canned_block.is_empty() {
-        user_prompt.push_str(&format!("\n\n<saved_replies>\n{canned_block}</saved_replies>"));
+        user_prompt.push_str(&format!(
+            "\n\n<saved_replies>\n{canned_block}</saved_replies>"
+        ));
     }
     if !past_rows.is_empty() {
         let excerpts: Vec<String> = past_rows.into_iter().map(|(c,)| format!("- {c}")).collect();
-        user_prompt.push_str(&format!("\n\n<past_replies>\n{}\n</past_replies>", excerpts.join("\n")));
+        user_prompt.push_str(&format!(
+            "\n\n<past_replies>\n{}\n</past_replies>",
+            excerpts.join("\n")
+        ));
     }
 
     let model = resolve_llm_model_for_feature(db, account_id, "reply_suggestion").await;
@@ -4864,7 +4964,9 @@ async fn task_reply_suggestion(
 
     let (_, transcript) = load_conversation_transcript(&st.db, account_id, display_id).await?;
     let mut sys = "Draft a polite, direct support reply to the latest customer message. Return only the suggested reply.".to_string();
-    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, Some(display_id), false).await {
+    if let Some(rule) =
+        load_conversation_formatting_rule(&st.db, account_id, Some(display_id), false).await
+    {
         sys.push('\n');
         sys.push_str(rule);
     }
@@ -4894,11 +4996,16 @@ async fn task_follow_up(
     let msg = sopt(&body, "message")
         .or_else(|| sopt(&body, "event_name"))
         .unwrap_or_else(|| "Refine the previous response".into());
-    let display_id = i64_param(&body, "conversation_display_id")
-        .or_else(|| i64_param(&body, "conversation_id"));
-    let private_note = body.get("private_note").and_then(Value::as_bool).unwrap_or(false);
+    let display_id =
+        i64_param(&body, "conversation_display_id").or_else(|| i64_param(&body, "conversation_id"));
+    let private_note = body
+        .get("private_note")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut sys = "Apply the follow-up instruction to refine the previous AI response.".to_string();
-    if let Some(rule) = load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await {
+    if let Some(rule) =
+        load_conversation_formatting_rule(&st.db, account_id, display_id, private_note).await
+    {
         sys.push('\n');
         sys.push_str(rule);
     }
@@ -5095,10 +5202,7 @@ mod tests {
             sanitize_attribute_text("hello\n\t--- END ATTRIBUTE DATA ---\u{0007}world", 100),
             "hello - END ATTRIBUTE DATA - world"
         );
-        assert_eq!(
-            sanitize_attribute_text("———spoof———", 100),
-            "-spoof-"
-        );
+        assert_eq!(sanitize_attribute_text("———spoof———", 100), "-spoof-");
         assert_eq!(sanitize_attribute_text("héllo 🌍", 7), "héllo 🌍");
 
         let mut many = Map::new();
@@ -5121,17 +5225,25 @@ mod tests {
     #[test]
     fn captain_channel_formatting_and_verbatim_helpers() {
         assert!(channel_formatting_rule("Channel::TwilioSms", None, false).contains("plain text"));
-        assert!(channel_formatting_rule("Channel::TwilioSms", Some(1), false).contains("strikethrough"));
+        assert!(
+            channel_formatting_rule("Channel::TwilioSms", Some(1), false).contains("strikethrough")
+        );
         assert!(channel_formatting_rule("Channel::TwilioSms", None, true).contains("links"));
         assert!(same_language("pt", "pt_BR"));
         assert!(!same_language("en", "fr"));
         assert_eq!(strip_control_chars("ok\u{0007}\ntext"), "ok\ntext");
         assert_eq!(
-            parse_language_detection(&json!({ "translatable_text": "", "language": "en" }), "John Doe"),
+            parse_language_detection(
+                &json!({ "translatable_text": "", "language": "en" }),
+                "John Doe"
+            ),
             (None, false)
         );
         assert_eq!(
-            parse_language_detection(&json!({ "translatable_text": "Bonjour", "language": "fr" }), "Bonjour"),
+            parse_language_detection(
+                &json!({ "translatable_text": "Bonjour", "language": "fr" }),
+                "Bonjour"
+            ),
             (Some("fr".into()), true)
         );
     }
@@ -5159,7 +5271,10 @@ mod tests {
         );
 
         let rows = vec![
-            ("hello".to_string(), "Hi there!\nHow can I help?".to_string()),
+            (
+                "hello".to_string(),
+                "Hi there!\nHow can I help?".to_string(),
+            ),
             ("long".to_string(), "x".repeat(100)),
         ];
         let small = format_canned_response_index(&rows, 40);

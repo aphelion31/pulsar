@@ -14,6 +14,7 @@ type CustomTool = {
   http_method: string;
   endpoint_url: string;
   enabled: boolean;
+  source_metadata?: { source?: string; repository?: string; path?: string } | null;
 };
 type McpServer = {
   id: number;
@@ -63,6 +64,26 @@ export default function CaptainToolsRoute() {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountId, assistantId]);
+
+  const toolsets = [...new Set(
+    customTools.flatMap((c) =>
+      c.source_metadata?.source === "github" && c.source_metadata.path
+        ? [`${c.source_metadata.repository}/${c.source_metadata.path}`]
+        : [],
+    ),
+  )];
+
+  async function removeToolset(source: string) {
+    if (!window.confirm(`Remove every tool installed from ${source}?`)) return;
+    setError("");
+    try {
+      const q = new URLSearchParams({ assistant_id: assistantId, source });
+      await api(`${acct(accountId)}/captain/tools_manifest/uninstall?${q}`, { method: "DELETE" });
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to remove toolset");
+    }
+  }
 
   async function createCustomTool(e: React.FormEvent) {
     e.preventDefault();
@@ -153,6 +174,14 @@ export default function CaptainToolsRoute() {
               </div>
             </form>
             <div className="space-y-2">
+              {toolsets.map((source) => (
+                <div key={source} className="flex items-center justify-between gap-3 text-sm">
+                  <span className="truncate font-mono text-xs text-ink-3">{source}</span>
+                  <button type="button" onClick={() => void removeToolset(source)} className="shrink-0 text-ink-3 hover:text-bad">
+                    Remove toolset
+                  </button>
+                </div>
+              ))}
               {customTools.map((t) => (
                 <div key={t.id} className="flex items-center justify-between rounded-xl border border-line bg-surface p-4">
                   <div>
