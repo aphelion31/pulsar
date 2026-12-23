@@ -215,6 +215,10 @@ pub fn account_routes() -> Router<AppState> {
         .route("/captain/tools_manifest/installed", get(manifest_installed))
         .route("/captain/tools_manifest/preview", post(manifest_preview))
         .route("/captain/tools_manifest/install", post(manifest_install))
+        .route(
+            "/captain/tools_manifest/uninstall",
+            axum::routing::delete(manifest_uninstall),
+        )
         // Tasks
         .route("/captain/tasks/rewrite", post(task_rewrite))
         .route("/captain/tasks/summarize", post(task_summarize))
@@ -4220,6 +4224,60 @@ async fn manifest_install(
         "source": source,
         "payload": [],
     })))
+}
+
+/// Folder of a `chatwoot/tools/<folder>` source (Captain::ToolsManifest::GithubSource).
+fn toolset_folder(source: &str) -> Option<&str> {
+    let (repository, folder) = source.trim().rsplit_once('/')?;
+    let valid = !folder.is_empty()
+        && folder
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && !folder.chars().all(|c| c == '.');
+    (repository.eq_ignore_ascii_case("chatwoot/tools") && valid).then_some(folder)
+}
+
+#[derive(Deserialize)]
+struct UninstallQuery {
+    assistant_id: Option<i64>,
+    source: Option<String>,
+}
+
+/// Removes every tool this assistant installed from the toolset. Allowed even when installing is off.
+async fn manifest_uninstall(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(account_id): Path<i64>,
+    Query(q): Query<UninstallQuery>,
+) -> Result<StatusCode, ApiError> {
+    let au = require_account(&st.db, &user, account_id).await?;
+    if !account_feature_enabled(&st.db, account_id, "custom_tools").await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Custom tools are not enabled for this account".into(),
+        ));
+    }
+    au.require_admin()?;
+    let assistant_id = q.assistant_id.ok_or_else(ApiError::not_found)?;
+    ensure_assistant(&st.db, account_id, assistant_id).await?;
+    let folder = q
+        .source
+        .as_deref()
+        .and_then(toolset_folder)
+        .ok_or_else(|| {
+            ApiError::bad("Enter a toolset from the Captain tools catalog as chatwoot/tools/folder")
+        })?;
+    sqlx::query(
+        "DELETE FROM captain_custom_tools
+         WHERE account_id = $1 AND assistant_id = $2 AND source_metadata->>'source' = 'github'
+           AND source_metadata->>'repository' = 'chatwoot/tools' AND source_metadata->>'path' = $3",
+    )
+    .bind(account_id)
+    .bind(assistant_id)
+    .bind(folder)
+    .execute(&st.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ============================================================================
