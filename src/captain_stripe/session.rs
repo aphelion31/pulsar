@@ -122,7 +122,11 @@ impl Session {
             }));
         }
         let token = crate::integrations::stripe::api_token(&st.db, account_id)
-            .await?
+            .await
+            .map_err(|_| Error::Stripe {
+                status: None,
+                code: "token_refresh".into(),
+            })?
             .ok_or(Error::Reauthorize)?;
         Ok(Session {
             st: st.clone(),

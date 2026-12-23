@@ -258,15 +258,23 @@ pub(crate) async fn api_token(
         return Ok(None);
     };
     let url = format!("{}/v1/oauth/token", crate::captain_stripe::api_base());
-    let fresh = post_form_json(
-        &url,
-        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
-        Some((&secret, "")),
-    )
-    .await;
-    let Ok(fresh) = fresh else {
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", refresh)
+        .finish();
+    let response = reqwest::Client::new()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
+        .basic_auth(&secret, Some(""))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await?;
+    // Only a refusal means the admin must reconnect. An outage or a rate limit passes on its own.
+    if matches!(response.status().as_u16(), 400 | 401 | 403) {
         return Ok(None);
-    };
+    }
+    let fresh: Value = serde_json::from_slice(&response.error_for_status()?.bytes().await?)?;
     let Some(access) = fresh["access_token"].as_str() else {
         return Ok(None);
     };

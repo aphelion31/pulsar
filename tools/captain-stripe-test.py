@@ -39,6 +39,7 @@ class Stripe:
     def reset(self):
         self.charges, self.requests, self.refunds = {}, [], []
         self.mode, self.delay, self.on_charge_list = "ok", 0, None
+        self.token_status = 200
         self.customers = [
             {"id": "cus_jane", "email": EMAIL, "name": "Jane", "created": NOW - 1000},
             {"id": "cus_evil", "email": "jane@example.com.evil.test", "name": "Evil", "created": NOW},
@@ -95,6 +96,8 @@ class StripeHandler(Quiet):
         body = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["content-length"])).decode()))
         STRIPE.requests.append(("POST", self.path, body))
         if self.path == "/v1/oauth/token":
+            if STRIPE.token_status != 200:
+                return self.reply(STRIPE.token_status, {"error": "invalid_grant"})
             return self.reply(200, {"access_token": TOKEN, "refresh_token": "rt_NEXT_SECRET"})
         if self.path != "/v1/refunds":
             return self.reply(404, {})
@@ -709,6 +712,24 @@ def run(base, binary, env):
     time.sleep(2)
     settle()
     check(len(STRIPE.refunds) == 1, f"concurrent yes messages refund once ({len(STRIPE.refunds)})")
+
+    print("token refresh")
+    fresh()
+    t = ApiConversation()
+    t.verify()
+    expired = json.dumps({"access_token": "old", "refresh_token": "rt_SECRET", "expires_at": NOW - 10})
+    sql(f"UPDATE integrations_hooks SET access_token = '{expired}' WHERE id = {hook}")
+    needs_reauth = lambda: sql(f"SELECT COALESCE(settings ->> 'reauthorization_required', 'false') FROM integrations_hooks WHERE id = {hook}") == "true"
+    STRIPE.token_status = 503
+    t.say("payments?", [("stripe_payment_list", {})], "later")
+    check(any("could not be reached" in r for r in tool_results()) and not needs_reauth(), "an outage while refreshing keeps the connection")
+    STRIPE.token_status = 200
+    t.say("payments?", [("stripe_payment_list", {})], "listed")
+    check(any("15.00 USD" in r for r in tool_results()), "the next call refreshes the token")
+    sql(f"UPDATE integrations_hooks SET access_token = '{expired}' WHERE id = {hook}")
+    STRIPE.token_status = 400
+    t.say("payments?", [("stripe_payment_list", {})], "later")
+    check(needs_reauth(), "a refused refresh token asks the admin to reconnect")
 
     print("no tools without the feature")
     sql(f"UPDATE accounts SET feature_flags_ext_1 = feature_flags_ext_1 & ~(1::bigint << 20) WHERE id = {acct}")
