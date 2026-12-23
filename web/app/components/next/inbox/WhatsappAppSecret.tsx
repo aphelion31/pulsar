@@ -2,6 +2,8 @@ import { useState } from "react";
 import Button from "~/components/next/Button";
 import { t } from "~/lib/i18n";
 
+export const hasAppSecret = (config?: Record<string, unknown>) => !!(config?.app_secret || config?.app_secret_configured);
+
 /** Write-only: the saved secret is never put back into the page, only whether one exists. */
 export function WhatsappAppSecret({ saved, busy, onSave }: { saved: boolean; busy: boolean; onSave: (secret: string) => Promise<void> }) {
   const [secret, setSecret] = useState("");
