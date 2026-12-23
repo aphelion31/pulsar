@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 use axum::{
     Json, Router,
-    extract::{Multipart, Path, Query, State},
-    http::header,
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -18,7 +18,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
-use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account};
+use crate::common::{
+    ApiError, ApiResult, AppState, CurrentUser, account_feature_enabled, now, require_account,
+};
 use crate::contacts::parse_csv;
 
 // Chatwoot DataImport status enum: pending 0, processing 1, completed 2, failed 3, completed_with_errors 6, abandoned 7.
@@ -32,10 +34,15 @@ const ABANDONED: i32 = 7;
 const NON_SKIP: &str = "(details->>'kind' IS NULL OR details->>'kind' NOT IN ('failed','skipped'))";
 const SKIP: &str = "details->>'kind' IN ('failed','skipped')";
 const SOURCE_TYPES: [&str; 3] = ["contact", "conversation", "message"];
+const MAX_CSV_BYTES: usize = 50 * 1024 * 1024;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/data_imports", get(index).post(create))
+        .route(
+            "/data_imports/validate_source",
+            post(validate_source).layer(DefaultBodyLimit::max(MAX_CSV_BYTES + 1024 * 1024)),
+        )
         .route("/data_imports/{id}", get(show))
         .route("/data_imports/{id}/start", post(start))
         .route("/data_imports/{id}/retry", post(retry))
@@ -401,6 +408,123 @@ async fn create(
     tokio::spawn(run_import(st.db.clone(), id));
     let row = find(&st.db, account_id, id).await?;
     Ok(Json(detail(&st.db, &row, None).await?))
+}
+
+#[derive(Default)]
+struct SourceParams {
+    provider: String,
+    /// None when absent (defaults apply); Err when present but not an array.
+    import_types: Option<Result<Vec<String>, ()>>,
+    /// Uploaded file name and size.
+    file: Option<(String, usize)>,
+}
+
+async fn source_params(req: Request) -> Result<SourceParams, ApiError> {
+    let invalid = || ApiError::bad("Invalid request");
+    let mut p = SourceParams::default();
+    let multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("multipart/"));
+    if !multipart {
+        let Json(body) = Json::<Value>::from_request(req, &())
+            .await
+            .map_err(|_| invalid())?;
+        p.provider = body["source_provider"].as_str().unwrap_or_default().into();
+        p.import_types = body.get("import_types").map(|v| {
+            v.as_array().ok_or(()).map(|a| {
+                a.iter()
+                    .map(|x| x.as_str().unwrap_or_default().into())
+                    .collect()
+            })
+        });
+        return Ok(p);
+    }
+    let mut form = Multipart::from_request(req, &())
+        .await
+        .map_err(|_| invalid())?;
+    while let Some(field) = form.next_field().await.map_err(|_| invalid())? {
+        match field.name().unwrap_or_default() {
+            "source_provider" => p.provider = field.text().await.map_err(|_| invalid())?,
+            "import_types[]" => {
+                let value = field.text().await.map_err(|_| invalid())?;
+                if let Ok(types) = p.import_types.get_or_insert_with(|| Ok(Vec::new())) {
+                    types.push(value);
+                }
+            }
+            "import_types" => p.import_types = Some(Err(())),
+            "import_file" => {
+                if let Some(name) = field.file_name().map(str::to_string) {
+                    let size = field.bytes().await.map_err(|_| invalid())?.len();
+                    p.file = Some((name, size));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(p)
+}
+
+/// DataImports::Source.validate_source for the only provider Pulsar imports (CSV contacts).
+fn check_source(p: &SourceParams) -> Result<(), String> {
+    if p.provider != "csv" {
+        return Err("Unsupported import source.".into());
+    }
+    match &p.import_types {
+        None => {}
+        Some(Err(())) => return Err("Import types must be an array.".into()),
+        Some(Ok(types)) => {
+            let unknown: Vec<&str> = types
+                .iter()
+                .map(String::as_str)
+                .filter(|t| *t != "contacts")
+                .collect();
+            if !unknown.is_empty() {
+                return Err(format!("Unsupported import types: {}", unknown.join(", ")));
+            }
+            if types.len() != 1 {
+                return Err("Unsupported import types.".into());
+            }
+        }
+    }
+    let Some((name, size)) = &p.file else {
+        return Err("Choose a CSV file.".into());
+    };
+    let csv = name.len() > 4 && name.to_ascii_lowercase().ends_with(".csv");
+    match size {
+        _ if !csv => Err("Choose a file with the .csv extension.".into()),
+        0 => Err("The CSV file must not be empty.".into()),
+        s if *s > MAX_CSV_BYTES => Err("The CSV file must be 50 MiB or smaller.".into()),
+        _ => Ok(()),
+    }
+}
+
+async fn validate_source(
+    Path(account_id): Path<i64>,
+    user: CurrentUser,
+    State(st): State<AppState>,
+    req: Request,
+) -> Result<Response, ApiError> {
+    let au = require_account(&st.db, &user, account_id).await?;
+    let params = source_params(req).await?;
+    // DataImportPolicy: contact imports need contact import rights, integrations an admin and the flag.
+    let allowed = if matches!(params.provider.as_str(), "intercom" | "freshdesk") {
+        au.is_admin() && account_feature_enabled(&st.db, account_id, "data_import").await?
+    } else {
+        au.can_export_contacts()
+    };
+    if !allowed {
+        return Err(ApiError::forbidden());
+    }
+    Ok(match check_source(&params) {
+        Ok(()) => Json(json!({ "valid": true, "totals": {} })).into_response(),
+        Err(message) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "valid": false, "message": message })),
+        )
+            .into_response(),
+    })
 }
 
 async fn start(
