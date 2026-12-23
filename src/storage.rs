@@ -674,6 +674,7 @@ fn file_type_name(t: i32) -> &'static str {
         5 => "fallback",
         6 => "share",
         7 => "story_mention",
+        8 => "contact",
         _ => "file",
     }
 }
@@ -919,6 +920,44 @@ pub(crate) async fn attachments_json_batch(
             "file_size": size, "width": null, "height": null,
             "created_at": created.and_utc().timestamp(),
         }));
+    }
+    // Location and contact cards have no file (`Attachment#push_event_data`).
+    type Card = (
+        i64,
+        i32,
+        i64,
+        i64,
+        Option<f64>,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    );
+    let cards: Vec<Card> = sqlx::query_as(
+        "SELECT id::bigint, file_type, account_id::bigint, message_id::bigint, coordinates_lat, coordinates_long,
+                fallback_title, external_url, meta
+         FROM attachments WHERE message_id = ANY($1) AND file_type IN (4, 8) ORDER BY message_id, id",
+    )
+    .bind(message_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("attachment cards batch: {e}");
+        vec![]
+    });
+    for (id, ft, account_id, msg_id, lat, long, title, url, meta) in cards {
+        let mut a = json!({
+            "id": id, "message_id": msg_id, "account_id": account_id,
+            "file_type": file_type_name(ft), "fallback_title": title,
+        });
+        if ft == 4 {
+            a["coordinates_lat"] = json!(lat);
+            a["coordinates_long"] = json!(long);
+            a["data_url"] = json!(url);
+        } else {
+            a["meta"] = meta.unwrap_or_else(|| json!({}));
+        }
+        out.entry(msg_id).or_insert_with(Vec::new).push(a);
     }
     out
 }
