@@ -1967,20 +1967,17 @@ async fn create(
     let ci = match ci {
         Some(ci) => ci,
         None => {
-            let source = b["source_id"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            sqlx::query_scalar(
-                "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, pubsub_token, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, now(), now()) RETURNING id",
+            let mut tx = st.db.begin().await?;
+            let (ci, _) = crate::contacts::build_contact_inbox(
+                &mut tx,
+                account_id,
+                contact_id,
+                inbox_id,
+                b["source_id"].as_str(),
             )
-            .bind(contact_id)
-            .bind(inbox_id)
-            .bind(source)
-            .bind(uuid::Uuid::new_v4().simple().to_string())
-            .fetch_one(&st.db)
-            .await?
+            .await?;
+            tx.commit().await?;
+            ci
         }
     };
     let status = b["status"]

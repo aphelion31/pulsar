@@ -220,15 +220,6 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
             .unwrap_or(json!([]));
         let template_params: Option<Value> = row.try_get("template_params")?;
 
-        let channel_type: String = sqlx::query_scalar(
-            "SELECT channel_type FROM inboxes WHERE id = $1 AND account_id = $2",
-        )
-        .bind(inbox_id)
-        .bind(account_id)
-        .fetch_optional(&st.db)
-        .await?
-        .unwrap_or_default();
-
         let label_ids: Vec<i64> = audience
             .as_array()
             .into_iter()
@@ -277,29 +268,23 @@ pub async fn dispatch_scheduled_campaigns(st: &AppState) -> anyhow::Result<()> {
                 .await?;
                 continue;
             }
-            let source_id = if channel_type == "Channel::Whatsapp" {
-                phone.trim_start_matches('+').to_string()
-            } else {
-                phone.to_string()
-            };
-            let ci_id: Option<i64> = sqlx::query_scalar(
-                "SELECT id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND contact_id = $2 LIMIT 1",
+            let ci: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id::bigint, source_id::text FROM contact_inboxes WHERE inbox_id = $1 AND contact_id = $2 LIMIT 1",
             )
             .bind(inbox_id)
             .bind(contact_id)
             .fetch_optional(&st.db)
             .await?;
-            let ci_id = match ci_id {
-                Some(id) => id,
-                None => sqlx::query_scalar(
-                    "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, created_at, updated_at)
-                     VALUES ($1, $2, $3, now(), now()) RETURNING id::bigint",
-                )
-                .bind(contact_id)
-                .bind(inbox_id)
-                .bind(&source_id)
-                .fetch_one(&st.db)
-                .await?,
+            let (ci_id, source_id) = match ci {
+                Some(ci) => ci,
+                None => {
+                    let mut conn = st.db.acquire().await?;
+                    crate::contacts::build_contact_inbox(
+                        &mut conn, account_id, contact_id, inbox_id, None,
+                    )
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+                }
             };
             let conv = crate::channels::facebook::find_or_create_social_conversation(
                 &st.db, account_id, inbox_id, contact_id, ci_id, false,
