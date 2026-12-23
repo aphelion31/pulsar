@@ -19,7 +19,7 @@ import { clock, initials } from "~/lib/format";
 import { renderSafeMarkdown } from "~/lib/markdown";
 
 type SelectItem = { title: string; value: string };
-type SubmittedValues = { csat_survey_response?: { rating?: number } } | SelectItem[];
+type SubmittedValues = { csat_survey_response?: { rating?: number; feedback_message?: string } } | SelectItem[];
 
 type WidgetMessage = {
   id: number;
