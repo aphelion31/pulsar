@@ -706,6 +706,11 @@ async fn main() -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
 
+    sqlx::raw_sql(include_str!("../migrations/0015_message_json_objects.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("unwrapping message attributes: {e}"))?;
+
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
     const SCHEMA: &str = "20261215125127";
     let db_schema: Option<String> =

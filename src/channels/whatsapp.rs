@@ -295,6 +295,10 @@ async fn webhook(
             let echo = change["field"] == "smb_message_echoes";
             let key = if echo { "message_echoes" } else { "messages" };
             for msg in v[key].as_array().into_iter().flatten() {
+                if msg["type"] == "system" {
+                    rotate_identifiers(&st.db, account, inbox, &msg["system"]).await?;
+                    continue;
+                }
                 let ids = peer_ids(msg, v, echo);
                 let (Some(msg_id), Some(from)) = (msg["id"].as_str(), ids.first()) else {
                     continue;
@@ -501,6 +505,117 @@ fn contact_attachments(contact: &Value) -> Value {
     }
 }
 
+/// Links business-scoped user ids to a contact (Chatwoot `IdentifierSyncService`), so a later message
+/// that carries only the id still reaches the same contact. An id held by another contact is left alone.
+async fn link_identifiers(
+    db: &PgPool,
+    account: i64,
+    inbox: i64,
+    contact: i64,
+    ids: &[String],
+) -> Result<(), ApiError> {
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, pubsub_token, created_at, updated_at)
+             SELECT c.id, $3, $4, $5, now(), now() FROM contacts c WHERE c.id = $1 AND c.account_id = $2
+             ON CONFLICT (inbox_id, source_id) DO NOTHING",
+        )
+        .bind(contact)
+        .bind(account as i32)
+        .bind(inbox)
+        .bind(id)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Meta announces a changed user id or number in a `system` message. The new identifiers become
+/// aliases of the contact that owned the previous ones (Chatwoot `UserIdRotationService`).
+async fn rotate_identifiers(
+    db: &PgPool,
+    account: i64,
+    inbox: i64,
+    system: &Value,
+) -> Result<(), ApiError> {
+    let (previous, current) = rotation(system);
+    if current.is_empty() {
+        return Ok(());
+    }
+    let mut owners: Vec<i64> = Vec::new();
+    for ids in [&previous, &current] {
+        owners = sqlx::query_scalar(
+            "SELECT DISTINCT contact_id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND source_id = ANY($2)",
+        )
+        .bind(inbox)
+        .bind(ids)
+        .fetch_all(db)
+        .await?;
+        if !owners.is_empty() {
+            break;
+        }
+    }
+    let [contact] = owners[..] else {
+        if owners.len() > 1 {
+            tracing::warn!(
+                inbox,
+                "WhatsApp identity change matches several contacts; skipped"
+            );
+        }
+        return Ok(());
+    };
+    link_identifiers(db, account, inbox, contact, &current).await?;
+    if let Some(phone) = current.iter().find(|id| is_phone_id(id)) {
+        sqlx::query(
+            "UPDATE contacts SET phone_number = $1, name = CASE WHEN name = phone_number THEN $1 ELSE name END, updated_at = now()
+             WHERE id = $2 AND account_id = $3
+               AND NOT EXISTS (SELECT 1 FROM contacts o WHERE o.account_id = $3 AND o.phone_number = $1 AND o.id <> $2)
+               AND EXISTS (SELECT 1 FROM contact_inboxes ci WHERE ci.inbox_id = $4 AND ci.source_id = $5 AND ci.contact_id = $2)",
+        )
+        .bind(format!("+{phone}"))
+        .bind(contact)
+        .bind(account as i32)
+        .bind(inbox)
+        .bind(phone)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
+fn is_phone_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Previous and current identifiers of an identity change; both empty for other system messages.
+fn rotation(system: &Value) -> (Vec<String>, Vec<String>) {
+    let kind = system["type"].as_str().unwrap_or_default();
+    let (mut previous, mut current) = (Vec::new(), Vec::new());
+    if !["user_changed_number", "user_changed_user_id"].contains(&kind) {
+        return (previous, current);
+    }
+    for (old, new) in [
+        ("previous_parent_user_id", "parent_user_id"),
+        ("previous_user_id", "user_id"),
+    ] {
+        if let (Some(o), Some(n)) = (system[old].as_str(), system[new].as_str())
+            && !o.is_empty()
+            && !n.is_empty()
+            && o != n
+        {
+            previous.push(o.to_owned());
+            current.push(n.to_owned());
+        }
+    }
+    if kind == "user_changed_number"
+        && let Some(phone) = system["wa_id"].as_str().filter(|p| is_phone_id(p))
+    {
+        current.push(phone.to_owned());
+    }
+    (previous, current)
+}
+
 /// The contact inbox of a customer, creating it (and the contact, matched by phone) when new.
 async fn resolve_contact(
     st: &AppState,
@@ -509,19 +624,38 @@ async fn resolve_contact(
     ids: &[String],
     profile_name: Option<&str>,
 ) -> Result<(i64, i64), ApiError> {
-    let phone = ids[0]
-        .bytes()
-        .all(|c| c.is_ascii_digit())
-        .then(|| format!("+{}", ids[0]));
-    let found: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT id::bigint, contact_id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND source_id = ANY($2)
+    let phone = ids
+        .iter()
+        .find(|id| is_phone_id(id))
+        .map(|id| format!("+{id}"));
+    // Keep the thread where its history is: a customer first seen by user id only stays there,
+    // everyone else is anchored on the phone number (Chatwoot `IdentitySourceIdOrderer`).
+    let mut ids = ids.to_vec();
+    if ids.len() > 1 && is_phone_id(&ids[0]) {
+        let with_history: Vec<String> = sqlx::query_scalar(
+            "SELECT ci.source_id::text FROM contact_inboxes ci WHERE ci.inbox_id = $1 AND ci.source_id = ANY($2)
+               AND EXISTS (SELECT 1 FROM conversations c WHERE c.contact_inbox_id = ci.id)",
+        )
+        .bind(inbox)
+        .bind(&ids)
+        .fetch_all(&st.db)
+        .await?;
+        if !with_history.contains(&ids[0])
+            && let Some(i) = ids.iter().position(|id| with_history.contains(id))
+        {
+            ids[..=i].rotate_right(1);
+        }
+    }
+    let ids = ids.as_slice();
+    let found: Option<(i64, i64, String)> = sqlx::query_as(
+        "SELECT id::bigint, contact_id::bigint, source_id::text FROM contact_inboxes WHERE inbox_id = $1 AND source_id = ANY($2)
          ORDER BY array_position($2, source_id::text) LIMIT 1",
     )
     .bind(inbox as i32)
     .bind(ids)
     .fetch_optional(&st.db)
     .await?;
-    if let Some((ci, contact)) = found {
+    if let Some((ci, contact, source)) = found {
         // Replace a placeholder phone-number name once WhatsApp tells us the profile name.
         if let (Some(name), Some(phone)) = (profile_name, &phone) {
             sqlx::query("UPDATE contacts SET name = $1, updated_at = now() WHERE id = $2 AND account_id = $3 AND name IN ($4, $5)")
@@ -529,11 +663,24 @@ async fn resolve_contact(
                 .bind(contact)
                 .bind(account as i32)
                 .bind(phone)
-                .bind(&ids[0])
+                .bind(phone.trim_start_matches('+'))
                 .execute(&st.db)
                 .await?;
         }
-        return Ok((ci, contact));
+        link_identifiers(&st.db, account, inbox, contact, ids).await?;
+        if source == ids[0] {
+            return Ok((ci, contact));
+        }
+        // Known only under an alias: anchor on the preferred identifier, on the same contact.
+        let preferred: Option<i64> = sqlx::query_scalar(
+            "SELECT id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND source_id = $2 AND contact_id = $3",
+        )
+        .bind(inbox)
+        .bind(&ids[0])
+        .bind(contact)
+        .fetch_optional(&st.db)
+        .await?;
+        return Ok((preferred.unwrap_or(ci), contact));
     }
     let existing: Option<i64> = sqlx::query_scalar(
         "SELECT id::bigint FROM contacts WHERE account_id = $1 AND phone_number = $2 ORDER BY id LIMIT 1",
@@ -553,6 +700,7 @@ async fn resolve_contact(
     let (ci, _) =
         crate::contacts::build_contact_inbox(&mut conn, account, contact, inbox, Some(&ids[0]))
             .await?;
+    link_identifiers(&st.db, account, inbox, contact, ids).await?;
     Ok((ci, contact))
 }
 
@@ -576,7 +724,7 @@ async fn process_message(
     };
     let kind = msg["type"].as_str().unwrap_or("");
     if ids.is_empty()
-        || ["ephemeral", "request_welcome", "system"].contains(&kind)
+        || ["ephemeral", "request_welcome"].contains(&kind)
         || (echo && kind == "reaction")
     {
         return Ok(());
@@ -2160,6 +2308,21 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn identity_changes_pair_previous_and_current_ids() {
+        let (old, new) = rotation(&json!({"type": "user_changed_number", "wa_id": "62812",
+            "previous_user_id": "ID.a", "user_id": "ID.b"}));
+        assert_eq!(
+            (old, new),
+            (vec!["ID.a".into()], vec!["ID.b".into(), "62812".into()])
+        );
+        assert!(
+            rotation(&json!({"type": "other", "user_id": "ID.b"}))
+                .1
+                .is_empty()
+        );
     }
 
     #[test]
