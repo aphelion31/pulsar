@@ -7,6 +7,7 @@ mod bots;
 mod cable;
 mod capacity_policies;
 mod captain;
+mod captain_stripe;
 mod channels;
 mod common;
 mod companies;
@@ -86,6 +87,7 @@ fn account_routes() -> Router<AppState> {
         .merge(integrations::notion::account_routes())
         .merge(integrations::stripe::account_routes())
         .merge(captain::account_routes())
+        .merge(captain_stripe::account_routes())
         .merge(monitors::account_routes())
         .merge(voice::account_routes())
         .fallback(web::not_implemented)
@@ -718,6 +720,10 @@ async fn main() -> anyhow::Result<()> {
         .execute(&db)
         .await
         .map_err(|e| anyhow::anyhow!("unwrapping message attributes: {e}"))?;
+    sqlx::raw_sql(include_str!("../migrations/0016_captain_state.sql"))
+        .execute(&db)
+        .await
+        .map_err(|e| anyhow::anyhow!("creating pulsar_captain_state: {e}"))?;
     sqlx::Connection::close(migration_lock).await?;
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.

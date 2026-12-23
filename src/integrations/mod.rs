@@ -56,7 +56,9 @@ pub(crate) async fn upsert_hook(
         sqlx::query(
             "UPDATE integrations_hooks
              SET access_token = $2, status = 1, reference_id = COALESCE($3, reference_id),
-                 settings = COALESCE(settings, '{}'::jsonb) || $4::jsonb, updated_at = now()
+                 settings = (CASE WHEN $3 IS NOT NULL AND reference_id IS DISTINCT FROM $3
+                     THEN COALESCE(settings, '{}'::jsonb) - 'captain' ELSE COALESCE(settings, '{}'::jsonb) END) || $4::jsonb,
+                 updated_at = now()
              WHERE id = $1",
         )
         .bind(id)
