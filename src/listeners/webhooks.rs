@@ -288,15 +288,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         return Ok(());
     };
     let body = serde_json::to_string(&payload)?;
-    let flags: Option<(i64, i64)> =
-        sqlx::query_as("SELECT feature_flags, feature_flags_ext_1 FROM accounts WHERE id=$1")
-            .bind(ev.account_id as i32)
-            .fetch_optional(&st.db)
-            .await?;
-    let enabled = flags
-        .is_some_and(|(a, b)| crate::auth::enabled_features(a, b).contains_key("api_and_webhooks"));
-    let rows = sqlx::query("SELECT url, secret FROM webhooks WHERE account_id=$1 AND webhook_type=0 AND subscriptions ? $2 AND url IS NOT NULL AND $3")
-        .bind(ev.account_id as i32).bind(&event).bind(enabled).fetch_all(&st.db).await?;
+    // Not gated on the `api_and_webhooks` flag: Chatwoot applies it on Cloud only.
+    let rows = sqlx::query("SELECT url, secret FROM webhooks WHERE account_id=$1 AND webhook_type=0 AND subscriptions ? $2 AND url IS NOT NULL")
+        .bind(ev.account_id as i32).bind(&event).fetch_all(&st.db).await?;
     for row in rows {
         let url: String = row.try_get("url")?;
         let secret: Option<String> = row.try_get("secret")?;

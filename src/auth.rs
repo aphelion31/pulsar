@@ -498,9 +498,6 @@ pub async fn user_json(db: &PgPool, user_id: i64) -> Result<Value, ApiError> {
             .fetch_optional(db)
             .await?;
     let active = accounts.first();
-    let api_enabled = accounts
-        .iter()
-        .any(|a| enabled_features(a.10, a.11).contains_key("api_and_webhooks"));
     let presence = crate::cable::presence_snapshot();
     let accs: Vec<Value> = accounts
         .iter()
@@ -514,13 +511,13 @@ pub async fn user_json(db: &PgPool, user_id: i64) -> Result<Value, ApiError> {
                 "availability": availability_name(a.5),
                 "availability_status": if online { availability_name(a.5) } else { "offline" },
                 "auto_offline": a.6, "accepts_conversations": a.7, "accepts_calls": a.8,
-                "api_and_webhooks": enabled_features(a.10, a.11).contains_key("api_and_webhooks"),
+                "api_and_webhooks": true, // the flag only applies on Chatwoot Cloud
             })
         })
         .collect();
     let name = u.1.clone();
     let mut v = json!({
-        "access_token": if api_enabled { access_token.map(|t| t.0).unwrap_or_default() } else { String::new() },
+        "access_token": access_token.map(|t| t.0).unwrap_or_default(),
         "account_id": active.map(|a| a.0),
         "available_name": u.2.clone().filter(|s| !s.is_empty()).unwrap_or(name),
         "avatar_url": crate::storage::avatar_url(db, "User", user_id).await,

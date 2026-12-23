@@ -622,6 +622,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // One instance migrates at a time. The lock belongs to this connection, so a crash releases it.
+    let mut migration_lock = db.acquire().await?.detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtext('pulsar_startup_migrations'))")
+        .execute(&mut migration_lock)
+        .await?;
+
     // Chatwoot 4.15.1 databases are upgraded first (no-op otherwise); older ones are refused.
     sqlx::raw_sql(include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"))
         .execute(&db)
@@ -710,6 +716,7 @@ async fn main() -> anyhow::Result<()> {
         .execute(&db)
         .await
         .map_err(|e| anyhow::anyhow!("unwrapping message attributes: {e}"))?;
+    sqlx::Connection::close(migration_lock).await?;
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
     const SCHEMA: &str = "20261215125127";
