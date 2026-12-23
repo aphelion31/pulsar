@@ -107,6 +107,9 @@
     },
     "MESSAGE": {
       "DELETE": "{agentName} deleted a message in conversation #{conversationId}"
+    },
+    "STRIPE_CAPTAIN": {
+      "EDIT": "{agentName} changed what Captain can do in Stripe"
     }
   }
 }
