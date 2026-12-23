@@ -14,6 +14,7 @@ import {
 import { useEffect, useState } from "react";
 import { Link } from "react-router";
 import Avatar from "~/components/next/Avatar";
+import { CaptainSuggestion, useCaptainClassifier } from "~/components/next/conversation/CaptainSuggestion";
 import { UnverifiedVisitorBadge } from "~/components/next/conversation/UnverifiedVisitorBadge";
 import {
   acct,
@@ -108,6 +109,8 @@ export function ConversationSidebar({
 
   const base = `${acct(accountId)}/conversations/${conversation.id}`;
   const contact = conversation.meta.sender;
+  const classifier = useCaptainClassifier(accountId);
+  const transcriptKey = `${conversation.id}:${conversation.last_non_activity_message?.id}`;
 
   useEffect(() => {
     let live = true;
@@ -359,6 +362,18 @@ export function ConversationSidebar({
                 <option value="urgent">Urgent</option>
               </select>
             </label>
+            {classifier && (
+              <CaptainSuggestion<{ priority: string | null }>
+                key={`priority:${transcriptKey}`}
+                url={`${base}/suggestions/priority`}
+                items={(d) =>
+                  d.priority && d.priority !== conversation.priority
+                    ? [{ value: d.priority, label: `${d.priority} priority` }]
+                    : []
+                }
+                onPick={(priority) => void update("toggle_priority", { priority })}
+              />
+            )}
 
             <div>
               <div className="mb-1.5 flex items-center gap-1 text-xs font-medium text-n-slate-11">
@@ -396,6 +411,18 @@ export function ConversationSidebar({
                     );
                   })}
                 </div>
+              )}
+              {classifier && (
+                <CaptainSuggestion<{ labels: { title: string }[] }>
+                  key={`labels:${transcriptKey}`}
+                  url={`${base}/suggestions/labels`}
+                  items={(d) =>
+                    d.labels
+                      .filter((l) => !conversation.labels.includes(l.title))
+                      .map((l) => ({ value: l.title, label: l.title }))
+                  }
+                  onPick={(title) => void update("labels", { labels: [...conversation.labels, title] })}
+                />
               )}
             </div>
           </div>

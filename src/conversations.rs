@@ -242,7 +242,7 @@ impl Conv {
     }
 }
 
-async fn load(db: &PgPool, au: &AccountUser, display_id: i64) -> Result<Conv, ApiError> {
+pub(crate) async fn load(db: &PgPool, au: &AccountUser, display_id: i64) -> Result<Conv, ApiError> {
     let c: Conv = sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2"
     ))
