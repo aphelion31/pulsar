@@ -1,7 +1,7 @@
 //! WhatsApp Cloud webhooks, provider operations and outbound delivery.
 use crate::{
     common::{ApiError, ApiResult, AppState, CurrentUser, require_account},
-    conversations::{insert_message, reload},
+    conversations::{ATTACHMENTS_KEY, insert_message, reload},
     events::Event,
 };
 use axum::{
@@ -238,9 +238,21 @@ async fn webhook(
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     let cfg: Value = row.try_get("provider_config")?;
-    let secret = cfg["app_secret"].as_str().unwrap_or("");
+    let secret = match cfg["app_secret"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(s) => s.to_owned(),
+        // Inboxes migrated from Chatwoot have no per-channel secret.
+        None => whatsapp_config_str(&st.db, "WHATSAPP_APP_SECRET")
+            .await
+            .unwrap_or_default(),
+    };
+    if secret.is_empty() {
+        tracing::warn!(
+            phone,
+            "WhatsApp webhook rejected: set WHATSAPP_APP_SECRET or provider_config.app_secret"
+        );
+    }
     if !verify(
-        secret,
+        &secret,
         headers
             .get("x-hub-signature-256")
             .and_then(|v| v.to_str().ok())
@@ -277,20 +289,14 @@ async fn webhook(
                 continue;
             }
             for status in v["statuses"].as_array().into_iter().flatten() {
-                let Some(id) = status["id"].as_str() else {
-                    continue;
-                };
-                let n = match status["status"].as_str() {
-                    Some("sent") => 0,
-                    Some("delivered") => 1,
-                    Some("read") => 2,
-                    Some("failed") => 3,
-                    _ => continue,
-                };
-                sqlx::query("UPDATE messages SET status = $1, updated_at = now() WHERE inbox_id = $2 AND source_id = $3 AND (status < $1 OR $1 = 3)").bind(n).bind(inbox as i32).bind(id).execute(&st.db).await?;
+                process_status(&st, account, inbox, status).await?;
             }
-            for msg in v["messages"].as_array().into_iter().flatten() {
-                let (Some(msg_id), Some(from)) = (msg["id"].as_str(), msg["from"].as_str()) else {
+            // Coexistence: messages sent from the WhatsApp Business app.
+            let echo = change["field"] == "smb_message_echoes";
+            let key = if echo { "message_echoes" } else { "messages" };
+            for msg in v[key].as_array().into_iter().flatten() {
+                let ids = peer_ids(msg, v, echo);
+                let (Some(msg_id), Some(from)) = (msg["id"].as_str(), ids.first()) else {
                     continue;
                 };
                 let Some(mut dedup) = DedupGuard::acquire(inbox, msg_id) else {
@@ -326,6 +332,7 @@ async fn webhook(
                     &cfg,
                     v,
                     msg,
+                    echo,
                     existing_conversation_only,
                     &mut dedup,
                     &lock_arc,
@@ -336,6 +343,219 @@ async fn webhook(
     }
     Ok(StatusCode::OK.into_response())
 }
+async fn process_status(
+    st: &AppState,
+    account: i64,
+    inbox: i64,
+    status: &Value,
+) -> Result<(), ApiError> {
+    let Some(id) = status["id"].as_str() else {
+        return Ok(());
+    };
+    let n = match status["status"].as_str() {
+        Some("sent") => 0,
+        Some("delivered") => 1,
+        Some("read") => 2,
+        Some("failed") => 3,
+        _ => return Ok(()),
+    };
+    // Forward only, except to or from failed (Chatwoot `Messages::StatusUpdateService`).
+    let updated: Vec<(i64, i64)> = sqlx::query_as(
+        "UPDATE messages SET status = $1, updated_at = now(), content_attributes = CASE
+             WHEN $1 <> 3 THEN (content_attributes::jsonb - 'external_error')::json
+             WHEN $4::text IS NULL THEN content_attributes
+             ELSE (COALESCE(content_attributes::jsonb, '{}') || jsonb_build_object('external_error', $4::text))::json END
+         WHERE inbox_id = $2 AND account_id = $5 AND source_id = $3 AND (status < $1 OR $1 = 3 OR status = 3)
+         RETURNING conversation_id::bigint, id::bigint",
+    )
+    .bind(n)
+    .bind(inbox as i32)
+    .bind(id)
+    .bind(status_error(status))
+    .bind(account as i32)
+    .fetch_all(&st.db)
+    .await?;
+    for (conv, message) in updated {
+        crate::conversations::emit_message_updated(st, conv, message).await?;
+    }
+    Ok(())
+}
+
+/// "code: title" from the first error of a failed delivery status.
+fn status_error(status: &Value) -> Option<String> {
+    let error = status["errors"].as_array()?.first()?;
+    (status["status"] == "failed").then(|| {
+        format!(
+            "{}: {}",
+            error["code"],
+            error["title"].as_str().unwrap_or_default()
+        )
+    })
+}
+
+/// The customer's identifiers for a message, phone first then business-scoped user ids. Echoes are
+/// sent by the business, so the customer is the recipient.
+fn peer_ids(msg: &Value, value: &Value, echo: bool) -> Vec<String> {
+    let contact = &value["contacts"][0];
+    let keys = if echo {
+        [&msg["to"], &msg["to_parent_user_id"], &msg["to_user_id"]]
+    } else {
+        let or = |a: &'static str, b: &'static str| {
+            if msg[a].is_null() {
+                &contact[b]
+            } else {
+                &msg[a]
+            }
+        };
+        [
+            &msg["from"],
+            or("from_parent_user_id", "parent_user_id"),
+            or("from_user_id", "user_id"),
+        ]
+    };
+    keys.iter()
+        .filter_map(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Chatwoot `message_content`; `order` is not rendered upstream and would show as an empty bubble.
+fn message_content(msg: &Value) -> String {
+    if !msg["interactive"]["nfm_reply"].is_null() {
+        return "Submitted a flow response".into();
+    }
+    let kind = msg["type"].as_str().unwrap_or("");
+    if kind == "order" {
+        let items = msg["order"]["product_items"].as_array().map_or(0, Vec::len);
+        let note = msg["order"]["text"].as_str().unwrap_or_default();
+        return format!("Order: {items} item(s) {note}").trim().to_owned();
+    }
+    [
+        &msg["text"]["body"],
+        &msg["button"]["text"],
+        &msg["interactive"]["button_reply"]["title"],
+        &msg["interactive"]["list_reply"]["title"],
+        &msg[kind]["caption"],
+    ]
+    .iter()
+    .find_map(|v| v.as_str())
+    .unwrap_or_default()
+    .to_owned()
+}
+
+fn inbound_attributes(msg: &Value, echo: bool) -> Value {
+    let mut attrs = json!({"__pulsar_source_id": msg["id"]});
+    if let Some(reply) = msg["context"]["id"].as_str() {
+        attrs["in_reply_to_external_id"] = json!(reply);
+    }
+    if echo {
+        attrs["external_echo"] = json!(true);
+    } else if msg["referral"].is_object() {
+        attrs["referral"] = msg["referral"].clone();
+    }
+    let flow = &msg["interactive"]["nfm_reply"];
+    if flow.is_object() {
+        let mut response = flow.clone();
+        if let Some(parsed) = flow["response_json"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(Value::is_object)
+        {
+            response["response_json"] = parsed;
+        }
+        attrs["whatsapp_flow_response"] = response;
+    }
+    attrs
+}
+
+fn location_attachment(location: &Value) -> Value {
+    let title = location["name"].as_str().map(|name| {
+        format!(
+            "{name}, {}",
+            location["address"].as_str().unwrap_or_default()
+        )
+        .chars()
+        .take(255)
+        .collect::<String>()
+    });
+    json!({"file_type": 4, "lat": location["latitude"], "long": location["longitude"],
+        "title": title.unwrap_or_default(), "url": location["url"]})
+}
+
+/// One attachment per phone number of a shared contact card.
+fn contact_attachments(contact: &Value) -> Value {
+    let mut meta = json!({});
+    for (from, to) in [("first_name", "firstName"), ("last_name", "lastName")] {
+        if let Some(v) = contact["name"][from].as_str() {
+            meta[to] = json!(v);
+        }
+    }
+    let card = |phone: &str| json!({"file_type": 8, "title": phone, "meta": meta});
+    match contact["phones"].as_array().filter(|a| !a.is_empty()) {
+        Some(phones) => phones
+            .iter()
+            .map(|p| card(p["phone"].as_str().unwrap_or_default()))
+            .collect(),
+        None => json!([card("Phone number is not available")]),
+    }
+}
+
+/// The contact inbox of a customer, creating it (and the contact, matched by phone) when new.
+async fn resolve_contact(
+    st: &AppState,
+    account: i64,
+    inbox: i64,
+    ids: &[String],
+    profile_name: Option<&str>,
+) -> Result<(i64, i64), ApiError> {
+    let phone = ids[0]
+        .bytes()
+        .all(|c| c.is_ascii_digit())
+        .then(|| format!("+{}", ids[0]));
+    let found: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT id::bigint, contact_id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND source_id = ANY($2)
+         ORDER BY array_position($2, source_id::text) LIMIT 1",
+    )
+    .bind(inbox as i32)
+    .bind(ids)
+    .fetch_optional(&st.db)
+    .await?;
+    if let Some((ci, contact)) = found {
+        // Replace a placeholder phone-number name once WhatsApp tells us the profile name.
+        if let (Some(name), Some(phone)) = (profile_name, &phone) {
+            sqlx::query("UPDATE contacts SET name = $1, updated_at = now() WHERE id = $2 AND account_id = $3 AND name IN ($4, $5)")
+                .bind(name)
+                .bind(contact)
+                .bind(account as i32)
+                .bind(phone)
+                .bind(&ids[0])
+                .execute(&st.db)
+                .await?;
+        }
+        return Ok((ci, contact));
+    }
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id::bigint FROM contacts WHERE account_id = $1 AND phone_number = $2 ORDER BY id LIMIT 1",
+    )
+    .bind(account as i32)
+    .bind(&phone)
+    .fetch_optional(&st.db)
+    .await?;
+    let contact = match existing {
+        Some(id) => id,
+        None => {
+            let name = profile_name.or(phone.as_deref()).unwrap_or(&ids[0]);
+            sqlx::query_scalar("INSERT INTO contacts (name, phone_number, account_id, created_at, updated_at, last_activity_at) VALUES ($1, $2, $3, now(), now(), now()) RETURNING id::bigint").bind(name).bind(&phone).bind(account as i32).fetch_one(&st.db).await?
+        }
+    };
+    let mut conn = st.db.acquire().await?;
+    let (ci, _) =
+        crate::contacts::build_contact_inbox(&mut conn, account, contact, inbox, Some(&ids[0]))
+            .await?;
+    Ok((ci, contact))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_message(
     st: &AppState,
@@ -345,13 +565,28 @@ async fn process_message(
     cfg: &Value,
     value: &Value,
     msg: &Value,
+    echo: bool,
     existing_conversation_only: bool,
     dedup: &mut DedupGuard,
     lock_arc: &Arc<tokio::sync::Mutex<()>>,
 ) -> Result<(), ApiError> {
-    let (Some(id), Some(from)) = (msg["id"].as_str(), msg["from"].as_str()) else {
+    let ids = peer_ids(msg, value, echo);
+    let Some(id) = msg["id"].as_str() else {
         return Ok(());
     };
+    let kind = msg["type"].as_str().unwrap_or("");
+    if ids.is_empty()
+        || ["ephemeral", "request_welcome", "system"].contains(&kind)
+        || (echo && kind == "reaction")
+    {
+        return Ok(());
+    }
+    if let Some(error) = msg["errors"].as_array().and_then(|a| a.first()) {
+        tracing::warn!(inbox, code = %error["code"], title = %error["title"], "WhatsApp message error");
+        if kind != "unsupported" {
+            return Ok(());
+        }
+    }
     if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM messages WHERE inbox_id = $1 AND source_id = $2)",
     )
@@ -362,22 +597,26 @@ async fn process_message(
     {
         return Ok(());
     }
-    let name = value["contacts"]
+    let profile_name = value["contacts"]
         .as_array()
-        .and_then(|a| a.iter().find(|c| c["wa_id"].as_str() == Some(from)))
+        .and_then(|a| {
+            a.iter()
+                .find(|c| c["wa_id"].as_str().is_none_or(|w| w == ids[0]))
+        })
         .and_then(|c| c["profile"]["name"].as_str())
-        .unwrap_or(from);
-    let row = sqlx::query("SELECT id::bigint AS id, contact_id::bigint AS contact_id FROM contact_inboxes WHERE inbox_id = $1 AND source_id = $2").bind(inbox as i32).bind(from).fetch_optional(&st.db).await?;
-    let (ci, contact) = if let Some(r) = row {
-        (
-            r.try_get::<i64, _>("id")?,
-            r.try_get::<i64, _>("contact_id")?,
+        .filter(|s| !s.is_empty());
+    let (ci, contact) = resolve_contact(st, account, inbox, &ids, profile_name).await?;
+    if !echo
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT blocked FROM contacts WHERE id = $1 AND account_id = $2",
         )
-    } else {
-        let c: i64 = sqlx::query_scalar("INSERT INTO contacts (name, phone_number, account_id, created_at, updated_at, last_activity_at) VALUES ($1, $2, $3, now(), now(), now()) RETURNING id::bigint").bind(name).bind(format!("+{}", from.trim_start_matches('+'))).bind(account as i32).fetch_one(&st.db).await?;
-        let ci: i64 = sqlx::query_scalar("INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, created_at, updated_at, pubsub_token) VALUES ($1, $2, $3, now(), now(), $4) RETURNING id::bigint").bind(c).bind(inbox as i32).bind(from).bind(uuid::Uuid::new_v4().to_string()).fetch_one(&st.db).await?;
-        (ci, c)
-    };
+        .bind(contact)
+        .bind(account as i32)
+        .fetch_one(&st.db)
+        .await?
+    {
+        return Ok(());
+    }
     let conv: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM conversations WHERE contact_inbox_id = $1 AND account_id = $2 AND ($3 OR status <> 1) ORDER BY id DESC LIMIT 1").bind(ci).bind(account as i32).bind(locked).fetch_optional(&st.db).await?;
     let mut _fallback_guard = None;
     let conv = match conv {
@@ -391,48 +630,73 @@ async fn process_message(
             let recheck: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM conversations WHERE contact_inbox_id = $1 AND account_id = $2 AND ($3 OR status <> 1) ORDER BY id DESC LIMIT 1").bind(ci).bind(account as i32).bind(locked).fetch_optional(&st.db).await?;
             match recheck {
                 Some(id) => id,
-                None => sqlx::query_scalar("INSERT INTO conversations (account_id, inbox_id, status, contact_id, contact_inbox_id, additional_attributes, custom_attributes, last_activity_at, created_at, updated_at) VALUES ($1, $2, 0, $3, $4, '{}', '{}', now(), now(), now()) RETURNING id::bigint").bind(account as i32).bind(inbox as i32).bind(contact).bind(ci).fetch_one(&st.db).await?,
+                None => {
+                    let id: i64 = sqlx::query_scalar("INSERT INTO conversations (account_id, inbox_id, status, contact_id, contact_inbox_id, additional_attributes, custom_attributes, last_activity_at, created_at, updated_at) VALUES ($1, $2, 0, $3, $4, '{}', '{}', now(), now(), now()) RETURNING id::bigint").bind(account as i32).bind(inbox as i32).bind(contact).bind(ci).fetch_one(&st.db).await?;
+                    // Automations, webhooks and notifications hang off this event.
+                    crate::conversations::emit_conv(st, id, "conversation.created").await?;
+                    id
+                }
             }
         }
     };
     let conv = reload(&st.db, conv).await?;
-    let kind = msg["type"].as_str().unwrap_or("");
     if kind == "reaction" {
         return store_reaction(st, &conv, contact, id, &msg["reaction"]).await;
     }
-    let content = match kind {
-        "text" => msg["text"]["body"].as_str().unwrap_or("").to_owned(),
-        "location" => format!(
-            "{} {}",
-            msg["location"]["latitude"], msg["location"]["longitude"]
-        ),
-        "contacts" => msg["contacts"].to_string(),
-        "interactive" => msg["interactive"]["button_reply"]["title"]
-            .as_str()
-            .or_else(|| msg["interactive"]["list_reply"]["title"].as_str())
-            .unwrap_or("")
-            .to_owned(),
-        _ => msg[kind]["caption"].as_str().unwrap_or("").to_owned(),
-    };
-    let mut attrs = json!({"__pulsar_source_id": id});
-    if let Some(reply) = msg["context"]["id"].as_str() {
-        attrs["in_reply_to_external_id"] = json!(reply);
+    let sender = (!echo).then_some(("Contact", contact));
+    let message_type = i32::from(echo);
+    let mut parts: Vec<(String, Value)> = Vec::new();
+    match kind {
+        "contacts" => {
+            for card in msg["contacts"].as_array().into_iter().flatten() {
+                let mut attrs = inbound_attributes(msg, echo);
+                attrs[ATTACHMENTS_KEY] = contact_attachments(card);
+                let name = card["name"]["formatted_name"].as_str().unwrap_or_default();
+                parts.push((name.to_owned(), attrs));
+            }
+        }
+        "unsupported" => {
+            let mut attrs = inbound_attributes(msg, echo);
+            attrs["is_unsupported"] = json!(true);
+            parts.push(("This message is unavailable.".into(), attrs));
+        }
+        _ => {
+            let mut attrs = inbound_attributes(msg, echo);
+            if kind == "location" {
+                attrs[ATTACHMENTS_KEY] = json!([location_attachment(&msg["location"])]);
+            }
+            parts.push((message_content(msg), attrs));
+        }
     }
-    let created = insert_message(
-        st,
-        &conv,
-        Some(("Contact", contact)),
-        &content,
-        0,
-        false,
-        0,
-        attrs,
-        None,
-    )
-    .await?;
-    if ["image", "video", "audio", "document", "sticker"].contains(&kind) {
-        if let Err(e) = media(st, account, cfg, msg, kind, &created).await {
+    for (content, attrs) in parts {
+        let created = insert_message(
+            st,
+            &conv,
+            sender,
+            &content,
+            message_type,
+            false,
+            0,
+            attrs,
+            None,
+        )
+        .await?;
+        let has_media = ["image", "video", "audio", "voice", "document", "sticker"].contains(&kind);
+        if has_media && let Err(e) = media(st, account, cfg, msg, kind, &created).await {
             tracing::warn!(error = %e, "whatsapp media download failed");
+        }
+        if let Some(mid) = created["id"].as_i64()
+            && (echo || has_media)
+        {
+            if echo {
+                // Already delivered by the Business app.
+                sqlx::query("UPDATE messages SET status = 1 WHERE id = $1 AND account_id = $2")
+                    .bind(mid)
+                    .bind(account as i32)
+                    .execute(&st.db)
+                    .await?;
+            }
+            crate::conversations::emit_message_updated(st, conv.id, mid).await?;
         }
     }
     Ok(())
@@ -548,9 +812,9 @@ async fn media(
             &bytes,
             match kind {
                 "image" | "sticker" => Some(0),
-                "audio" => Some(1),
+                "audio" | "voice" => Some(1),
                 "video" => Some(2),
-                _ => None,
+                _ => Some(3),
             },
         )
         .await
@@ -1066,7 +1330,7 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let Some(id) = ev.data["id"].as_i64() else {
         return Ok(());
     };
-    let Some(row) = sqlx::query("SELECT m.content, m.content_type, m.content_attributes, m.additional_attributes, ci.source_id, w.provider_config FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN contact_inboxes ci ON ci.id = c.contact_inbox_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Whatsapp' JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id AND w.provider = 'whatsapp_cloud' WHERE m.id = $1 AND m.account_id = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false)").bind(id).bind(ev.account_id).fetch_optional(&st.db).await? else { return Ok(()) };
+    let Some(row) = sqlx::query("SELECT m.content, m.content_type, m.content_attributes, m.additional_attributes, ci.source_id, w.provider_config, w.message_templates FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN contact_inboxes ci ON ci.id = c.contact_inbox_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Whatsapp' JOIN channel_whatsapp w ON w.id = i.channel_id AND w.account_id = i.account_id AND w.provider = 'whatsapp_cloud' WHERE m.id = $1 AND m.account_id = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false) AND m.source_id IS NULL").bind(id).bind(ev.account_id).fetch_optional(&st.db).await? else { return Ok(()) };
     let cfg: Value = row.try_get("provider_config")?;
     let phone = cfg["phone_number_id"].as_str().unwrap_or("");
     let token = cfg["api_key"].as_str().unwrap_or("");
@@ -1078,17 +1342,24 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         let content_type: i32 = row.try_get("content_type")?;
         let content_attrs: Option<Value> = row.try_get("content_attributes")?;
         let interactive_version = api_version();
-        let mut payload = json!({"messaging_product":"whatsapp", "recipient_type":"individual", "to":to});
+        let mut payload = json!({"messaging_product":"whatsapp", "recipient_type":"individual"});
+        // Business-scoped user ids ("ID.abc") go in `recipient`; Meta silently drops them in `to`.
+        payload[if to.contains('.') { "recipient" } else { "to" }] = json!(to);
         insert_messaging_account_id(&mut payload, &cfg);
         let version;
         if let Some(t) = template {
             let name = t["name"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| anyhow::anyhow!("Missing template name"))?;
-            let components = t["parameters"]
-                .as_array()
-                .filter(|a| !a.is_empty())
-                .cloned()
-                .unwrap_or_else(|| build_template_components_from_processed_params(&t["processed_params"]));
-            payload["type"] = json!("template"); payload["template"] = json!({"name":name,"language":{"policy":"deterministic","code":t["language"].as_str().or_else(|| t["lang_code"].as_str()).unwrap_or("en")},"components":components}); version = "v13.0";
+            let language = t["language"].as_str().or_else(|| t["lang_code"].as_str()).unwrap_or("en");
+            let components = match t["parameters"].as_array().filter(|a| !a.is_empty()) {
+                Some(ready) => ready.clone(),
+                None => {
+                    let templates: Option<Value> = row.try_get("message_templates")?;
+                    let template = templates.as_ref().and_then(|v| find_template(v, name, language));
+                    build_template_components_from_processed_params(&t["processed_params"], template)
+                        .map_err(anyhow::Error::msg)?
+                }
+            };
+            payload["type"] = json!("template"); payload["template"] = json!({"name":name,"language":{"policy":"deterministic","code":language},"components":components}); version = "v13.0";
         } else if let Some(reaction) = reaction_payload(content_attrs.as_ref(), content.as_deref()) {
             payload["type"] = json!("reaction"); payload["reaction"] = reaction; version = interactive_version.as_str();
         } else if let Some(a) = attachments.first() {
@@ -1892,6 +2163,53 @@ mod tests {
     }
 
     #[test]
+    fn inbound_payloads_follow_chatwoot() {
+        assert_eq!(
+            message_content(&json!({"type": "button", "button": {"text": "Yes"}})),
+            "Yes"
+        );
+        assert_eq!(
+            message_content(&json!({"type": "image", "image": {"caption": "c"}})),
+            "c"
+        );
+        assert_eq!(
+            status_error(
+                &json!({"status": "failed", "errors": [{"code": 131047, "title": "Re-engagement"}]})
+            )
+            .as_deref(),
+            Some("131047: Re-engagement")
+        );
+        assert_eq!(
+            peer_ids(
+                &json!({"from": "62811"}),
+                &json!({"contacts": [{"user_id": "ID.a1"}]}),
+                false
+            ),
+            ["62811", "ID.a1"]
+        );
+        assert_eq!(
+            peer_ids(&json!({"from": "1", "to": "62811"}), &json!({}), true),
+            ["62811"]
+        );
+        let cards = contact_attachments(
+            &json!({"name": {"first_name": "A"}, "phones": [{"phone": "+1"}, {"phone": "+2"}]}),
+        );
+        assert_eq!(
+            cards[1],
+            json!({"file_type": 8, "title": "+2", "meta": {"firstName": "A"}})
+        );
+        let flow = inbound_attributes(
+            &json!({"id": "w", "interactive": {"nfm_reply": {"response_json": "{\"a\":1}"}}}),
+            false,
+        );
+        assert_eq!(flow["whatsapp_flow_response"]["response_json"]["a"], 1);
+        assert_eq!(
+            location_attachment(&json!({"latitude": 1.5, "name": "N", "address": "A"}))["title"],
+            "N, A"
+        );
+    }
+
+    #[test]
     fn messaging_account_id_and_processed_params_helpers_work() {
         let mut payload = json!({ "messaging_product": "whatsapp" });
         insert_messaging_account_id(&mut payload, &json!({ "messaging_account_id": "waba-99" }));
@@ -1908,66 +2226,328 @@ mod tests {
             &json!({ "error": { "error_subcode": 190 } })
         )));
 
-        let comps = build_template_components_from_processed_params(&json!({
-            "header": { "media_url": "https://example.com/a.png", "media_type": "image" },
-            "body": { "1": "Priya", "2": "ORD-9" }
-        }));
+        let comps = build_template_components_from_processed_params(
+            &json!({
+                "header": { "media_url": "https://example.com/a.png", "media_type": "image" },
+                "body": { "1": "Priya", "2": "ORD-9" }
+            }),
+            None,
+        )
+        .unwrap();
         assert_eq!(comps.len(), 2);
         assert_eq!(comps[0]["type"], "header");
         assert_eq!(comps[1]["type"], "body");
     }
+
+    fn texts(component: &Value) -> Vec<&str> {
+        component["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn template_params_keep_numeric_order_and_accept_legacy_shapes() {
+        let body: serde_json::Map<String, Value> = (1..=10)
+            .map(|n| (n.to_string(), json!(format!("v{n}"))))
+            .collect();
+        let want: Vec<String> = (1..=10).map(|n| format!("v{n}")).collect();
+        for input in [
+            json!({ "body": body }),
+            Value::Object(body.clone()),
+            json!(want),
+        ] {
+            let c = build_template_components_from_processed_params(&input, None).unwrap();
+            assert_eq!(c.len(), 1);
+            assert_eq!(texts(&c[0]), want);
+        }
+    }
+
+    #[test]
+    fn template_named_params_document_header_and_buttons() {
+        let templates = json!([{"name": "n", "language": "en_US", "status": "APPROVED",
+            "parameter_format": "NAMED",
+            "components": [{"type": "HEADER", "format": "DOCUMENT"}]}]);
+        let template = find_template(&templates, "n", "en_us");
+        assert!(template.is_some());
+        let c = build_template_components_from_processed_params(
+            &json!({
+                "header": {"media_url": "https://e.com/a b.pdf", "media_type": "document", "media_name": "Invoice.pdf"},
+                "body": {"name": "<Ayu>"},
+                "buttons": [null, {"type": "url", "parameter": " x1 "}, {"type": "copy_code", "parameter": "SAVE"}]
+            }),
+            template,
+        )
+        .unwrap();
+        assert_eq!(
+            c[0]["parameters"][0]["document"],
+            json!({"link": "https://e.com/a%20b.pdf", "filename": "Invoice.pdf"})
+        );
+        assert_eq!(
+            c[1]["parameters"][0],
+            json!({"type": "text", "parameter_name": "name", "text": "Ayu"})
+        );
+        assert_eq!(
+            (
+                &c[2]["index"],
+                &c[2]["sub_type"],
+                &c[2]["parameters"][0]["text"]
+            ),
+            (&json!(1), &json!("url"), &json!("x1"))
+        );
+        assert_eq!(
+            c[3]["parameters"][0],
+            json!({"type": "coupon_code", "coupon_code": "SAVE"})
+        );
+        assert!(
+            build_template_components_from_processed_params(
+                &json!({"buttons": [{"type": "copy_code", "parameter": "0123456789abcdef"}]}),
+                None
+            )
+            .is_err()
+        );
+    }
 }
 
-pub(crate) fn build_template_components_from_processed_params(processed: &Value) -> Vec<Value> {
-    let mut components = Vec::new();
-    if let Some(header) = processed.get("header").and_then(Value::as_object) {
-        if let (Some(media_url), Some(media_type)) = (
-            header
-                .get("media_url")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty()),
-            header
-                .get("media_type")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty()),
-        ) {
-            let mt = media_type.to_lowercase();
-            components.push(json!({
-                "type": "header",
-                "parameters": [{
-                    "type": mt,
-                    mt: { "link": media_url }
-                }]
-            }));
-        } else {
-            let mut params = Vec::new();
-            for (_, v) in header {
-                if let Some(s) = v.as_str() {
-                    params.push(json!({ "type": "text", "text": s }));
-                }
-            }
-            if !params.is_empty() {
-                components.push(json!({ "type": "header", "parameters": params }));
-            }
-        }
+/// Approved synced template matching name and language (Chatwoot `TemplateProcessorService#find_template`).
+fn find_template<'a>(templates: &'a Value, name: &str, language: &str) -> Option<&'a Value> {
+    templates.as_array()?.iter().find(|t| {
+        t["name"].as_str() == Some(name)
+            && t["language"]
+                .as_str()
+                .is_some_and(|l| l.eq_ignore_ascii_case(language))
+            && t["status"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("approved"))
+    })
+}
+
+/// Ruby's `present?` for a JSON parameter value.
+fn present(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(_) => true,
     }
-    if let Some(body) = processed.get("body").and_then(Value::as_object) {
-        let params: Vec<Value> = body
+}
+
+fn plain(v: &Value) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+}
+
+fn sanitize_parameter(value: &str) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | '"' | '\''))
+        .take(1000)
+        .collect()
+}
+
+/// Chatwoot `TemplateParameterConverterService`: legacy arrays and flat hashes become body params.
+fn normalize_to_enhanced(processed: &Value) -> Result<Value, String> {
+    let body: serde_json::Map<String, Value> = match processed {
+        Value::Null => Default::default(),
+        Value::Array(a) => a
             .iter()
-            .filter_map(|(_, v)| {
-                v.as_str()
-                    .map(|s| json!({ "type": "text", "text": s }))
-                    .or_else(|| {
-                        v.as_i64()
-                            .map(|n| json!({ "type": "text", "text": n.to_string() }))
-                    })
-            })
-            .collect();
-        if !params.is_empty() {
-            components.push(json!({ "type": "body", "parameters": params }));
+            .enumerate()
+            .map(|(i, v)| ((i + 1).to_string(), json!(plain(v))))
+            .collect(),
+        Value::Object(o) => {
+            let component = ["body", "header", "footer", "buttons"]
+                .iter()
+                .any(|k| o.contains_key(*k));
+            let hash_or_null = |k: &str| processed[k].is_null() || processed[k].is_object();
+            let buttons = &processed["buttons"];
+            let valid_buttons = buttons.is_null()
+                || buttons.as_array().is_some_and(|a| {
+                    a.iter()
+                        .all(|b| b.is_null() || (b.is_object() && !b["type"].is_null()))
+                });
+            if component && hash_or_null("body") && hash_or_null("header") && valid_buttons {
+                return Ok(processed.clone());
+            }
+            o.iter()
+                .map(|(k, v)| (k.clone(), json!(plain(v))))
+                .collect()
         }
+        other => return Err(format!("Unknown legacy template parameter format: {other}")),
+    };
+    Ok(if body.is_empty() {
+        json!({})
+    } else {
+        json!({ "body": body })
+    })
+}
+
+/// Present `(key, value)` pairs; positional keys in numeric order ("2" before "10").
+fn ordered(map: &Value, named: bool) -> Vec<(&str, &Value)> {
+    let mut entries: Vec<(&str, &Value)> = map
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| (k.as_str(), v))
+        .filter(|(_, v)| present(v))
+        .collect();
+    if !named {
+        entries.sort_by_key(|(k, _)| k.parse::<i64>().unwrap_or(0));
     }
-    components
+    entries
+}
+
+fn build_parameter(value: &Value) -> Value {
+    let pick = |keys: &[&str]| {
+        Value::Object(
+            keys.iter()
+                .map(|k| ((*k).to_owned(), value[*k].clone()))
+                .collect(),
+        )
+    };
+    match value["type"].as_str() {
+        Some("currency") => {
+            json!({"type": "currency", "currency": pick(&["fallback_value", "code", "amount_1000"])})
+        }
+        Some("date_time") => {
+            json!({"type": "date_time", "date_time": pick(&["fallback_value", "day_of_week", "day_of_month", "month", "year"])})
+        }
+        _ => json!({"type": "text", "text": sanitize_parameter(&plain(value))}),
+    }
+}
+
+fn text_parameter(key: &str, value: &Value, named: bool) -> Value {
+    if named {
+        json!({"type": "text", "parameter_name": key, "text": sanitize_parameter(&plain(value))})
+    } else {
+        build_parameter(value)
+    }
+}
+
+fn media_parameter(header: &Value) -> Result<Option<Value>, String> {
+    let (Some(url), Some(kind)) = (
+        header["media_url"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty()),
+        header["media_type"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty()),
+    ) else {
+        return Ok(None);
+    };
+    let url = url::Url::parse(&sanitize_parameter(url))
+        .map_err(|e| format!("Invalid URL format: {e}"))?;
+    if !["http", "https"].contains(&url.scheme()) {
+        return Err(format!("Invalid URL scheme: {}", url.scheme()));
+    }
+    let url = url.to_string();
+    if url.len() > 2000 {
+        return Err("URL too long (max 2000 characters)".into());
+    }
+    let kind = kind.to_lowercase();
+    let mut media = json!({ "link": url });
+    match kind.as_str() {
+        "image" | "video" => {}
+        "document" => {
+            if let Some(name) = header["media_name"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+            {
+                media["filename"] = json!(name);
+            }
+        }
+        other => return Err(format!("Unsupported media type: {other}")),
+    }
+    let mut param = json!({ "type": kind });
+    param[kind.as_str()] = media;
+    Ok(Some(param))
+}
+
+fn button_parameter(button: &Value) -> Result<Value, String> {
+    let parameter = plain(match &button["parameter"] {
+        Value::Null => return text_or_coupon(button, String::new()),
+        v => v,
+    });
+    text_or_coupon(button, parameter.trim().to_owned())
+}
+
+fn text_or_coupon(button: &Value, parameter: String) -> Result<Value, String> {
+    if button["type"] != "copy_code" {
+        return Ok(json!({"type": "text", "text": parameter}));
+    }
+    if parameter.is_empty() {
+        return Err("Coupon code cannot be empty".into());
+    }
+    if parameter.chars().count() > 15 {
+        return Err("Coupon code cannot exceed 15 characters".into());
+    }
+    Ok(json!({"type": "coupon_code", "coupon_code": parameter}))
+}
+
+/// Port of Chatwoot `TemplateProcessorService` + `PopulateTemplateParametersService`. `template` is
+/// the synced template; without it parameters are positional and the header type follows the input.
+pub(crate) fn build_template_components_from_processed_params(
+    processed: &Value,
+    template: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+    let processed = normalize_to_enhanced(processed)?;
+    let named = template.is_some_and(|t| t["parameter_format"] == "NAMED");
+    let text_header = template
+        .and_then(|t| t["components"].as_array())
+        .and_then(|c| c.iter().find(|c| c["type"] == "HEADER"))
+        .map(|h| h["format"] == "TEXT")
+        .unwrap_or_else(|| processed["header"]["media_url"].is_null());
+    let mut components = Vec::new();
+    let mut push = |kind: &str, parameters: Vec<Value>| {
+        if !parameters.is_empty() {
+            components.push(json!({"type": kind, "parameters": parameters}));
+        }
+    };
+    let header = &processed["header"];
+    let header_params = if text_header {
+        ordered(header, named)
+            .into_iter()
+            .map(|(k, v)| text_parameter(k, v, named))
+            .collect()
+    } else {
+        media_parameter(header)?.into_iter().collect()
+    };
+    push("header", header_params);
+    push(
+        "body",
+        ordered(&processed["body"], named)
+            .into_iter()
+            .map(|(k, v)| text_parameter(k, v, named))
+            .collect(),
+    );
+    push(
+        "footer",
+        ordered(&processed["footer"], false)
+            .into_iter()
+            .map(|(_, v)| build_parameter(v))
+            .collect(),
+    );
+    // The index is the button's position in the template, so empty slots still count.
+    for (index, button) in processed["buttons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if button.is_null() || !(button["type"] == "url" || present(&button["parameter"])) {
+            continue;
+        }
+        components.push(json!({
+            "type": "button",
+            "sub_type": button["type"].as_str().unwrap_or("url"),
+            "index": index,
+            "parameters": [button_parameter(button)?],
+        }));
+    }
+    Ok(components)
 }
 
 #[cfg(test)]
