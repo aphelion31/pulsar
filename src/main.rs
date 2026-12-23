@@ -12,6 +12,7 @@ mod common;
 mod companies;
 mod contact_identity;
 mod contacts;
+mod conversation_extras;
 mod conversations;
 mod custom_domains;
 mod data_exports;
@@ -56,6 +57,7 @@ use tower_http::services::{ServeDir, ServeFile};
 fn account_routes() -> Router<AppState> {
     Router::new()
         .merge(conversations::routes())
+        .merge(conversation_extras::routes())
         .merge(contacts::routes())
         .merge(inboxes::routes())
         .merge(inbox_actions::routes())
