@@ -256,11 +256,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .await?;
 
         for rule in rules {
-            let conds = rule
-                .conditions
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or(&[]);
+            let Some(conds) = rule.conditions.as_array() else {
+                continue;
+            };
             if matches_conditions(
                 conds,
                 &conv,
@@ -329,11 +327,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .await?;
 
         for rule in rules {
-            let conds = rule
-                .conditions
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or(&[]);
+            let Some(conds) = rule.conditions.as_array() else {
+                continue;
+            };
             if matches_conditions(conds, &conv, contact.as_ref(), None, ev.changed.as_ref()) {
                 execute_rule(st, &rule, &mut conv, None).await?;
             }
@@ -784,6 +780,12 @@ fn matches_conditions(
     msg: Option<&MsgRow>,
     changed_attributes: Option<&Value>,
 ) -> bool {
+    if conditions
+        .iter()
+        .any(|c| crate::common::validate_condition_keys(c).is_err())
+    {
+        return false;
+    }
     if conditions.is_empty() {
         return true;
     }
@@ -1530,6 +1532,29 @@ mod tests {
             last_message_at: None,
             assignee_agent_bot_id: None,
         }
+    }
+
+    #[test]
+    fn malformed_automation_condition_keys_do_not_match() {
+        let conv = dummy_conv();
+        for condition in [
+            json!({"attribute_key":[], "filter_operator":"equal_to", "values":["open"]}),
+            json!({"attribute_key":"status", "filter_operator":[], "values":["open"]}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "custom_attribute_type": []}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "query_operator": []}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "query_operator": "invalid"}),
+        ] {
+            assert!(!matches_conditions(&[condition], &conv, None, None, None));
+        }
+        assert!(matches_conditions(
+            &[
+                json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "custom_attribute_type": null, "query_operator": ""})
+            ],
+            &conv,
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]

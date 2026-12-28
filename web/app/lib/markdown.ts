@@ -117,8 +117,16 @@ export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOption
   if (!markdown.trim()) return "";
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
   const out: string[] = [];
-  let inCode = false;
-  let codeLines: string[] = [];
+  let codeLanguage: string | null = null;
+  const codeLines: string[] = [];
+  const closeCode = () => {
+    const attr = codeLanguage ? ` class="language-${escapeHtml(codeLanguage)}"` : "";
+    out.push(
+      `<pre class="my-2 overflow-x-auto rounded-lg bg-n-alpha-2 p-3 font-mono text-xs"><code${attr}>${escapeHtml(codeLines.join("\n"))}</code></pre>`,
+    );
+    codeLines.length = 0;
+    codeLanguage = null;
+  };
   let listKind: "ul" | "ol" | null = null;
 
   const closeList = () => {
@@ -135,18 +143,11 @@ export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOption
     const line = lines[i];
     if (line.trimStart().startsWith("```")) {
       closeList();
-      if (inCode) {
-        out.push(
-          `<pre class="my-2 overflow-x-auto rounded-lg bg-n-alpha-2 p-3 font-mono text-xs"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`,
-        );
-        codeLines = [];
-        inCode = false;
-      } else {
-        inCode = true;
-      }
+      if (codeLanguage !== null) closeCode();
+      else codeLanguage = line.trimStart().slice(3).trim().split(/\s+/, 1)[0];
       continue;
     }
-    if (inCode) {
+    if (codeLanguage !== null) {
       codeLines.push(line);
       continue;
     }
@@ -229,11 +230,7 @@ export function renderSafeMarkdown(markdown: string, opts?: MarkdownRenderOption
   }
 
   closeList();
-  if (inCode) {
-    out.push(
-      `<pre class="my-2 overflow-x-auto rounded-lg bg-n-alpha-2 p-3 font-mono text-xs"><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`,
-    );
-  }
+  if (codeLanguage !== null) closeCode();
   return out.join("\n");
 }
 
