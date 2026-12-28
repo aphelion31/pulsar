@@ -97,7 +97,6 @@ Rust: `cargo fmt` style. TypeScript: two-space indent, double quotes, as the exi
   read that form. Parse `RawQuery` with `url::form_urlencoded` when a filter takes an array.
 - **Realtime is in-process.** Presence and pub/sub live in memory, so one instance only. Add Postgres
   LISTEN/NOTIFY or Redis fan-out before running two.
-- **`SECRET_KEY_BASE` must be set in production.** It signs file URLs and widget visitor tokens; the
-  fallback is a public dev value.
+- **`SECRET_KEY_BASE` is required at startup.** Use a persistent random value for signed URLs and widget tokens.
 - **The server needs a moment to boot.** Tests that start the binary and immediately call it get empty
   responses; wait for `pulsar listening on` in the log.

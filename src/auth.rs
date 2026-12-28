@@ -1157,6 +1157,18 @@ pub async fn profile_show(State(db): State<PgPool>, user: CurrentUser) -> ApiRes
 
 /// PUT /api/v1/profile  {profile: {name, display_name, email, message_signature, ui_settings, password, current_password}}
 /// Or multipart/form-data with `profile[...]` text fields and a `profile[avatar]` image file.
+async fn profile_email_authorized(
+    current: String,
+    requested: String,
+    password: String,
+    hash: String,
+) -> bool {
+    if current.eq_ignore_ascii_case(requested.trim()) {
+        return true;
+    }
+    !password.is_empty() && verify_password_async(password, hash).await
+}
+
 pub async fn profile_update(
     State(db): State<PgPool>,
     user: CurrentUser,
@@ -1205,6 +1217,26 @@ pub async fn profile_update(
         v
     };
     let p = &body["profile"];
+    if let Some(email) = p["email"].as_str() {
+        let (current, hash): (String, String) =
+            sqlx::query_as("SELECT email, encrypted_password FROM users WHERE id=$1")
+                .bind(user.id)
+                .fetch_one(&db)
+                .await?;
+        if !profile_email_authorized(
+            current,
+            email.to_owned(),
+            p["current_password"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            hash,
+        )
+        .await
+        {
+            return Err(ApiError::bad("Current password is incorrect"));
+        }
+    }
     if let Some(pw) = p["password"].as_str() {
         let current = p["current_password"]
             .as_str()
@@ -1961,6 +1993,22 @@ async fn google_omniauth_callback_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn profile_email_change_requires_current_password() {
+        let hash = hash_password("correct password").unwrap();
+        let check = |email: &str, password: &str| {
+            profile_email_authorized(
+                "old@example.com".into(),
+                email.into(),
+                password.into(),
+                hash.clone(),
+            )
+        };
+        assert!(check("old@example.com", "").await);
+        assert!(!check("new@example.com", "").await);
+        assert!(!check("new@example.com", "wrong").await);
+        assert!(check("new@example.com", "correct password").await);
+    }
     #[test]
     fn token_roundtrip() {
         let argon_h = hash_password("tok").unwrap();

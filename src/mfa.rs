@@ -47,6 +47,15 @@ fn interactive(user: &CurrentUser) -> ApiResult<()> {
     ))
 }
 
+async fn mfa_enforced(db: &PgPool, user_id: i64) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM account_users au JOIN accounts a ON a.id = au.account_id WHERE au.user_id = $1 AND a.settings->>'enforce_mfa' = 'true')",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -243,13 +252,14 @@ fn field(b: &Value, k: &str) -> Option<String> {
 pub async fn show(State(db): State<PgPool>, user: CurrentUser) -> ApiResult {
     interactive(&user)?;
     feature()?;
+    let enforced = mfa_enforced(&db, user.id).await?;
     let mut tx = db.begin().await?;
     let m = lock_mfa(&mut tx, user.id).await?;
     let codes = m.backup.as_deref().map(yaml_load).unwrap_or_default();
     Ok(Json(json!({
         "feature_available": true,
         "enabled": m.enabled,
-        "enforced": false,
+        "enforced": enforced,
         "backup_codes_generated": !codes.is_empty(),
         "remaining_backup_codes": codes.iter().filter(|c| c.as_str() != USED_CODE).count(),
     })))
@@ -331,6 +341,12 @@ pub async fn destroy(
 ) -> ApiResult {
     interactive(&user)?;
     feature()?;
+    if mfa_enforced(&db, user.id).await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "MFA is enforced by an account".into(),
+        ));
+    }
     let b = body_of(body);
     let mut tx = db.begin().await?;
     let m = lock_mfa(&mut tx, user.id).await?;

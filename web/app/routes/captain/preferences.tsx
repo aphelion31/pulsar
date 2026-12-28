@@ -13,6 +13,7 @@ type FeaturePref = {
 };
 
 type PreferencesPayload = {
+  catalog_unavailable?: boolean;
   models: Record<string, { id: string; name: string; provider: string }>;
   features: Record<string, FeaturePref>;
 };
@@ -79,6 +80,9 @@ export default function CaptainPreferencesRoute() {
         {savedMsg && <p className="mb-4 rounded-lg border border-line bg-surface px-4 py-2 text-sm text-ink">{savedMsg}</p>}
         {prefs && (
           <form onSubmit={save} className="space-y-4 rounded-xl border border-line bg-surface p-6">
+            {prefs.catalog_unavailable && (
+              <p role="alert" className="text-sm text-bad">Model list unavailable. Check the router URL and API key. Saved selections are shown below.</p>
+            )}
             {Object.entries(prefs.features).map(([key, feat]) => (
               <div key={key} className="flex flex-wrap items-center justify-between gap-4 border-b border-line pb-4 last:border-0 last:pb-0">
                 <label className="flex items-center gap-2.5 text-sm font-medium text-ink">
@@ -91,10 +95,14 @@ export default function CaptainPreferencesRoute() {
                   {feat.name}
                 </label>
                 <select
+                  aria-label={feat.name + " model"}
                   value={selectedModels[key] || feat.default}
                   onChange={(e) => setSelectedModels({ ...selectedModels, [key]: e.target.value })}
                   className="h-9 rounded-lg border border-line bg-bg px-3 text-sm text-ink"
                 >
+                  {!Object.hasOwn(prefs.models, feat.model) && (
+                    <option value={feat.model}>{feat.model} (not listed)</option>
+                  )}
                   {Object.values(prefs.models).map((m) => (
                     <option key={m.id} value={m.id}>{m.name}</option>
                   ))}

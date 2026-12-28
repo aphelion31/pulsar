@@ -256,7 +256,7 @@ pub(crate) async fn load(db: &PgPool, au: &AccountUser, display_id: i64) -> Resu
     }
     if au.custom_perms.is_some() && !au.is_admin() {
         let ok: bool = sqlx::query_scalar(&format!(
-            "SELECT {} FROM conversations c WHERE c.id = $1",
+            "SELECT {} FROM conversations c WHERE c.id = $1 AND $2::bigint IS NOT NULL",
             au.custom_scope_sql("$2")
         ))
         .bind(c.id)
@@ -2068,6 +2068,20 @@ async fn create(
             .await?;
     ok.ok_or_else(ApiError::not_found)?;
 
+    let team_id = num(&b["team_id"]);
+    if let Some(team_id) = team_id {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE account_id = $1 AND id = $2)",
+        )
+        .bind(account_id)
+        .bind(team_id)
+        .fetch_one(&st.db)
+        .await?;
+        if !exists {
+            return Err(ApiError::not_found());
+        }
+    }
+
     let ci: Option<i64> = sqlx::query_scalar("SELECT id FROM contact_inboxes WHERE contact_id = $1 AND inbox_id = $2 ORDER BY (source_id = $3) DESC NULLS LAST, id LIMIT 1")
         .bind(contact_id)
         .bind(inbox_id)
@@ -2120,7 +2134,7 @@ async fn create(
     .bind(assignee.map(|a| a as i32))
     .bind(contact_id)
     .bind(ci)
-    .bind(num(&b["team_id"]))
+    .bind(team_id)
     .bind(b.get("additional_attributes").filter(|v| v.is_object()).cloned().unwrap_or(json!({})))
     .bind(b.get("custom_attributes").filter(|v| v.is_object()).cloned().unwrap_or(json!({})))
     .fetch_one(&st.db)

@@ -43,6 +43,48 @@ impl Default for Hub {
 static PRESENCE: LazyLock<Mutex<HashMap<(i64, i64), Instant>>> = LazyLock::new(Default::default);
 const PRESENCE_TTL: Duration = Duration::from_secs(20);
 const CONTACT_PRESENCE_TTL: Duration = Duration::from_secs(90);
+const MAX_SUBSCRIPTIONS: usize = 32;
+const MAX_IDENTIFIER_BYTES: usize = 4096;
+const MAX_PRESENCE_ENTRIES: usize = 100_000;
+
+fn subscription_allowed(count: usize, ident: &str, duplicate: bool) -> bool {
+    !ident.is_empty()
+        && ident.len() <= MAX_IDENTIFIER_BYTES
+        && count < MAX_SUBSCRIPTIONS
+        && !duplicate
+}
+
+fn prune_presence(entries: &mut HashMap<(i64, i64), Instant>, now: Instant) {
+    entries.retain(|(_, id), seen| {
+        now.saturating_duration_since(*seen)
+            < if *id < 0 {
+                CONTACT_PRESENCE_TTL
+            } else {
+                PRESENCE_TTL
+            }
+    });
+}
+
+fn insert_presence(
+    entries: &mut HashMap<(i64, i64), Instant>,
+    key: (i64, i64),
+    now: Instant,
+    limit: usize,
+) {
+    prune_presence(entries, now);
+    if entries.contains_key(&key) || entries.len() < limit {
+        entries.insert(key, now);
+    }
+}
+
+fn record_presence(key: (i64, i64)) {
+    insert_presence(
+        &mut PRESENCE.lock().unwrap(),
+        key,
+        Instant::now(),
+        MAX_PRESENCE_ENTRIES,
+    );
+}
 
 /// account_id -> model -> cache key (epoch ms). Bumped by `Hub::invalidate_cache`.
 static CACHE_KEYS: LazyLock<Mutex<HashMap<i64, HashMap<String, i64>>>> =
@@ -79,7 +121,9 @@ impl PresenceSnapshot {
     }
 }
 pub fn presence_snapshot() -> PresenceSnapshot {
-    PresenceSnapshot(PRESENCE.lock().unwrap().clone())
+    let mut entries = PRESENCE.lock().unwrap();
+    prune_presence(&mut entries, Instant::now());
+    PresenceSnapshot(entries.clone())
 }
 
 impl Hub {
@@ -356,13 +400,22 @@ impl Hub {
         self.to_account(account_id, "presence.update", data);
     }
 
-    fn subscribe(&self, stream: String, cid: u64, tx: Tx, ident: String) {
-        self.streams
-            .lock()
-            .unwrap()
-            .entry(stream)
-            .or_default()
-            .push((cid, tx, ident));
+    fn subscribe(&self, stream: String, cid: u64, tx: Tx, ident: String) -> bool {
+        let mut streams = self.streams.lock().unwrap();
+        let subscribers = streams.entry(stream).or_default();
+        if subscribers.iter().any(|(c, _, i)| *c == cid && *i == ident) {
+            return false;
+        }
+        subscribers.push((cid, tx, ident));
+        true
+    }
+
+    fn unsubscribe(&self, cid: u64, ident: &str) {
+        let mut streams = self.streams.lock().unwrap();
+        streams
+            .values_mut()
+            .for_each(|v| v.retain(|(c, _, i)| *c != cid || i != ident));
+        streams.retain(|_, v| !v.is_empty());
     }
 
     fn drop_conn(&self, cid: u64) {
@@ -407,7 +460,7 @@ pub fn spawn_pg_fanout(hub: Hub, db: PgPool) {
                         if let (Some(a), Some(eid)) =
                             (v["account_id"].as_i64(), v["entity_id"].as_i64())
                         {
-                            PRESENCE.lock().unwrap().insert((a, eid), Instant::now());
+                            record_presence((a, eid));
                         }
                     }
                     Some("cache") => {
@@ -484,8 +537,18 @@ async fn conn(st: AppState, socket: WebSocket) {
             continue;
         };
         let ident = v["identifier"].as_str().unwrap_or_default().to_string();
+        if ident.len() > MAX_IDENTIFIER_BYTES {
+            continue;
+        }
         let params: Value = serde_json::from_str(&ident).unwrap_or_default();
         match v["command"].as_str() {
+            Some("subscribe")
+                if !subscription_allowed(subs.len(), &ident, subs.contains_key(&ident)) =>
+            {
+                let _ = tx.send(
+                    json!({ "identifier": ident, "type": "reject_subscription" }).to_string(),
+                );
+            }
             Some("subscribe") => match resolve(&st.db, &params).await {
                 Some(who) => {
                     let token = params["pubsub_token"]
@@ -523,6 +586,7 @@ async fn conn(st: AppState, socket: WebSocket) {
             }
             Some("unsubscribe") => {
                 subs.remove(&ident);
+                st.hub.unsubscribe(cid, &ident);
             }
             _ => {}
         }
@@ -539,25 +603,22 @@ async fn resolve(db: &PgPool, p: &Value) -> Option<Who> {
             .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
     };
     if let Some(uid) = as_i64(&p["user_id"]) {
-        let ok: Option<i64> =
-            sqlx::query_scalar("SELECT id::bigint FROM users WHERE pubsub_token=$1 AND id=$2")
-                .bind(token)
-                .bind(uid)
-                .fetch_optional(db)
-                .await
-                .ok()??;
-        ok?;
-        let account = match as_i64(&p["account_id"]) {
-            Some(a) => sqlx::query_scalar::<_, i64>(
-                "SELECT account_id FROM account_users WHERE user_id=$1 AND account_id=$2",
-            )
-            .bind(uid)
-            .bind(a)
-            .fetch_optional(db)
-            .await
-            .ok()?,
-            None => None,
-        };
+        let account = as_i64(&p["account_id"]);
+        // A user's personal stream spans accounts, including subscriptions without account_id.
+        sqlx::query_scalar::<_, i64>(
+            "SELECT u.id::bigint FROM users u WHERE u.pubsub_token=$1 AND u.id=$2
+             AND ($3::bigint IS NULL OR EXISTS (
+                 SELECT 1 FROM account_users WHERE user_id=u.id AND account_id=$3))
+             AND (u.otp_required_for_login IS TRUE OR NOT EXISTS (
+                 SELECT 1 FROM account_users au JOIN accounts a ON a.id=au.account_id
+                 WHERE au.user_id=u.id AND a.settings->>'enforce_mfa'='true'))",
+        )
+        .bind(token)
+        .bind(uid)
+        .bind(account)
+        .fetch_optional(db)
+        .await
+        .ok()??;
         Some(Who::User { id: uid, account })
     } else {
         let (cid, account): (i64, i64) = sqlx::query_as(
@@ -580,7 +641,7 @@ async fn heartbeat(st: &AppState, who: &Who, params: &Value) {
         Who::Contact { id, account } => ((*account, -*id), *account),
         _ => return,
     };
-    PRESENCE.lock().unwrap().insert(key, Instant::now());
+    record_presence(key);
     st.hub.notify_peers(json!({
         "node": st.hub.node_id,
         "kind": "presence",
@@ -788,6 +849,81 @@ mod tests {
             None,
             false
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PORTAL_TEST_DATABASE_URL"]
+    async fn realtime_respects_account_mfa() -> anyhow::Result<()> {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&std::env::var("PORTAL_TEST_DATABASE_URL")?)
+            .await?;
+        sqlx::raw_sql(
+            r#"
+            CREATE TEMP TABLE users(id bigint, pubsub_token text, otp_required_for_login bool);
+            CREATE TEMP TABLE accounts(id bigint, settings jsonb);
+            CREATE TEMP TABLE account_users(user_id bigint, account_id bigint);
+            INSERT INTO users VALUES (1, 'fixture', false);
+            INSERT INTO accounts VALUES (2, '{"enforce_mfa":true}');
+            INSERT INTO account_users VALUES (1,2);
+        "#,
+        )
+        .execute(&db)
+        .await?;
+        let mut p = json!({"pubsub_token":"fixture", "user_id":1, "account_id":2});
+        assert!(resolve(&db, &p).await.is_none());
+        p["account_id"] = Value::Null;
+        assert!(resolve(&db, &p).await.is_none());
+        sqlx::query("UPDATE pg_temp.users SET otp_required_for_login = true")
+            .execute(&db)
+            .await?;
+        p["account_id"] = json!(2);
+        assert!(resolve(&db, &p).await.is_some());
+        p["account_id"] = json!(3);
+        assert!(resolve(&db, &p).await.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn subscription_limits_and_unsubscribe_remove_streams() {
+        let hub = Hub::default();
+        let (tx, _) = unbounded_channel();
+        assert!(hub.subscribe("token".into(), 1, tx.clone(), "one".into()));
+        assert!(!hub.subscribe("token".into(), 1, tx.clone(), "one".into()));
+        hub.unsubscribe(1, "one");
+        assert!(hub.streams.lock().unwrap().is_empty());
+        assert!(hub.subscribe("token".into(), 1, tx, "one".into()));
+        assert!(!subscription_allowed(MAX_SUBSCRIPTIONS, "next", false));
+        assert!(!subscription_allowed(
+            0,
+            &"a".repeat(MAX_IDENTIFIER_BYTES + 1),
+            false
+        ));
+        assert!(!subscription_allowed(0, "duplicate", true));
+        assert!(subscription_allowed(0, "valid", false));
+    }
+
+    #[test]
+    fn presence_prunes_expired_entries() {
+        let now = Instant::now();
+        let mut entries = HashMap::from([
+            ((1, 1), now - PRESENCE_TTL - Duration::from_secs(1)),
+            ((1, -2), now - CONTACT_PRESENCE_TTL - Duration::from_secs(1)),
+            ((1, 3), now),
+        ]);
+        prune_presence(&mut entries, now);
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&(1, 3)));
+    }
+
+    #[test]
+    fn presence_cap_allows_existing_heartbeat_but_not_new_entries() {
+        let now = Instant::now();
+        let mut entries = HashMap::from([((1, 1), now - Duration::from_secs(1))]);
+        insert_presence(&mut entries, (1, 2), now, 1);
+        assert!(!entries.contains_key(&(1, 2)));
+        insert_presence(&mut entries, (1, 1), now, 1);
+        assert_eq!(entries[&(1, 1)], now);
     }
 
     #[test]

@@ -11,8 +11,11 @@ use anyhow::{Context, anyhow};
 use axum::{
     Json, Router,
     body::Bytes,
+    extract::Request,
     extract::{Multipart, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use base64::Engine as _;
@@ -945,6 +948,32 @@ pub(crate) fn webhook_routes() -> Router<AppState> {
             "/rails/action_mailbox/amazon/inbound_emails",
             post(amazon_inbound),
         )
+        .layer(middleware::from_fn(inbound_auth))
+}
+
+// Action Mailbox relay credentials. Providers without Basic auth need a trusted authenticated gateway.
+fn inbound_authorized(headers: &axum::http::HeaderMap, password: Option<&str>) -> bool {
+    let Some(password) = password.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some(credentials) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok())
+    else {
+        return false;
+    };
+    let expected = format!("actionmailbox:{password}");
+    crate::mfa::ct_eq(&credentials, expected.as_bytes())
+}
+
+async fn inbound_auth(request: Request, next: Next) -> Response {
+    let password = std::env::var("RAILS_INBOUND_EMAIL_PASSWORD").ok();
+    if !inbound_authorized(request.headers(), password.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
 }
 
 async fn find_email_channel(db: &PgPool, candidates: &[String]) -> Option<(i64, i64)> {
@@ -1183,10 +1212,8 @@ async fn relay_inbound(State(st): State<AppState>, body: Bytes) -> StatusCode {
 }
 
 async fn amazon_inbound(State(st): State<AppState>, Json(env): Json<Value>) -> StatusCode {
-    if env["Type"].as_str() == Some("SubscriptionConfirmation")
-        && let Some(sub_url) = env["SubscribeURL"].as_str()
-    {
-        let _ = crate::listeners::webhooks::safe_fetch_bytes(sub_url, 64 * 1024).await;
+    // Never follow a URL supplied in an inbound message. Confirm subscriptions out of band.
+    if env["Type"].as_str() == Some("SubscriptionConfirmation") {
         return StatusCode::NO_CONTENT;
     }
     let msg: Value = match &env["Message"] {
@@ -1215,4 +1242,23 @@ async fn amazon_inbound(State(st): State<AppState>, Json(env): Json<Value>) -> S
         return route_raw_email(&st, content.as_bytes(), &hints).await;
     }
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod webhook_auth_tests {
+    use super::*;
+    #[test]
+    fn inbound_basic_auth_fails_closed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Basic YWN0aW9ubWFpbGJveDpzZWNyZXQ=".parse().unwrap(),
+        );
+        assert!(inbound_authorized(&headers, Some("secret")));
+        assert!(!inbound_authorized(&headers, Some("wrong")));
+        assert!(!inbound_authorized(&headers, None));
+        assert!(!inbound_authorized(&headers, Some("")));
+        headers.clear();
+        assert!(!inbound_authorized(&headers, Some("secret")));
+    }
 }

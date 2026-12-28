@@ -47,7 +47,7 @@ Runs `nginx` (with `/cable` WebSocket upgrades) + `pulsar` (`axum`) + `pgvector/
 
 ```bash
 cp .env.example .env
-# Set SECRET_KEY_BASE and POSTGRES_PASSWORD in .env for production
+# Set a unique SECRET_KEY_BASE and POSTGRES_PASSWORD in .env before starting
 docker compose up -d --build
 
 # Optional: seed an admin account (or complete onboarding at http://localhost:8080/app/installation/onboarding)
@@ -69,8 +69,9 @@ for f in migrations/*.sql; do psql -d pulsar -v ON_ERROR_STOP=1 -f "$f"; done
 # 3. Seed first admin user, account, and API inbox
 cargo run --release -- seed admin@example.com 'change-me-now' Acme
 
-# 4. Serve
-SECRET_KEY_BASE=$(openssl rand -hex 64) cargo run --release   # http://localhost:3000/app/login
+# 4. Serve with a persistent secret (generate once with openssl rand -hex 64)
+export SECRET_KEY_BASE="${SECRET_KEY_BASE:?Load the persistent secret first}"
+cargo run --release   # http://localhost:3000/app/login
 ```
 
 | Env | Default | Purpose |
@@ -79,7 +80,7 @@ SECRET_KEY_BASE=$(openssl rand -hex 64) cargo run --release   # http://localhost
 | `BIND` | `0.0.0.0:3000` | Listen address |
 | `WEB_DIR` | `web/build/client` | Built React frontend |
 | `STORAGE_DIR` | `./storage` | Uploaded files (ActiveStorage disk layout) |
-| `SECRET_KEY_BASE` | dev value | Signs file URLs and widget tokens — **set and keep stable in production** |
+| `SECRET_KEY_BASE` | required | Signs file URLs and widget tokens. Generate once and keep stable across restarts. |
 | `FRONTEND_URL` | `http://localhost:3000` | Public base URL |
 
 Put a TLS reverse proxy (Caddy, Traefik, nginx) in front and forward websocket upgrades on `/cable`. Embed live chat with `<script src="https://your-pulsar/sdk.js" data-website-token="..."></script>`. Full guide: [`docs/architectures/04.DEPLOY.md`](docs/architectures/04.DEPLOY.md).
@@ -149,9 +150,15 @@ Measured directly on the checked-out upstream Chatwoot tree vs Pulsar (`src/`, `
 
 <div align="center">
 
+[Configure Captain with Polaris](docs/architectures/04.DEPLOY.md#captain-with-polaris) to select chat models per feature.
+
 ## Screenshots
 
 <table>
+  <tr>
+    <td align="center"><a href="docs/screenshots/preferences.png"><img src="docs/screenshots/preferences.png" alt="Captain per-feature model selection" width="440" /></a><br>Captain Preferences (example router)</td>
+    <td align="center"><a href="docs/screenshots/profile.png"><img src="docs/screenshots/profile.png" alt="Current password required for an email change" width="440" /></a><br>Profile email change</td>
+  </tr>
   <tr>
     <td align="center"><a href="docs/screenshots/conversations-light.png"><img src="docs/screenshots/conversations-light.png" alt="Pulsar Conversations Light" width="440" /></a><br>Conversations Inbox (Light · Cobalt &amp; Parchment)</td>
     <td align="center"><a href="docs/screenshots/conversations-dark.png"><img src="docs/screenshots/conversations-dark.png" alt="Pulsar Conversations Dark" width="440" /></a><br>Conversations Inbox (Dark · Obsidian)</td>

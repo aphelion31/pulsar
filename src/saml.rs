@@ -273,6 +273,27 @@ fn parse_saml_metadata(xml: &str) -> (Option<String>, Option<String>, Option<Str
     (idp_entity_id, sso_url, cert_raw)
 }
 
+fn metadata_url_valid(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host().is_some_and(|host| match host {
+            url::Host::Ipv4(ip) => crate::listeners::webhooks::public_ip(ip.into()),
+            url::Host::Ipv6(ip) => crate::listeners::webhooks::public_ip(ip.into()),
+            url::Host::Domain(_) => true,
+        })
+}
+
+fn metadata_addresses_valid(addresses: &[std::net::SocketAddr]) -> bool {
+    !addresses.is_empty()
+        && addresses
+            .iter()
+            .all(|a| crate::listeners::webhooks::public_ip(a.ip()))
+}
+
 async fn refresh(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -294,28 +315,22 @@ async fn refresh(
                 "metadata_url is not configured".into(),
             )
         })?;
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    if !metadata_url_valid(url) {
         return Err(ApiError::bad("Invalid metadata_url"));
     }
 
-    let xml = reqwest::Client::new()
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| {
-            ApiError(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Failed to fetch SAML metadata".into(),
-            )
-        })?
-        .text()
-        .await
-        .map_err(|_| {
-            ApiError(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Failed to read SAML metadata".into(),
-            )
-        })?;
+    let bytes = fetch_metadata(url).await.map_err(|_| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Failed to fetch SAML metadata".into(),
+        )
+    })?;
+    let xml = String::from_utf8(bytes).map_err(|_| {
+        ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Failed to read SAML metadata".into(),
+        )
+    })?;
 
     let (idp_entity_id, sso_url, certificate) = parse_saml_metadata(&xml);
     let row: SamlRow = sqlx::query_as(
@@ -337,6 +352,42 @@ async fn refresh(
     .await?;
 
     Ok(Json(row.json(&st.frontend_url)))
+}
+
+async fn fetch_metadata(raw: &str) -> anyhow::Result<Vec<u8>> {
+    let url = url::Url::parse(raw)?;
+    anyhow::ensure!(metadata_url_valid(raw), "invalid metadata URL");
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("missing host"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::anyhow!("missing port"))?;
+    let addresses: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, port)).await?.collect();
+    anyhow::ensure!(
+        metadata_addresses_valid(&addresses),
+        "non-public metadata address"
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let mut response = client.get(url.clone()).send().await?.error_for_status()?;
+    anyhow::ensure!(response.status().is_success(), "unexpected metadata status");
+    const MAX: usize = 1024 * 1024;
+    anyhow::ensure!(
+        response.content_length().is_none_or(|n| n <= MAX as u64),
+        "metadata too large"
+    );
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() <= MAX - bytes.len(), "metadata too large");
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// POST /api/v1/auth/saml_login
@@ -393,6 +444,27 @@ pub async fn saml_login(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_url_requires_safe_scheme_and_no_credentials() {
+        assert!(metadata_url_valid("https://idp.example.com/metadata"));
+        for url in [
+            "file:///etc/passwd",
+            "http://user:pass@example.com/",
+            "https://127.0.0.1/",
+        ] {
+            assert!(!metadata_url_valid(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn metadata_dns_requires_all_addresses_public() {
+        let public = "1.1.1.1:443".parse().unwrap();
+        let private = "127.0.0.1:443".parse().unwrap();
+        assert!(metadata_addresses_valid(&[public]));
+        assert!(!metadata_addresses_valid(&[]));
+        assert!(!metadata_addresses_valid(&[public, private]));
+    }
 
     #[test]
     fn parses_idp_metadata_xml() {
