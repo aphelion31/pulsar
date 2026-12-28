@@ -101,7 +101,9 @@ const WIDGET_SQL: &str = "SELECT w.website_token, w.widget_color, w.welcome_titl
   w.pre_chat_form_enabled, w.pre_chat_form_options, w.hmac_mandatory, w.feature_flags,
   i.id::bigint AS inbox_id, i.name AS inbox_name, i.account_id::bigint AS account_id, i.working_hours_enabled,
   i.out_of_office_message, i.timezone, i.csat_survey_enabled, i.allow_messages_after_resolved,
-  COALESCE(a.locale, 0) AS locale, COALESCE(a.status, 0) AS account_status
+  COALESCE(a.locale, 0) AS locale, COALESCE(a.status, 0) AS account_status,
+  COALESCE(a.feature_flags, 0)::bigint AS account_flags,
+  COALESCE(a.feature_flags_ext_1, 0)::bigint AS account_flags_ext
   FROM channel_web_widgets w
   JOIN inboxes i ON i.channel_id = w.id AND i.channel_type = 'Channel::WebWidget'
   JOIN accounts a ON a.id = i.account_id
@@ -183,6 +185,9 @@ async fn label_remove_by_id(
 /// GET /api/v1/widget/campaigns: mirrors widget/campaigns_controller.rb + campaigns/index.json.jbuilder.
 async fn campaigns(State(st): State<AppState>, Query(q): Query<Q>) -> ApiResult {
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
+    if !w.account_feature("campaigns") {
+        return Ok(Json(json!([])));
+    }
     let rows: Vec<(i64, Value, Option<bool>, String, Option<i64>)> = sqlx::query_as(
         "SELECT display_id::bigint, COALESCE(trigger_rules,'{}'::jsonb), trigger_only_during_business_hours, message, sender_id::bigint
          FROM campaigns WHERE inbox_id = $1 AND account_id = $2 AND enabled ORDER BY id",
@@ -212,7 +217,7 @@ async fn events(
 ) -> ApiResult {
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
     let s = required(&st, &w, &headers).await?;
-    if b["name"] != "campaign.triggered" {
+    if b["name"] != "campaign.triggered" || !w.account_feature("campaigns") {
         return Ok(Json(json!({})));
     }
     let info = &b["event_info"];
@@ -323,6 +328,14 @@ struct Wd {
     allow_messages_after_resolved: Option<bool>,
     locale: i32,
     account_status: i32,
+    account_flags: i64,
+    account_flags_ext: i64,
+}
+
+impl Wd {
+    fn account_feature(&self, name: &str) -> bool {
+        crate::auth::enabled_features(self.account_flags, self.account_flags_ext).contains_key(name)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -908,12 +921,6 @@ async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
         .filter(|(_, b)| w.feature_flags as i64 & b != 0)
         .map(|(n, _)| *n)
         .collect();
-    let (acc_flags, acc_flags_ext): (i64, i64) = sqlx::query_as("SELECT COALESCE(feature_flags,0)::bigint, COALESCE(feature_flags_ext_1,0)::bigint FROM accounts WHERE id = $1")
-        .bind(w.account_id)
-        .fetch_one(db)
-        .await
-        .unwrap_or((0, 0));
-    let account_features = crate::auth::enabled_features(acc_flags, acc_flags_ext);
     let portal_row: Option<(String, Option<Value>)> = sqlx::query_as(
         "SELECT p.slug, p.config->'allowed_locales'
          FROM inboxes i
@@ -937,7 +944,7 @@ async fn channel_json(db: &PgPool, w: &Wd, token: &str) -> Value {
         "auth_token": token,
         "avatar_url": crate::storage::avatar_url(db, "Inbox", w.inbox_id).await,
         "csat_survey_enabled": w.csat_survey_enabled.unwrap_or(false),
-        "disable_branding": account_features.get("disable_branding").and_then(Value::as_bool).unwrap_or(false),
+        "disable_branding": w.account_feature("disable_branding"),
         "enabled_features": features,
         "enabled_languages": LANGUAGES.iter().map(|(name, code)| json!({ "name": name, "iso_639_1_code": code })).collect::<Vec<_>>(),
         "has_a_connected_agent_bot": "",

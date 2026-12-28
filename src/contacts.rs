@@ -725,6 +725,7 @@ pub(crate) struct FilterPayloadItem {
     pub(crate) attribute_key: String,
     pub(crate) filter_operator: String,
     pub(crate) values: Option<Vec<Value>>,
+    pub(crate) custom_attribute_type: Option<String>,
     #[serde(default)]
     pub(crate) query_operator: Option<String>,
 }
@@ -2486,6 +2487,26 @@ async fn contact_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_filter_rejects_malformed_condition_keys() {
+        let valid =
+            json!({"attribute_key":"name", "filter_operator":"equal_to", "values":["Alice"]});
+        for key in [
+            "attribute_key",
+            "filter_operator",
+            "custom_attribute_type",
+            "query_operator",
+        ] {
+            let mut condition = valid.clone();
+            condition[key] = json!([]);
+            assert!(
+                serde_json::from_value::<FilterPayloadItem>(condition).is_err(),
+                "{key}"
+            );
+        }
+        assert!(serde_json::from_value::<FilterPayloadItem>(valid).is_ok());
+    }
 
     #[test]
     fn merge_prefers_verified_attributes_and_drops_stale_marks() {

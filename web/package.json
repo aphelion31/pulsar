@@ -1,6 +1,6 @@
 {
   "name": "pulsar-web",
-  "version": "1.4.0",
+  "version": "1.18.0",
   "private": true,
   "type": "module",
   "scripts": {
