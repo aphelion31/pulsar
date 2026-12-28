@@ -485,6 +485,60 @@ fn feature_title(feature: &str) -> &'static str {
     }
 }
 
+fn chat_models(payload: &Value) -> Map<String, Value> {
+    let mut models = Map::new();
+    for model in payload["data"].as_array().into_iter().flatten() {
+        let kind = model["kind"].as_str().or_else(|| model["type"].as_str());
+        if !matches!(kind, None | Some("llm" | "chat" | "imageToText")) {
+            continue;
+        }
+        if let Some(id) = model["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            models.insert(id.into(), json!({"id":id, "name":id, "provider":"router"}));
+        }
+    }
+    models
+}
+
+#[test]
+fn router_models_preserve_ids_without_exposing_metadata() {
+    let models = chat_models(&json!({"data":[
+        {"id":"cx/test", "owned_by":"cx"}, {"id":"cx/test"}, {"id":"combo"},
+        {"id":"audio", "kind":"tts"}, {"id":" "}, {"id":"embed", "type":"embedding"}
+    ]}));
+    assert_eq!(models.len(), 2);
+    assert_eq!(
+        models["cx/test"],
+        json!({"id":"cx/test","name":"cx/test","provider":"router"})
+    );
+}
+
+async fn router_models(cfg: &LlmConfig) -> anyhow::Result<Map<String, Value>> {
+    let mut res = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()?
+        .get(format!("{}/models", cfg.base_url))
+        .bearer_auth(&cfg.api_key)
+        .send()
+        .await?;
+    anyhow::ensure!(res.status().is_success(), "model catalog unavailable");
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        anyhow::ensure!(
+            bytes.len() + chunk.len() <= 4 * 1024 * 1024,
+            "catalog too large"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let models = chat_models(&serde_json::from_slice(&bytes)?);
+    anyhow::ensure!(!models.is_empty(), "empty model catalog");
+    Ok(models)
+}
+
 async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiError> {
     let attrs: Value = sqlx::query_scalar(
         "SELECT COALESCE(custom_attributes, '{}'::jsonb) FROM accounts WHERE id = $1::bigint",
@@ -504,9 +558,15 @@ async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiE
         .cloned()
         .unwrap_or_default();
 
+    let router = std::env::var("CAPTAIN_LLM_API_URL").is_ok_and(|url| !url.trim().is_empty());
     let mut features_map = Map::new();
+    let configured = std::env::var("CAPTAIN_LLM_MODEL").ok();
     for key in FEATURE_KEYS {
-        let def = default_model_for(key);
+        let def = configured
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_model_for(key));
         let selected = captain_models
             .get(key)
             .and_then(Value::as_str)
@@ -524,12 +584,22 @@ async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiE
                 "enabled": enabled,
                 "model": selected,
                 "selected": selected,
-                "provider": "openai",
+                "provider": if router { "router" } else { "openai" },
                 "source": if captain_models.contains_key(key) { "account" } else { "default" },
             }),
         );
     }
 
+    if router {
+        let cfg = resolve_llm_config(db, None).await?;
+        let catalog = router_models(&cfg).await;
+        return Ok(json!({
+            "providers": {"router": {"name":"OpenAI-compatible router"}},
+            "catalog_unavailable": catalog.is_err(),
+            "models": catalog.unwrap_or_default(),
+            "features": features_map,
+        }));
+    }
     Ok(json!({
         "providers": {
             "openai": { "name": "OpenAI" },
@@ -4883,7 +4953,8 @@ async fn task_reply_suggestion(
         .or_else(|| i64_param(&body, "conversation_id"))
         .ok_or_else(|| ApiError::bad("conversation_display_id is required"))?;
 
-    require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
+    crate::conversations::load(&st.db, &au, display_id).await?;
     let agent_draft = account_feature_enabled(&st.db, account_id, "captain_agent_reply_draft")
         .await
         .unwrap_or(false);
@@ -4896,16 +4967,6 @@ async fn task_reply_suggestion(
         .unwrap_or(false);
 
     if is_async && agent_draft {
-        let conv_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conversations WHERE account_id = $1 AND display_id = $2)",
-        )
-        .bind(account_id)
-        .bind(display_id)
-        .fetch_one(&st.db)
-        .await?;
-        if !conv_exists {
-            return Err(ApiError::not_found());
-        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let db = st.db.clone();
         let hub = st.hub.clone();
