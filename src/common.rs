@@ -281,6 +281,24 @@ pub async fn account_feature_enabled(
     Ok(flags.is_some_and(|(ff, ext)| crate::auth::enabled_features(ff, ext).contains_key(feature)))
 }
 
+/// Chatwoot filter and automation conditions share the same key types.
+pub fn validate_condition_keys(c: &Value) -> Result<(), ApiError> {
+    if !c["attribute_key"].is_string()
+        || !c["filter_operator"].is_string()
+        || !(c["custom_attribute_type"].is_null() || c["custom_attribute_type"].is_string())
+    {
+        return Err(ApiError::bad("Invalid value"));
+    }
+    if !c["query_operator"].is_null()
+        && !c["query_operator"].as_str().is_some_and(|op| {
+            op.is_empty() || op.eq_ignore_ascii_case("and") || op.eq_ignore_ascii_case("or")
+        })
+    {
+        return Err(ApiError::bad("Invalid query operator"));
+    }
+    Ok(())
+}
+
 /// Rails-style `to_i` for optional timestamps (nil -> 0).
 pub fn ts(t: Option<chrono::NaiveDateTime>) -> i64 {
     t.map(|t| t.and_utc().timestamp()).unwrap_or(0)

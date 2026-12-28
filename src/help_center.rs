@@ -156,13 +156,45 @@ async fn portal(db: &PgPool, account: i64, slug: &str) -> Result<Value, ApiError
             .await?,
     )
 }
-async fn public_portal_row(db: &PgPool, slug: &str) -> Result<Value, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT to_jsonb(p) FROM portals p WHERE slug=$1 AND archived IS NOT TRUE",
+enum PublicPortalError {
+    Suspended,
+    Api(ApiError),
+}
+
+impl From<ApiError> for PublicPortalError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl From<sqlx::Error> for PublicPortalError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Api(error.into())
+    }
+}
+
+impl IntoResponse for PublicPortalError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Suspended => {
+                (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+            }
+            Self::Api(error) => error.into_response(),
+        }
+    }
+}
+
+async fn public_portal_row(db: &PgPool, slug: &str) -> Result<Value, PublicPortalError> {
+    let (portal, status): (Value, Option<i32>) = sqlx::query_as(
+        "SELECT to_jsonb(p), a.status FROM portals p JOIN accounts a ON a.id=p.account_id WHERE p.slug=$1 AND p.archived IS NOT TRUE",
     )
     .bind(slug)
     .fetch_one(db)
-    .await?)
+    .await?;
+    if status != Some(0) {
+        return Err(PublicPortalError::Suspended);
+    }
+    Ok(portal)
 }
 fn id(v: &Value) -> i64 {
     v["id"].as_i64().unwrap_or_default()
@@ -2178,7 +2210,7 @@ async fn public_redirect(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}")) {
         return Ok(*resp);
@@ -2196,7 +2228,8 @@ async fn public_portal_unlock(
     headers: HeaderMap,
     Path(slug): Path<String>,
     body: Bytes,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
+    let p = public_portal_row(&st.db, &slug).await?;
     let ip = headers
         .get("x-forwarded-for")
         .or_else(|| headers.get("x-real-ip"))
@@ -2212,7 +2245,8 @@ async fn public_portal_unlock(
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
             format!("Retry later in {retry}s"),
-        ));
+        )
+        .into());
     }
 
     let (password, return_to) = if let Ok(v) = serde_json::from_slice::<Value>(&body) {
@@ -2233,7 +2267,6 @@ async fn public_portal_unlock(
         (pw, ret)
     };
 
-    let p = public_portal_row(&st.db, &slug).await?;
     let target = safe_return_path(&slug, return_to.as_deref());
     if portal_visibility(&p) != "private_with_password" {
         return Ok(Redirect::to(&target).into_response());
@@ -2369,7 +2402,7 @@ async fn public_portal(
     headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     let locale = locale.strip_suffix(".json").unwrap_or(&locale);
     if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}")) {
@@ -2398,7 +2431,7 @@ async fn public_categories(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     if let Err(resp) =
         enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}/categories"))
@@ -2429,7 +2462,7 @@ async fn public_articles_impl(
     locale: &str,
     q: &Params,
     category: Option<&str>,
-) -> Result<Result<(Value, Option<String>, bool), Box<Response>>, ApiError> {
+) -> Result<Result<(Value, Option<String>, bool), Box<Response>>, PublicPortalError> {
     let p = public_portal_row(db, slug).await?;
     let suffix = match category {
         Some(cat) => format!("{locale}/categories/{cat}"),
@@ -2481,7 +2514,7 @@ async fn public_articles(
     headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let (body, canonical, protected) =
         match public_articles_impl(&st.db, &st.frontend_url, &headers, &slug, &locale, &q, None)
             .await?
@@ -2501,7 +2534,7 @@ async fn public_category_articles(
     headers: HeaderMap,
     Path((slug, locale, category)): Path<(String, String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let (body, canonical, protected) = match public_articles_impl(
         &st.db,
         &st.frontend_url,
@@ -2528,7 +2561,7 @@ async fn public_article(
     headers: HeaderMap,
     Path((slug, article)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     if let Err(resp) =
         enforce_portal_access(&p, &headers, &format!("/hc/{slug}/articles/{article}"))
@@ -2554,7 +2587,7 @@ async fn public_article(
         .fetch_optional(&st.db)
         .await?;
         let Some((aid, status)) = aid else {
-            return Err(ApiError::not_found());
+            return Err(ApiError::not_found().into());
         };
         if status == 1 && preview_aid != Some(aid) {
             sqlx::query("UPDATE articles SET views = COALESCE(views, 0) + 1 WHERE id = $1")
@@ -2641,7 +2674,7 @@ async fn public_sitemap(
     State(st): State<AppState>,
     headers: HeaderMap,
     Path(slug): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/sitemap.xml")) {
         return Ok(*resp);
@@ -2695,7 +2728,7 @@ async fn public_search(
     headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(mut q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}/search")) {
         return Ok(*resp);
@@ -2733,7 +2766,7 @@ async fn public_category_show(
     headers: HeaderMap,
     Path((slug, locale, category)): Path<(String, String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     let category = category.strip_suffix(".json").unwrap_or(&category);
     if let Err(resp) = enforce_portal_access(
@@ -3149,6 +3182,90 @@ async fn article_versions_restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run only against an explicitly supplied disposable PostgreSQL database.
+    #[tokio::test]
+    #[ignore = "requires PORTAL_TEST_DATABASE_URL for temporary tables"]
+    async fn suspended_portal_public_handlers_return_uncacheable_empty_404() {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL").expect("disposable test database URL");
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TABLE accounts (id integer, status integer)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TABLE portals (id integer, account_id integer, slug text, archived boolean, config jsonb)")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO accounts VALUES (1, 1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portals VALUES (1, 1, 'docs', false, '{}')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let st = AppState {
+            db: db.clone(),
+            hub: crate::cable::Hub::default(),
+            public_dir: std::path::PathBuf::new(),
+            frontend_url: "http://localhost".into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/hc/docs", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, public_routes().with_state(st))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for path in [
+            "",
+            "/unlock",
+            "/en",
+            "/en/search",
+            "/en/categories",
+            "/en/categories.json",
+            "/en/articles",
+            "/en/articles.json",
+            "/en/categories/category/articles",
+            "/en/categories/category",
+            "/sitemap.xml",
+            "/articles/article",
+            "/articles/article.md",
+            "/articles/article.png",
+        ] {
+            let url = format!("{base}{path}");
+            let req = if path == "/unlock" {
+                client.post(url)
+            } else {
+                client.get(url)
+            };
+            let response = req.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
+            assert!(response.bytes().await.unwrap().is_empty(), "{path}");
+        }
+        sqlx::query("UPDATE pg_temp.accounts SET status = 0 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get(base).send().await.unwrap().status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        server.abort();
+    }
 
     #[test]
     fn article_version_recording_rules() {

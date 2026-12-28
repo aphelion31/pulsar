@@ -2,6 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { htmlToMarkdown, renderSafeMarkdown, substituteEmbedTemplate } from "./markdown";
 
 describe("markdown", () => {
+  test("uses only the escaped first fence token, including on an unclosed block", () => {
+    for (const end of ["", "\n```"]) {
+      const html = renderSafeMarkdown('```c"<T> title\n<b>&' + end);
+      expect(html).toContain('<code class="language-c&quot;&lt;T&gt;">&lt;b&gt;&amp;</code>');
+    }
+    expect(renderSafeMarkdown("```\nplain\n```")).toContain("<code>plain</code>");
+  });
+
   test("renders headings, bold, italic, strikethrough, code, lists, and safe links", () => {
     const html = renderSafeMarkdown(
       "# Heading\n\n**Bold** _ital_ ~~old~~ `code`\n\n- item 1\n- [Docs](https://example.com)\n\n1. first\n2. second",

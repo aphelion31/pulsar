@@ -304,6 +304,15 @@ async fn rules_show(
     require_account(&st.db, &u, a).await?.require_admin()?;
     Ok(Json(json!({"payload":rule(&st.db,a,id).await?})))
 }
+fn validate_rule_conditions(conditions: &Value) -> Result<(), ApiError> {
+    let items = conditions
+        .as_array()
+        .ok_or_else(|| ApiError::bad("conditions must be an array"))?;
+    items
+        .iter()
+        .try_for_each(crate::common::validate_condition_keys)
+}
+
 async fn rules_create(
     State(st): State<AppState>,
     Path(a): Path<i64>,
@@ -316,9 +325,11 @@ async fn rules_create(
             "Delayed automations are not enabled for this account.",
         ));
     }
+    let conditions = array(&v, "conditions")?;
+    validate_rule_conditions(&conditions)?;
     let acts = array(&v, "actions")?;
     validate_automation_actions(&st.db, a, &acts).await?;
-    let id:i64=sqlx::query_scalar("INSERT INTO automation_rules(account_id,name,description,event_name,conditions,actions,active,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()) RETURNING id").bind(a).bind(string(&v,"name")?).bind(v["description"].as_str()).bind(string(&v,"event_name")?).bind(array(&v,"conditions")?).bind(acts).bind(v["active"].as_bool().unwrap_or(true)).fetch_one(&st.db).await?;
+    let id:i64=sqlx::query_scalar("INSERT INTO automation_rules(account_id,name,description,event_name,conditions,actions,active,created_at,updated_at) VALUES($1,$2,$3,$4,$5,$6,$7,now(),now()) RETURNING id").bind(a).bind(string(&v,"name")?).bind(v["description"].as_str()).bind(string(&v,"event_name")?).bind(conditions).bind(acts).bind(v["active"].as_bool().unwrap_or(true)).fetch_one(&st.db).await?;
     Ok(Json(rule(&st.db, a, id).await?))
 }
 async fn rules_update(
@@ -354,6 +365,7 @@ async fn rules_update(
     } else {
         old["actions"].clone()
     };
+    validate_rule_conditions(&conditions)?;
     validate_automation_actions(&st.db, a, &acts).await?;
     sqlx::query("UPDATE automation_rules SET name=$3,description=$4,event_name=$5,conditions=$6,actions=$7,active=$8,updated_at=now() WHERE account_id=$1 AND id=$2").bind(a).bind(id).bind(name).bind(v.get("description").unwrap_or(&old["description"]).as_str()).bind(event).bind(conditions).bind(acts).bind(v.get("active").unwrap_or(&old["active"]).as_bool().unwrap_or(true)).execute(&st.db).await?;
     Ok(Json(json!({"payload":rule(&st.db,a,id).await?})))
@@ -387,6 +399,7 @@ async fn rules_clone(
             "Delayed automations are not enabled for this account.",
         ));
     }
+    validate_rule_conditions(&old["conditions"])?;
     let new_id:i64=sqlx::query_scalar("INSERT INTO automation_rules(account_id,name,description,event_name,conditions,actions,active,created_at,updated_at) SELECT account_id,name,description,event_name,conditions,actions,active,now(),now() FROM automation_rules WHERE account_id=$1 AND id=$2 RETURNING id").bind(a).bind(id).fetch_one(&st.db).await?;
     Ok(Json(json!({"payload":rule(&st.db,a,new_id).await?})))
 }

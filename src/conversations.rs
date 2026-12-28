@@ -1533,6 +1533,20 @@ async fn search(
     Ok(Json(result["data"].clone()))
 }
 
+fn validate_filter_conditions(filters: &[Value]) -> Result<(), ApiError> {
+    for condition in filters {
+        validate_condition_keys(condition)?;
+    }
+    if filters
+        .last()
+        .and_then(|c| c["query_operator"].as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(ApiError::bad("Invalid query operator"));
+    }
+    Ok(())
+}
+
 async fn filter_conversations(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1556,6 +1570,7 @@ async fn filter_conversations(
         .get("payload")
         .and_then(Value::as_array)
         .ok_or_else(|| ApiError::bad("payload required"))?;
+    validate_filter_conditions(filters)?;
     let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
         "SELECT {CONV_COLS} FROM conversations c WHERE c.account_id = "
     ));
@@ -1577,7 +1592,7 @@ async fn filter_conversations(
                 .and_then(Value::as_str)
                 .unwrap_or("and");
             sql.push(match op.to_ascii_lowercase().as_str() {
-                "and" => " AND ",
+                "" | "and" => " AND ",
                 "or" => " OR ",
                 _ => return Err(ApiError::bad("Invalid query operator")),
             });
@@ -4024,6 +4039,26 @@ async fn bulk_actions_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conversation_filter_rejects_malformed_condition_keys() {
+        let valid =
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"]});
+        assert!(validate_filter_conditions(&[valid.clone()]).is_ok());
+        for key in [
+            "attribute_key",
+            "filter_operator",
+            "custom_attribute_type",
+            "query_operator",
+        ] {
+            let mut condition = valid.clone();
+            condition[key] = json!([]);
+            assert!(validate_filter_conditions(&[condition]).is_err(), "{key}");
+        }
+        let mut last = valid;
+        last["query_operator"] = json!("AND");
+        assert!(validate_filter_conditions(&[last]).is_err());
+    }
+
     #[test]
     fn filter_parsing() {
         let q = vec![
