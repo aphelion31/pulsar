@@ -248,8 +248,12 @@ pub async fn require_account(
     user: &CurrentUser,
     account_id: i64,
 ) -> Result<AccountUser, ApiError> {
-    let role: Option<(i32, Option<Vec<String>>)> = sqlx::query_as(
-        "SELECT COALESCE(au.role,0), cr.permissions FROM account_users au
+    let role: Option<(i32, Option<Vec<String>>, bool)> = sqlx::query_as(
+        "SELECT COALESCE(au.role,0), cr.permissions,
+                COALESCE(a.settings->>'enforce_mfa', 'false') = 'true' AND u.otp_required_for_login IS NOT TRUE
+         FROM account_users au
+         JOIN accounts a ON a.id = au.account_id
+         JOIN users u ON u.id = au.user_id
          LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id AND cr.account_id = au.account_id
          WHERE au.account_id = $1 AND au.user_id = $2",
     )
@@ -257,7 +261,13 @@ pub async fn require_account(
     .bind(user.id)
     .fetch_optional(db)
     .await?;
-    let (role, custom_perms) = role.ok_or_else(ApiError::unauthorized)?;
+    let (role, custom_perms, needs_mfa) = role.ok_or_else(ApiError::unauthorized)?;
+    if needs_mfa {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Enable MFA in your profile to access this account".into(),
+        ));
+    }
     Ok(AccountUser {
         account_id,
         user_id: user.id,
@@ -339,10 +349,7 @@ pub(crate) fn verify_oauth_claims(token: &str) -> Option<Value> {
     mac.verify_slice(&sig).ok()?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    if claims["exp"]
-        .as_i64()
-        .is_some_and(|exp| exp < chrono::Utc::now().timestamp())
-    {
+    if claims["exp"].as_i64()? <= chrono::Utc::now().timestamp() {
         return None;
     }
     Some(claims)
@@ -478,6 +485,18 @@ mod upstream_guard_tests {
                     .contains("Max-Age=0")
             );
         }
+    }
+
+    #[test]
+    fn signed_claims_require_an_expiry() {
+        for claims in [json!({}), json!({"exp": "invalid"}), json!({"exp": 0})] {
+            assert!(verify_oauth_claims(&sign_oauth_claims(&claims)).is_none());
+        }
+        let claims = json!({"exp": chrono::Utc::now().timestamp() + 60});
+        assert_eq!(
+            verify_oauth_claims(&sign_oauth_claims(&claims)),
+            Some(claims)
+        );
     }
 
     #[test]

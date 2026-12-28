@@ -48,7 +48,7 @@ services:
       STORAGE_DIR: /srv/pulsar/storage
       DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-pulsar}:${POSTGRES_PASSWORD:-pulsar}@postgres:5432/${POSTGRES_DB:-pulsar}}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
-      SECRET_KEY_BASE: ${SECRET_KEY_BASE:-pulsar-dev-secret-change-me}
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Set a private SECRET_KEY_BASE in .env}
       RUST_LOG: ${RUST_LOG:-info}
     volumes:
       - pulsar_storage:/srv/pulsar/storage

@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account};
-use crate::conversations::{CONV_COLS, Conv, MSG_COLS, Msg, emit, msg_json, reload};
+use crate::conversations::{MSG_COLS, Msg, emit, msg_json, reload};
 
 pub const MAX_BYTES: usize = 40 * 1024 * 1024;
 const DEFAULT_SECRET: &str = "pulsar-dev-secret-change-me";
@@ -977,25 +977,7 @@ pub(crate) async fn create_with_attachments(
     mut multipart: Multipart,
 ) -> ApiResult {
     let au = require_account(&st.db, user, account_id).await?;
-    let conv: Conv = sqlx::query_as(&format!(
-        "SELECT {CONV_COLS} FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2"
-    ))
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-    if !au.is_admin() {
-        let member: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2")
-                .bind(conv.inbox_id)
-                .bind(user.id)
-                .fetch_optional(&st.db)
-                .await?;
-        if member.is_none() {
-            return Err(ApiError::not_found());
-        }
-    }
+    let conv = crate::conversations::load(&st.db, &au, display_id).await?;
 
     let mut content: Option<String> = None;
     let mut private = false;
@@ -1283,15 +1265,7 @@ pub(crate) async fn conversation_direct_upload(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let au = require_account(&st.db, &user, account_id).await?;
-    let visible: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2
-         AND ($3 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.inbox_id = c.inbox_id AND im.user_id = $4))",
-    )
-    .bind(account_id).bind(display_id).bind(au.is_admin()).bind(user.id)
-    .fetch_optional(&st.db).await?;
-    if visible.is_none() {
-        return Err(ApiError::not_found());
-    }
+    crate::conversations::load(&st.db, &au, display_id).await?;
     direct_upload_create(&st, body).await
 }
 
