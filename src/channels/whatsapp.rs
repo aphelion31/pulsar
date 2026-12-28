@@ -858,6 +858,32 @@ async fn process_message(
         }
     }
     for (content, attrs) in parts {
+        // A stored source_id is final for deduplication. Let Meta retry temporary download
+        // failures before committing the message, without logging signed media URLs.
+        let media = if matches!(
+            kind,
+            "image" | "video" | "audio" | "voice" | "document" | "sticker"
+        ) {
+            match download_media(cfg, msg, kind).await {
+                Ok(file) => Some(file),
+                Err(err) => {
+                    tracing::warn!(inbox, kind, "WhatsApp media download failed");
+                    if err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                        e.status().is_none_or(|s| {
+                            s.is_server_error() || s == StatusCode::TOO_MANY_REQUESTS
+                        })
+                    }) {
+                        return Err(ApiError(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Media temporarily unavailable".into(),
+                        ));
+                    }
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let created = insert_message(
             st,
             &conv,
@@ -870,13 +896,31 @@ async fn process_message(
             None,
         )
         .await?;
-        let has_media = ["image", "video", "audio", "voice", "document", "sticker"].contains(&kind);
-        if has_media && let Err(e) = media(st, account, cfg, msg, kind, &created).await {
-            tracing::warn!(error = %e, "whatsapp media download failed");
-        }
         if let Some(mid) = created["id"].as_i64()
-            && (echo || has_media)
+            && (echo || media.is_some())
         {
+            if let Some((bytes, mime)) = media {
+                let filename = msg[kind]["filename"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("attachment");
+                let file_type = match kind {
+                    "image" | "sticker" => 0,
+                    "audio" | "voice" => 1,
+                    "video" => 2,
+                    _ => 3,
+                };
+                crate::storage::attach_to_message(
+                    &st.db,
+                    account,
+                    mid,
+                    filename,
+                    &mime,
+                    &bytes,
+                    Some(file_type),
+                )
+                .await?;
+            }
             if echo {
                 // Already delivered by the Business app.
                 sqlx::query("UPDATE messages SET status = 1 WHERE id = $1 AND account_id = $2")
@@ -926,14 +970,7 @@ async fn store_reaction(
     Ok(())
 }
 
-async fn media(
-    st: &AppState,
-    account: i64,
-    cfg: &Value,
-    msg: &Value,
-    kind: &str,
-    created: &Value,
-) -> anyhow::Result<()> {
+async fn download_media(cfg: &Value, msg: &Value, kind: &str) -> anyhow::Result<(Vec<u8>, String)> {
     let id = msg[kind]["id"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing media id"))?;
@@ -989,29 +1026,12 @@ async fn media(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let filename = msg[kind]["filename"].as_str().unwrap_or("attachment");
     let mime = msg[kind]["mime_type"]
         .as_str()
+        .or_else(|| info["mime_type"].as_str())
+        .or_else(|| response.headers().get("content-type")?.to_str().ok())
         .unwrap_or("application/octet-stream");
-    if let Some(mid) = created["id"].as_i64() {
-        crate::storage::attach_to_message(
-            &st.db,
-            account,
-            mid,
-            filename,
-            mime,
-            &bytes,
-            match kind {
-                "image" | "sticker" => Some(0),
-                "audio" | "voice" => Some(1),
-                "video" => Some(2),
-                _ => Some(3),
-            },
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    }
-    Ok(())
+    Ok((bytes, mime.to_owned()))
 }
 
 async fn graph_get(cfg: &Value, path: &str, query: &[(&str, &str)]) -> Result<Value, ApiError> {

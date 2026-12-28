@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
-use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts};
+use crate::common::{
+    AccountUser, ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts,
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -410,15 +412,22 @@ struct ContactInboxRow {
     inbox_channel_type: Option<String>,
 }
 
-async fn fetch_contact_inboxes(db: &PgPool, contact_id: i64) -> Vec<Value> {
+async fn fetch_contact_inboxes(db: &PgPool, contact_id: i64, au: &AccountUser) -> Vec<Value> {
     let rows = sqlx::query_as::<_, ContactInboxRow>(
-        "SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
+        &format!("SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
          FROM contact_inboxes ci
-         JOIN inboxes i ON i.id = ci.inbox_id
+         JOIN contacts ct ON ct.id = ci.contact_id AND ct.account_id = $2
+         JOIN inboxes i ON i.id = ci.inbox_id AND i.account_id = $2
          WHERE ci.contact_id = $1
-         ORDER BY ci.id ASC"
+           AND ($3 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.inbox_id = i.id AND im.user_id = $4))
+           AND ($5 OR EXISTS (SELECT 1 FROM conversations c WHERE c.account_id = $2 AND c.contact_inbox_id = ci.id AND {}))
+         ORDER BY ci.id ASC", au.custom_scope_sql("$4"))
     )
     .bind(contact_id)
+    .bind(au.account_id)
+    .bind(au.is_admin())
+    .bind(au.user_id)
+    .bind(unrestricted_contact_inboxes(au))
     .fetch_all(db)
     .await
     .unwrap_or_default();
@@ -438,6 +447,40 @@ async fn fetch_contact_inboxes(db: &PgPool, contact_id: i64) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn unrestricted_contact_inboxes(au: &AccountUser) -> bool {
+    au.is_admin()
+        || au.custom_perms.as_ref().is_none_or(|permissions| {
+            permissions
+                .iter()
+                .any(|permission| permission == "conversation_manage")
+        })
+}
+
+async fn require_contact_inbox_scope(
+    db: &PgPool,
+    au: &AccountUser,
+    contact_id: i64,
+    inbox_id: i64,
+) -> Result<(), ApiError> {
+    if unrestricted_contact_inboxes(au) {
+        return Ok(());
+    }
+    let visible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM conversations c WHERE c.account_id = $1 AND c.contact_id = $2 AND c.inbox_id = $3 AND $4::bigint IS NOT NULL AND {})",
+        au.custom_scope_sql("$4")
+    ))
+    .bind(au.account_id)
+    .bind(contact_id)
+    .bind(inbox_id)
+    .bind(au.user_id)
+    .fetch_one(db)
+    .await?;
+    if !visible {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
 }
 
 fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
@@ -480,9 +523,14 @@ fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
     obj
 }
 
-async fn build_contact_json(db: &PgPool, c: &ContactRow, include_inboxes: bool) -> Value {
+async fn build_contact_json(
+    db: &PgPool,
+    c: &ContactRow,
+    include_inboxes: bool,
+    au: &AccountUser,
+) -> Value {
     let inboxes = if include_inboxes {
-        Some(fetch_contact_inboxes(db, c.id as i64).await)
+        Some(fetch_contact_inboxes(db, c.id as i64, au).await)
     } else {
         None
     };
@@ -515,7 +563,7 @@ async fn index(
     Query(params): Query<ContactsQuery>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     let offset = (page - 1) * RESULTS_PER_PAGE;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
@@ -602,7 +650,7 @@ async fn index(
 
     let mut payload = Vec::with_capacity(contacts.len());
     for c in &contacts {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -621,7 +669,7 @@ async fn search(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let q = match params.q.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s,
         _ => return Err(ApiError::bad("Specify search string with parameter q")),
@@ -661,7 +709,7 @@ async fn search(
 
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -681,7 +729,7 @@ async fn active(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     // mirrors ContactsController#active: contacts with a live widget presence
     let ids = crate::cable::presence_snapshot().online_contact_ids(account_id);
@@ -708,7 +756,7 @@ async fn active(
             .await?;
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
     Ok(Json(json!({
         "meta": {
@@ -773,7 +821,8 @@ async fn filter_contact_inbox(
     let contact: Option<ContactRow> = sqlx::query_as("SELECT c.id, c.name, c.email, c.phone_number, c.account_id, c.created_at, c.updated_at, c.additional_attributes, c.identifier, c.custom_attributes, c.last_activity_at, c.blocked, c.company_id FROM contacts c JOIN contact_inboxes ci ON ci.contact_id = c.id WHERE c.account_id = $1 AND ci.inbox_id = $2 AND ci.source_id = $3 LIMIT 1")
         .bind(account_id).bind(body.inbox_id).bind(body.source_id).fetch_optional(&st.db).await?;
     let contact = contact.ok_or_else(ApiError::not_found)?;
-    Ok(Json(build_contact_json(&st.db, &contact, true).await))
+    require_contact_inbox_scope(&st.db, &au, contact.id as i64, body.inbox_id).await?;
+    Ok(Json(build_contact_json(&st.db, &contact, true, &au).await))
 }
 
 pub(crate) async fn build_contact_filter_where(
@@ -921,7 +970,7 @@ async fn filter(
     Query(params): Query<ContactsQuery>,
     Json(body): Json<FilterBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     let offset = (page - 1) * RESULTS_PER_PAGE;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
@@ -958,7 +1007,7 @@ async fn filter(
 
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -977,7 +1026,7 @@ async fn show(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
 
     let contact = sqlx::query_as::<_, ContactRow>(
@@ -991,7 +1040,7 @@ async fn show(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let payload = build_contact_json(&st.db, &contact, include_inboxes).await;
+    let payload = build_contact_json(&st.db, &contact, include_inboxes, &au).await;
     Ok(Json(json!({ "payload": payload })))
 }
 
@@ -1150,6 +1199,9 @@ async fn create(
     Json(body): Json<CreateContactBody>,
 ) -> Result<Response, ApiError> {
     let au = require_account(&st.db, &user, account_id).await?;
+    if body.inbox_id.is_some() && !unrestricted_contact_inboxes(&au) {
+        return Err(ApiError::not_found());
+    }
 
     // Chatwoot #15453 / PR #15496: check-then-insert raced, so two concurrent creates with the same phone
     // (or email/identifier) both passed. Serialize creates per account; schema is Chatwoot's, no new index.
@@ -1292,9 +1344,12 @@ async fn create(
     }
     tx.commit().await?;
 
-    let contact_json = build_contact_json(&st.db, &row, true).await;
-    st.hub
-        .to_account(account_id, "contact.created", contact_json.clone());
+    let contact_json = build_contact_json(&st.db, &row, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.created",
+        build_contact_json(&st.db, &row, false, &au).await,
+    );
 
     Ok(Json(json!({
         "payload": {
@@ -1323,7 +1378,7 @@ async fn update(
     State(st): State<AppState>,
     Json(body): Json<UpdateContactBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     let existing = sqlx::query_as::<_, ContactRow>(
         "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
@@ -1443,9 +1498,12 @@ async fn update(
     .fetch_one(&st.db)
     .await?;
 
-    let contact_json = build_contact_json(&st.db, &updated_row, true).await;
-    st.hub
-        .to_account(account_id, "contact.updated", contact_json.clone());
+    let contact_json = build_contact_json(&st.db, &updated_row, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.updated",
+        build_contact_json(&st.db, &updated_row, false, &au).await,
+    );
 
     Ok(Json(json!({ "payload": contact_json })))
 }
@@ -1470,7 +1528,7 @@ async fn destroy(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let contact_json = build_contact_json(&st.db, &contact, false).await;
+    let contact_json = build_contact_json(&st.db, &contact, false, &au).await;
 
     // Delete contact inboxes, notes, taggings, and contact
     sqlx::query("DELETE FROM contact_inboxes WHERE contact_id = $1")
@@ -1745,8 +1803,18 @@ async fn contact_inboxes_list(
     user: CurrentUser,
     State(st): State<AppState>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
-    let inboxes = fetch_contact_inboxes(&st.db, id).await;
+    let au = require_account(&st.db, &user, account_id).await?;
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2)",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if !exists {
+        return Err(ApiError::not_found());
+    }
+    let inboxes = fetch_contact_inboxes(&st.db, id, &au).await;
     Ok(Json(json!({ "payload": inboxes })))
 }
 
@@ -1792,6 +1860,7 @@ async fn contact_inbox_create(
     .await?;
 
     let (iid, iname, ichannel) = inbox.ok_or_else(ApiError::not_found)?;
+    require_contact_inbox_scope(&st.db, &au, id, body.inbox_id).await?;
     let mut tx = st.db.begin().await?;
     let (_, source_id) = build_contact_inbox(
         &mut tx,
@@ -2445,7 +2514,7 @@ async fn contact_merge(
     Path(account_id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     let base_id = body["base_contact_id"]
         .as_i64()
@@ -2478,15 +2547,37 @@ async fn contact_merge(
     .fetch_one(&st.db)
     .await?;
 
-    let payload = build_contact_json(&st.db, &updated_base, true).await;
-    st.hub
-        .to_account(account_id, "contact.updated", payload.clone());
+    let payload = build_contact_json(&st.db, &updated_base, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.updated",
+        build_contact_json(&st.db, &updated_base, false, &au).await,
+    );
     Ok(Json(payload))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_inbox_scope_respects_custom_conversation_roles() {
+        let mut user = AccountUser {
+            account_id: 1,
+            user_id: 2,
+            role: 0,
+            custom_perms: None,
+        };
+        assert!(unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec!["conversation_participating_manage".into()]);
+        assert!(!unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec!["conversation_manage".into()]);
+        assert!(unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec![]);
+        assert!(!unrestricted_contact_inboxes(&user));
+        user.role = 1;
+        assert!(unrestricted_contact_inboxes(&user));
+    }
 
     #[test]
     fn contact_filter_rejects_malformed_condition_keys() {

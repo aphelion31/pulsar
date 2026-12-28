@@ -440,13 +440,13 @@ pub async fn confirm(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiRe
     if token.is_empty() {
         return Ok(msg_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token"));
     }
-    let row: Option<(i64, String, Option<Value>, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-        "SELECT id::bigint, uid, tokens::jsonb, confirmed_at FROM users WHERE confirmation_token = $1",
+    let row: Option<(i64, String, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id::bigint, uid, confirmed_at FROM users WHERE confirmation_token = $1",
     )
     .bind(token)
     .fetch_optional(&db)
     .await?;
-    let Some((id, uid, tokens, confirmed_at)) = row else {
+    let Some((id, uid, confirmed_at)) = row else {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "message": "Invalid token", "redirect_url": "/" })),
@@ -460,11 +460,21 @@ pub async fn confirm(State(db): State<PgPool>, Json(body): Json<Value>) -> ApiRe
         )
             .into_response());
     }
-    sqlx::query("UPDATE users SET confirmed_at = now(), updated_at = now() WHERE id = $1")
+    let mut tx = db.begin().await?;
+    let updated = sqlx::query("UPDATE users SET confirmed_at = now(), confirmation_token = NULL, tokens = '{}'::json, updated_at = now() WHERE id = $1 AND confirmed_at IS NULL AND confirmation_token = $2")
         .bind(id)
-        .execute(&db)
+        .bind(token)
+        .execute(&mut *tx)
         .await?;
-    let (client, auth_tok, expiry) = issue_token(&db, id, tokens).await?;
+    if updated.rows_affected() == 0 {
+        return Ok(msg_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token"));
+    }
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (client, auth_tok, expiry) = issue_token(&db, id, None).await?;
     let data = crate::auth::user_json(&db, id).await?;
     Ok((
         auth_headers(&uid, &client, &auth_tok, expiry),

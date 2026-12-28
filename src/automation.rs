@@ -419,25 +419,7 @@ async fn macros_execute(
         let display_id = display_id
             .as_i64()
             .ok_or_else(|| ApiError::bad("Invalid conversation id"))?;
-        let conv: crate::conversations::Conv = sqlx::query_as(&format!(
-            "SELECT {} FROM conversations c WHERE c.account_id=$1 AND c.display_id=$2",
-            crate::conversations::CONV_COLS
-        ))
-        .bind(a)
-        .bind(display_id)
-        .fetch_one(&st.db)
-        .await?;
-        // agents may only act on conversations in inboxes they belong to (same rule as conversations.rs)
-        if !au.is_admin() {
-            let member: Option<i32> = sqlx::query_scalar(
-                "SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2",
-            )
-            .bind(conv.inbox_id)
-            .bind(u.id)
-            .fetch_optional(&st.db)
-            .await?;
-            member.ok_or_else(ApiError::not_found)?;
-        }
+        let conv = crate::conversations::load(&st.db, &au, display_id).await?;
         for action in mac["actions"]
             .as_array()
             .ok_or_else(|| ApiError::bad("Invalid actions"))?

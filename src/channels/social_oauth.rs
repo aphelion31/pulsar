@@ -385,6 +385,16 @@ async fn microsoft_callback(
     consume_connection_oauth("microsoft", &st.frontend_url, response)
 }
 
+const EMAIL_OAUTH_INSERT: &str = "INSERT INTO channel_email (account_id, email, forward_to_email, imap_enabled, imap_address, imap_port, imap_login, imap_enable_ssl, smtp_enabled, smtp_address, smtp_port, smtp_login, provider, provider_config, created_at, updated_at)
+         VALUES ($1, $2, $3, true, $4, $5, $2, true, true, $6, $7, $2, $8, $9::jsonb, now(), now())
+         ON CONFLICT (email) DO UPDATE SET provider_config = EXCLUDED.provider_config, updated_at = now()
+         WHERE channel_email.account_id = EXCLUDED.account_id
+         RETURNING id::bigint";
+
+fn email_channel_id(id: Option<i64>) -> Option<i64> {
+    id.filter(|id| *id > 0)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn oauth_email_callback(
     st: &AppState,
@@ -459,24 +469,23 @@ async fn oauth_email_callback(
         "provider": provider,
     });
     let enc_cfg = ar_encryption::encrypt(&cfg.to_string());
-    let cid: i64 = sqlx::query_scalar(
-        "INSERT INTO channel_email (account_id, email, forward_to_email, imap_enabled, imap_address, imap_port, imap_login, imap_enable_ssl, smtp_enabled, smtp_address, smtp_port, smtp_login, provider, provider_config, created_at, updated_at)
-         VALUES ($1, $2, $3, true, $4, $5, $2, true, true, $6, $7, $2, $8, $9::jsonb, now(), now())
-         ON CONFLICT (email) DO UPDATE SET provider_config = EXCLUDED.provider_config, updated_at = now()
-         RETURNING id::bigint",
-    )
-    .bind(account_id as i32)
-    .bind(&email)
-    .bind(format!("{}@localhost", uuid::Uuid::new_v4().simple()))
-    .bind(imap_host)
-    .bind(imap_port)
-    .bind(smtp_host)
-    .bind(smtp_port)
-    .bind(provider)
-    .bind(json!({ "encrypted": enc_cfg }))
-    .fetch_one(&st.db)
-    .await
-    .unwrap_or(0);
+    let cid: Option<i64> = sqlx::query_scalar(EMAIL_OAUTH_INSERT)
+        .bind(account_id as i32)
+        .bind(&email)
+        .bind(format!("{}@localhost", uuid::Uuid::new_v4().simple()))
+        .bind(imap_host)
+        .bind(imap_port)
+        .bind(smtp_host)
+        .bind(smtp_port)
+        .bind(provider)
+        .bind(json!({ "encrypted": enc_cfg }))
+        .fetch_optional(&st.db)
+        .await
+        .ok()
+        .flatten();
+    let Some(cid) = email_channel_id(cid) else {
+        return Redirect::temporary(&format!("{base}/app/accounts/{account_id}/settings/inboxes/new/email?error_type=channel_unavailable")).into_response();
+    };
     let inbox_id: i64 = sqlx::query_scalar(
         "INSERT INTO inboxes (channel_id, account_id, name, channel_type, created_at, updated_at)
          VALUES ($1, $2, $3, 'Channel::Email', now(), now()) RETURNING id::bigint",
@@ -586,10 +595,40 @@ pub(crate) fn compute_twitter_crc(secret: &str, crc_token: &str) -> String {
 async fn twitter_crc(Query(q): Query<HashMap<String, String>>) -> Response {
     let token = q.get("crc_token").map(String::as_str).unwrap_or("");
     let secret = std::env::var("TWITTER_CONSUMER_SECRET").unwrap_or_default();
+    if secret.trim().is_empty() || token.is_empty() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     Json(json!({ "response_token": compute_twitter_crc(&secret, token) })).into_response()
 }
 
-async fn twitter_events(State(st): State<AppState>, Json(payload): Json<Value>) -> StatusCode {
+fn verify_twitter_event(secret: &str, body: &[u8], signature: Option<&str>) -> bool {
+    if secret.trim().is_empty() {
+        return false;
+    }
+    let Some(signature) = signature
+        .and_then(|s| s.strip_prefix("sha256="))
+        .and_then(|s| STANDARD.decode(s).ok())
+    else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    mac.verify_slice(&signature).is_ok()
+}
+
+async fn twitter_events(State(st): State<AppState>, headers: HeaderMap, body: Bytes) -> StatusCode {
+    let secret = std::env::var("TWITTER_CONSUMER_SECRET").unwrap_or_default();
+    let sig = headers
+        .get("x-twitter-webhooks-signature")
+        .and_then(|v| v.to_str().ok());
+    if !verify_twitter_event(&secret, &body, sig) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return StatusCode::BAD_REQUEST;
+    };
     let Some(for_user) = payload["for_user_id"].as_str() else {
         return StatusCode::OK;
     };
@@ -753,6 +792,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn email_oauth_conflict_update_is_tenant_scoped() {
+        assert!(
+            EMAIL_OAUTH_INSERT.contains("WHERE channel_email.account_id = EXCLUDED.account_id")
+        );
+        assert!(email_channel_id(Some(42)).is_some());
+        assert!(email_channel_id(None).is_none());
+        assert!(email_channel_id(Some(0)).is_none());
+    }
+
+    #[test]
     fn twitter_crc_and_tiktok_sig_match_spec() {
         let crc = compute_twitter_crc("secret", "abc");
         assert!(crc.starts_with("sha256="));
@@ -766,5 +815,21 @@ mod tests {
         let hdr = format!("t={now},s={}", hex::encode(mac.finalize().into_bytes()));
         assert!(verify_tiktok_sig(secret, &hdr, body, now + 10));
         assert!(!verify_tiktok_sig(secret, &hdr, body, now + 600));
+    }
+}
+
+#[cfg(test)]
+mod twitter_event_auth_tests {
+    use super::*;
+    #[test]
+    fn twitter_event_signature_fails_closed() {
+        let body = b"{\"event\":1}";
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+        mac.update(body);
+        let sig = format!("sha256={}", STANDARD.encode(mac.finalize().into_bytes()));
+        assert!(verify_twitter_event("secret", body, Some(&sig)));
+        assert!(!verify_twitter_event("", body, Some(&sig)));
+        assert!(!verify_twitter_event("secret", b"modified", Some(&sig)));
+        assert!(!verify_twitter_event("secret", body, None));
     }
 }

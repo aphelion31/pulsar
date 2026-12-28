@@ -356,6 +356,25 @@ async fn enterprise_subscription_noop(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+async fn protect_dashboard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let path = request.uri().path();
+    let protect = path.starts_with("/app/") && !matches!(path, "/app/widget" | "/app/widget/");
+    let mut response = next.run(request).await;
+    if protect {
+        let headers = response.headers_mut();
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'"),
+        );
+    }
+    response
+}
+
 pub fn app(state: AppState) -> Router {
     // React Router SPA: real files under /app/* (assets), everything else under /app falls back to index.html
     let web_dir = state.public_dir.clone();
@@ -579,6 +598,7 @@ pub fn app(state: AppState) -> Router {
             get(|| async { axum::response::Redirect::to("/app/") }),
         )
         .nest_service("/app/", spa)
+        .layer(axum::middleware::from_fn(protect_dashboard))
         .route_service("/sdk.js", ServeFile::new(web_dir.join("sdk.js")))
         .route_service("/sw.js", ServeFile::new(web_dir.join("sw.js")))
         // Negotiated via Accept-Encoding; skips tiny bodies, images and SSE/ws upgrades by default.
@@ -611,6 +631,12 @@ async fn main() -> anyhow::Result<()> {
             .await?;
         return reports::year_in_review_task(&db, &args[2..]).await;
     }
+    if args.get(1).map(String::as_str) != Some("seed") {
+        anyhow::ensure!(
+            common::secret_key_base_status() == "configured",
+            "Set SECRET_KEY_BASE to a private random value before starting Pulsar"
+        );
+    }
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&url)
@@ -618,12 +644,6 @@ async fn main() -> anyhow::Result<()> {
 
     if args.get(1).map(String::as_str) == Some("seed") {
         return seed::run(&db, &args[2..]).await;
-    }
-
-    if common::secret_key_base_status() == "placeholder" {
-        tracing::warn!(
-            "SECRET_KEY_BASE is unset, empty, or a known placeholder. Set a private random value (openssl rand -hex 64) and restart. Changing it invalidates existing signed tokens and links."
-        );
     }
 
     // One instance migrates at a time. The lock belongs to this connection, so a crash releases it.
@@ -838,6 +858,42 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_rejects_framing_without_blocking_widget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState {
+            db: sqlx::postgres::PgPoolOptions::new()
+                .connect_lazy("postgres://localhost/pulsar")
+                .unwrap(),
+            hub: cable::Hub::default(),
+            public_dir: std::path::PathBuf::from("web/build/client"),
+            frontend_url: base.clone(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in [
+            "/app/login",
+            "/app/accounts/1",
+            "/app/widget",
+            "/app/widget/",
+        ] {
+            let res = client.get(format!("{base}{path}")).send().await.unwrap();
+            let widget = path.starts_with("/app/widget");
+            assert_eq!(
+                res.headers().contains_key("x-frame-options"),
+                !widget,
+                "{path}"
+            );
+            assert_eq!(
+                res.headers().contains_key("content-security-policy"),
+                !widget,
+                "{path}"
+            );
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn router_builds_without_overlapping_routes() {

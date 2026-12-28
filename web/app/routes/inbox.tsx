@@ -1166,6 +1166,13 @@ function Bubble({
             </a>
           ) : a.file_type === "audio" ? (
             <audio key={a.id} controls src={a.data_url} className="mt-2 max-w-full" />
+          ) : a.file_type === "video" ? (
+            <div key={a.id} className="mt-2">
+              <video controls playsInline preload="metadata" src={a.data_url} className="max-h-64 max-w-full rounded-lg" />
+              <a href={a.data_url} target="_blank" rel="noreferrer" className="text-xs hover:underline">
+                {a.extension?.toUpperCase() ?? "Video"} ({bytes(a.file_size)})
+              </a>
+            </div>
           ) : (
             <a
               key={a.id}

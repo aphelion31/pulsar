@@ -109,6 +109,7 @@ export default function ProfileSettings() {
   const [displayName, setDisplayName] = useState(me.available_name || "");
   const [email, setEmail] = useState(me.email || "");
   const [initialEmail, setInitialEmail] = useState(me.email || "");
+  const [emailPassword, setEmailPassword] = useState("");
   const [avatarUrl, setAvatarUrl] = useState(me.avatar_url || "");
   const [messageSignature, setMessageSignature] = useState("");
   const [accessToken, setAccessToken] = useState("");
@@ -246,6 +247,7 @@ export default function ProfileSettings() {
             name,
             display_name: displayName,
             email,
+            current_password: emailPassword,
           },
         },
       });
@@ -253,6 +255,7 @@ export default function ProfileSettings() {
       setDisplayName(res.display_name || "");
       setEmail(res.email || "");
       setInitialEmail(res.email || "");
+      setEmailPassword("");
       setStatusMsg(
         hasEmailChanged
           ? t("PROFILE_SETTINGS.AFTER_EMAIL_CHANGED")
@@ -562,6 +565,20 @@ export default function ProfileSettings() {
                     className={inputClass}
                   />
                 </label>
+
+                {email.trim().toLowerCase() !== initialEmail.trim().toLowerCase() && (
+                  <label className="grid gap-1 text-sm">
+                    {t("PROFILE_SETTINGS.FORM.CURRENT_PASSWORD.LABEL")}
+                    <input
+                      required
+                      type="password"
+                      autoComplete="current-password"
+                      value={emailPassword}
+                      onChange={(e) => setEmailPassword(e.target.value)}
+                      className={inputClass}
+                    />
+                  </label>
+                )}
 
                 <div>
                   <Button

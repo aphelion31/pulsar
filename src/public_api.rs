@@ -1,6 +1,6 @@
 use crate::common::{ApiError, ApiResult, AppState};
 use crate::conversations::{
-    CONV_COLS, Conv, MSG_COLS, Msg, contact_json, emit, emit_conv, insert_message, msg_json, reload,
+    CONV_COLS, Conv, MSG_COLS, Msg, emit, emit_conv, insert_message, msg_json, reload,
 };
 use axum::{
     Json, Router,
@@ -47,7 +47,7 @@ async fn csat_message(st: &AppState, uuid: &str) -> Result<(Msg, Conv), ApiError
     let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| ApiError::not_found())?;
     let mid: i64 = sqlx::query_scalar(
         "SELECT m.id::bigint FROM conversations c JOIN messages m ON m.conversation_id = c.id
-         WHERE c.uuid = $1 AND m.content_type = $2 ORDER BY m.id LIMIT 1",
+         WHERE c.uuid = $1 AND m.account_id = c.account_id AND m.private = false AND m.content_type = $2 ORDER BY m.id LIMIT 1",
     )
     .bind(uuid)
     .bind(INPUT_CSAT_TYPE)
@@ -265,10 +265,11 @@ async fn scoped_conv(
 
 fn shape_public_message(v: &Value) -> Value {
     let mut out = json!({"id":v["id"],"content":v["content"],"message_type":v["message_type"],"content_type":v["content_type"],"content_attributes":v["content_attributes"],"created_at":v["created_at"],"conversation_id":v["conversation_id"]});
-    for key in ["sender", "attachments"] {
-        if let Some(value) = v.get(key) {
-            out[key] = value.clone();
-        }
+    if let Some(sender) = v.get("sender").filter(|s| s.is_object()) {
+        out["sender"] = json!({"id": sender["id"], "name": sender["name"], "type": sender["type"]});
+    }
+    if let Some(attachments) = v.get("attachments") {
+        out["attachments"] = attachments.clone();
     }
     out
 }
@@ -288,8 +289,15 @@ async fn public_conv(st: &AppState, c: &Conv) -> Result<Value, ApiError> {
     let status = ["open", "resolved", "pending", "snoozed"]
         .get(c.status as usize)
         .unwrap_or(&"open");
+    let contact: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id::bigint, name FROM contacts WHERE account_id = $1 AND id = $2")
+            .bind(c.account_id)
+            .bind(c.contact_id)
+            .fetch_optional(&st.db)
+            .await?;
+    let contact = contact.map(|(id, name)| json!({"id": id, "name": name}));
     Ok(
-        json!({"id":c.display_id,"uuid":c.uuid,"inbox_id":c.inbox_id,"contact_last_seen_at":c.contact_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"agent_last_seen_at":c.agent_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"status":status,"messages":values,"contact":contact_json(&st.db,c.contact_id).await}),
+        json!({"id":c.display_id,"uuid":c.uuid,"inbox_id":c.inbox_id,"contact_last_seen_at":c.contact_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"agent_last_seen_at":c.agent_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"status":status,"messages":values,"contact":contact}),
     )
 }
 
@@ -350,7 +358,14 @@ async fn toggle_typing(
         Some("off") => Some("conversation.typing_off"),
         _ => None,
     } {
-        emit(&st, &c, event, json!({"conversation":public_conv(&st,&c).await?,"user":contact_json(&st.db,c.contact_id).await})).await;
+        let conversation = public_conv(&st, &c).await?;
+        emit(
+            &st,
+            &c,
+            event,
+            json!({"user": conversation["contact"], "conversation": conversation}),
+        )
+        .await;
     }
     Ok(axum::http::StatusCode::OK)
 }
@@ -417,6 +432,14 @@ async fn contact_value(st: &AppState, ci: i64) -> ApiResult {
     ))
 }
 
+fn verified_lookup_identifier(verified: bool, identifier: Option<&str>) -> Option<&str> {
+    if verified {
+        identifier.filter(|id| !id.is_empty())
+    } else {
+        None
+    }
+}
+
 async fn contact_create(
     State(st): State<AppState>,
     Path(ident): Path<String>,
@@ -424,7 +447,7 @@ async fn contact_create(
 ) -> ApiResult {
     let (inbox_id, account_id, mandatory, token) = inbox(&st, &ident).await?;
     let id = body["identifier"].as_str();
-    verify_hmac(
+    let verified = verify_hmac(
         mandatory,
         token.as_deref(),
         id,
@@ -457,8 +480,8 @@ async fn contact_create(
         Err(e) => return Err(e),
     }
     let mut tx = st.db.begin().await?;
-    let existing: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM contacts WHERE account_id = $1 AND (($2::text IS NOT NULL AND identifier = $2) OR ($3::text IS NOT NULL AND email = $3)) LIMIT 1")
-        .bind(account_id as i32).bind(id).bind(body["email"].as_str()).fetch_optional(&mut *tx).await?;
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM contacts WHERE account_id = $1 AND $2::text IS NOT NULL AND identifier = $2 LIMIT 1")
+        .bind(account_id as i32).bind(verified_lookup_identifier(verified, id)).fetch_optional(&mut *tx).await?;
     let contact_id = if let Some(id) = existing {
         if mandatory {
             let existing_identifier: Option<String> = sqlx::query_scalar(
@@ -555,4 +578,31 @@ async fn show(State(st): State<AppState>, Path(identifier): Path<String>) -> Api
     Ok(Json(
         json!({"identifier":row.0,"identity_validation_enabled":row.1,"name":row.2,"timezone":row.3,"working_hours":[],"working_hours_enabled":row.4,"csat_survey_enabled":row.5,"greeting_enabled":row.6}),
     ))
+}
+
+#[cfg(test)]
+mod security_regressions {
+    use super::*;
+
+    #[test]
+    fn public_contact_lookup_requires_verified_identifier() {
+        assert_eq!(verified_lookup_identifier(false, Some("person")), None);
+        assert_eq!(
+            verified_lookup_identifier(true, Some("person")),
+            Some("person")
+        );
+        assert_eq!(verified_lookup_identifier(true, None), None);
+    }
+
+    #[test]
+    fn public_message_shape_omits_internal_fields() {
+        let shaped = shape_public_message(
+            &json!({"id": 1, "private": false, "account_id": 2, "content": "hello", "sender": {"id": 3, "name": "Agent", "type": "user", "email": "private@example.com"}}),
+        );
+        assert_eq!(shaped["content"], "hello");
+        assert!(shaped.get("private").is_none());
+        assert!(shaped.get("account_id").is_none());
+        assert_eq!(shaped["sender"]["name"], "Agent");
+        assert!(shaped["sender"].get("email").is_none());
+    }
 }
