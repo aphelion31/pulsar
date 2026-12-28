@@ -327,6 +327,11 @@ pub(crate) async fn resolve_llm_config(
     db: &PgPool,
     model_override: Option<&str>,
 ) -> Result<LlmConfig, ApiError> {
+    if std::env::var_os("CAPTAIN_REPLY_API_URL").is_some() {
+        return Err(ApiError::bad(
+            "Only administrative reply suggestions are enabled",
+        ));
+    }
     let env_url = std::env::var("CAPTAIN_LLM_API_URL")
         .ok()
         .or_else(|| std::env::var("OPENAI_API_URL").ok())
@@ -558,10 +563,18 @@ async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiE
         .cloned()
         .unwrap_or_default();
 
-    let router = std::env::var("CAPTAIN_LLM_API_URL").is_ok_and(|url| !url.trim().is_empty());
+    let reply = reply_router()?;
+    let router = reply.is_some()
+        || std::env::var("CAPTAIN_LLM_API_URL").is_ok_and(|url| !url.trim().is_empty());
     let mut features_map = Map::new();
-    let configured = std::env::var("CAPTAIN_LLM_MODEL").ok();
+    let configured = reply
+        .as_ref()
+        .map(|cfg| cfg.model.clone())
+        .or_else(|| std::env::var("CAPTAIN_LLM_MODEL").ok());
     for key in FEATURE_KEYS {
+        if reply.is_some() && key != "reply_suggestion" {
+            continue;
+        }
         let def = configured
             .as_deref()
             .map(str::trim)
@@ -591,7 +604,10 @@ async fn preferences_payload(db: &PgPool, account_id: i64) -> Result<Value, ApiE
     }
 
     if router {
-        let cfg = resolve_llm_config(db, None).await?;
+        let cfg = match reply {
+            Some(cfg) => cfg,
+            None => resolve_llm_config(db, None).await?,
+        };
         let catalog = router_models(&cfg).await;
         return Ok(json!({
             "providers": {"router": {"name":"OpenAI-compatible router"}},
@@ -4943,6 +4959,127 @@ async fn run_agent_reply_suggestion(
     Ok(out)
 }
 
+// This router is only for administrative reply drafts. Never pass it the transcript,
+// saved replies, customer attributes, or user-supplied prompt text.
+fn reply_router() -> Result<Option<LlmConfig>, ApiError> {
+    let Ok(url) = std::env::var("CAPTAIN_REPLY_API_URL") else {
+        return Ok(None);
+    };
+    let required = |key| {
+        std::env::var(key)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| ApiError::bad("Incomplete Captain reply router configuration"))
+    };
+    let base_url = url.trim().trim_end_matches('/');
+    if !url::Url::parse(base_url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+    {
+        return Err(ApiError::bad("Invalid Captain reply router URL"));
+    }
+    Ok(Some(LlmConfig {
+        base_url: base_url.into(),
+        api_key: required("CAPTAIN_REPLY_API_KEY")?,
+        model: required("CAPTAIN_REPLY_MODEL")?,
+    }))
+}
+
+fn administrative_draft(text: &str) -> &'static str {
+    let text = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if has(&[
+        "jam buka",
+        "jam tutup",
+        "jam operasional",
+        "buka jam",
+        "buka hari",
+    ]) {
+        "Halo, boleh tahu untuk hari apa? Kami bantu cek jam bukanya dulu ya."
+    } else if has(&["ubah jadwal", "reschedule", "ganti jadwal"]) {
+        "Boleh, kami bantu cek pilihan jadwal lain. Hari apa yang lebih cocok?"
+    } else if has(&["daftar", "booking", "buat janji", "reservasi"]) {
+        "Halo, kami bantu cek ketersediaan jadwalnya ya. Ada pilihan hari dan jam?"
+    } else if has(&["lokasi", "alamat", "maps"]) {
+        "Halo, kami bantu cek alamat dan petunjuk arahnya ya."
+    } else if has(&["harga", "biaya", "tarif"]) {
+        "Halo, kami bantu cek informasi biayanya dulu ya."
+    } else if has(&["terima kasih", "makasih"]) {
+        "Sama-sama, senang bisa membantu."
+    } else {
+        "Terima kasih sudah menghubungi kami. Mohon tunggu sebentar, kami cek dulu ya."
+    }
+}
+
+async fn administrative_reply(
+    db: &PgPool,
+    account: i64,
+    conversation: i64,
+    mut cfg: LlmConfig,
+) -> ApiResult {
+    let (model, enabled): (Option<String>, bool) = sqlx::query_as(
+        "SELECT custom_attributes->'captain_models'->>'reply_suggestion',
+                COALESCE(custom_attributes->'captain_features'->>'reply_suggestion','true') = 'true'
+         FROM accounts WHERE id=$1",
+    )
+    .bind(account)
+    .fetch_one(db)
+    .await?;
+    if !enabled {
+        return Err(ApiError::forbidden());
+    }
+    let text: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(content,'') FROM messages WHERE account_id=$1 AND conversation_id=$2
+         AND private=false AND message_type=0 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(account)
+    .bind(conversation)
+    .fetch_optional(db)
+    .await?;
+    let draft = administrative_draft(text.as_deref().unwrap_or_default());
+    let local = || {
+        Json(
+            json!({"message":draft, "note_for_agent":"AI tidak tersedia. Ini draf lokal, periksa sebelum dikirim."}),
+        )
+    };
+    if let Some(model) = model.filter(|m| !m.is_empty()) {
+        // Only forward IDs returned by the restricted catalog, never arbitrary stored strings.
+        if model != cfg.model
+            && !router_models(&cfg)
+                .await
+                .is_ok_and(|models| models.contains_key(&model))
+        {
+            return Ok(local());
+        }
+        cfg.model = model;
+    }
+    let messages = vec![
+        json!({"role":"system","content":"Parafrasekan balasan admin berikut menjadi satu pesan singkat dan ramah dalam bahasa Indonesia. Pertahankan maksudnya. Jangan tambahkan fakta, saran medis, atau janji. Keluarkan hanya balasannya."}),
+        json!({"role":"user","content":draft}),
+    ];
+    match call_llm_chat(&cfg, messages, 0.2).await {
+        Ok((message, _)) if !message.trim().is_empty() => Ok(Json(json!({"message":message}))),
+        _ => Ok(local()),
+    }
+}
+
+#[test]
+fn admin_templates_never_interpolate_customer_details() {
+    for topic in [
+        "Jam buka",
+        "Ganti jadwal",
+        "Daftar",
+        "Lokasi",
+        "Biaya",
+        "Makasih",
+        "",
+    ] {
+        let raw = format!("{topic} 08123456789, nama pribadi, user@example.test");
+        assert_eq!(administrative_draft(&raw), administrative_draft(topic));
+    }
+    assert!(administrative_draft("Buka jam berapa?").contains("jam buka"));
+    assert!(administrative_draft("mau booking").contains("ketersediaan"));
+}
+
 async fn task_reply_suggestion(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -4954,7 +5091,14 @@ async fn task_reply_suggestion(
         .ok_or_else(|| ApiError::bad("conversation_display_id is required"))?;
 
     let au = require_account(&st.db, &user, account_id).await?;
-    crate::conversations::load(&st.db, &au, display_id).await?;
+    let conversation = crate::conversations::load(&st.db, &au, display_id).await?;
+    if let Some(cfg) = reply_router()? {
+        return Ok(
+            administrative_reply(&st.db, account_id, conversation.id, cfg)
+                .await?
+                .into_response(),
+        );
+    }
     let agent_draft = account_feature_enabled(&st.db, account_id, "captain_agent_reply_draft")
         .await
         .unwrap_or(false);
