@@ -265,10 +265,10 @@ impl Hub {
         changed: Option<&Value>,
     ) {
         let agents: Vec<(i64, String, i32, Option<Vec<String>>)> = sqlx::query_as(
-            "SELECT DISTINCT u.id::bigint, u.pubsub_token, au.role, cr.permissions::text[]
+            "SELECT DISTINCT u.id::bigint, u.pubsub_token, au.role, CASE WHEN au.custom_role_id IS NULL THEN NULL ELSE COALESCE(cr.permissions::text[], ARRAY[]::text[]) END
              FROM users u
              JOIN account_users au ON au.user_id = u.id AND au.account_id = $1
-             LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id
+             LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id AND cr.account_id = au.account_id
              WHERE u.pubsub_token IS NOT NULL AND (
                au.role = 1 OR u.id IN (SELECT user_id FROM inbox_members WHERE inbox_id = $2)
              )",
@@ -848,6 +848,21 @@ mod tests {
             Some(9),
             None,
             false
+        ));
+    }
+
+    #[test]
+    fn empty_custom_role_has_no_unassigned_access() {
+        assert!(!agent_permitted_for_conversation(
+            Some(&[]),
+            0,
+            7,
+            None,
+            None,
+            false
+        ));
+        assert!(agent_permitted_for_conversation(
+            None, 0, 7, None, None, false
         ));
     }
 

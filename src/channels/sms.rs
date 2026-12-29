@@ -457,11 +457,11 @@ async fn incoming(st: &AppState, ch: &SmsChannel, msg: &Value) -> Result<(), Api
                     )
                     .await
                     {
-                        tracing::warn!(url = trimmed, error = ?e, "sms media attach failed");
+                        tracing::warn!(error = ?e, "sms media attach failed");
                     }
                 }
-                Err(e) => {
-                    tracing::warn!(url = trimmed, error = %e, "sms media fetch failed");
+                Err(_) => {
+                    tracing::warn!("sms media fetch failed");
                 }
             }
         }

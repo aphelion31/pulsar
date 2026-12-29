@@ -566,6 +566,7 @@ async fn widget_add_participant_to_meeting(
         .get("x-auth-token")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(ApiError::unauthorized)?;
+    crate::widget::check_visitor(&st, Some(website_token), &headers).await?;
     let claims = decode_widget_token(auth_tok, inbox_id).ok_or_else(ApiError::unauthorized)?;
 
     let (contact_id, contact_name): (i64, Option<String>) = sqlx::query_as(

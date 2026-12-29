@@ -219,7 +219,9 @@ async fn verify_webhook(
     let expected = cfg["webhook_verify_token"].as_str().unwrap_or("");
     if q.get("hub.mode").map(String::as_str) != Some("subscribe")
         || expected.is_empty()
-        || q.get("hub.verify_token").map(String::as_str) != Some(expected)
+        || !q
+            .get("hub.verify_token")
+            .is_some_and(|token| crate::mfa::ct_eq(token.as_bytes(), expected.as_bytes()))
     {
         return Ok(StatusCode::FORBIDDEN.into_response());
     }

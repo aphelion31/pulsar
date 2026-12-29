@@ -697,7 +697,7 @@ async fn applied_metrics(
 }
 
 fn csv_cell(v: &str) -> String {
-    let safe = if v.starts_with(['=', '+', '-', '@']) {
+    let safe = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{v}")
     } else {
         v.to_string()

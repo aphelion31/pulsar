@@ -89,12 +89,15 @@ async fn auth(
         .or_else(|_| std::env::var("STRIPE_CLIENT_ID"))
         .unwrap_or_default();
     let livemode = std::env::var("STRIPE_LIVEMODE").is_ok_and(|v| v == "true" || v == "1");
-    let state = sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "user_id": user.id,
-        "livemode": livemode,
-        "exp": chrono::Utc::now().timestamp() + 1800,
-    }));
+    let state = sign_oauth_claims(
+        "stripe_oauth",
+        &json!({
+            "account_id": account_id,
+            "user_id": user.id,
+            "livemode": livemode,
+            "exp": chrono::Utc::now().timestamp() + 1800,
+        }),
+    );
     let base = st.frontend_url.trim_end_matches('/');
     let qs = {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
@@ -127,7 +130,10 @@ async fn callback(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let base = st.frontend_url.trim_end_matches('/');
-    let Some(claims) = q.get("state").and_then(|s| verify_oauth_claims(s)) else {
+    let Some(claims) = q
+        .get("state")
+        .and_then(|s| verify_oauth_claims("stripe_oauth", s))
+    else {
         return Redirect::temporary(base).into_response();
     };
     let Some(account_id) = claims["account_id"].as_i64() else {
@@ -446,6 +452,12 @@ fn verify_stripe_sig(secret: &str, hdr: &str, body: &[u8]) -> bool {
             v1 = v;
         }
     }
+    let Ok(timestamp) = ts.parse::<i64>() else {
+        return false;
+    };
+    if chrono::Utc::now().timestamp().abs_diff(timestamp) > 300 {
+        return false;
+    }
     let Ok(sig_bytes) = hex::decode(v1) else {
         return false;
     };
@@ -525,4 +537,26 @@ async fn enterprise_stripe_webhook(
         .await;
     }
     StatusCode::OK
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+
+    #[test]
+    fn stripe_rejects_replayed_signatures() {
+        let body = b"event";
+        let now = chrono::Utc::now().timestamp();
+        let header = |timestamp: i64| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+            mac.update(format!("{timestamp}.event").as_bytes());
+            format!(
+                "t={timestamp},v1={}",
+                hex::encode(mac.finalize().into_bytes())
+            )
+        };
+        assert!(verify_stripe_sig("secret", &header(now), body));
+        assert!(!verify_stripe_sig("secret", &header(now - 301), body));
+        assert!(!verify_stripe_sig("secret", &header(now + 301), body));
+    }
 }

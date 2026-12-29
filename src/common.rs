@@ -249,7 +249,7 @@ pub async fn require_account(
     account_id: i64,
 ) -> Result<AccountUser, ApiError> {
     let role: Option<(i32, Option<Vec<String>>, bool)> = sqlx::query_as(
-        "SELECT COALESCE(au.role,0), cr.permissions,
+        "SELECT COALESCE(au.role,0), CASE WHEN au.custom_role_id IS NULL THEN NULL ELSE COALESCE(cr.permissions, ARRAY[]::text[]) END,
                 COALESCE(a.settings->>'enforce_mfa', 'false') = 'true' AND u.otp_required_for_login IS NOT TRUE
          FROM account_users au
          JOIN accounts a ON a.id = au.account_id
@@ -318,8 +318,8 @@ pub fn now() -> chrono::NaiveDateTime {
     chrono::Utc::now().naive_utc()
 }
 
-/// Sign arbitrary JSON claims for OAuth state without touching jsonwebtoken's CryptoProvider.
-pub(crate) fn sign_oauth_claims(claims: &Value) -> String {
+/// Sign JSON claims for one purpose. A token is only valid for the purpose it was signed for.
+pub(crate) fn sign_oauth_claims(purpose: &str, claims: &Value) -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     use sha2_compat::Sha256;
@@ -329,13 +329,15 @@ pub(crate) fn sign_oauth_claims(claims: &Value) -> String {
     let body = serde_json::to_vec(claims).unwrap_or_default();
     let payload_b64 = URL_SAFE_NO_PAD.encode(&body);
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(purpose.as_bytes());
+    mac.update(b"\0");
     mac.update(payload_b64.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{payload_b64}.{sig_b64}")
 }
 
 /// Verify HMAC signature and `exp` on an OAuth state token signed by `sign_oauth_claims`.
-pub(crate) fn verify_oauth_claims(token: &str) -> Option<Value> {
+pub(crate) fn verify_oauth_claims(purpose: &str, token: &str) -> Option<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     use sha2_compat::Sha256;
@@ -345,6 +347,8 @@ pub(crate) fn verify_oauth_claims(token: &str) -> Option<Value> {
     let secret =
         std::env::var("SECRET_KEY_BASE").unwrap_or_else(|_| "pulsar-dev-secret-change-me".into());
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(purpose.as_bytes());
+    mac.update(b"\0");
     mac.update(payload_b64.as_bytes());
     mac.verify_slice(&sig).ok()?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
@@ -413,7 +417,7 @@ pub(crate) fn start_connection_oauth(
     claims["provider"] = json!(provider);
     claims["exp"] = json!(chrono::Utc::now().timestamp() + CONNECTION_OAUTH_TTL);
     (
-        sign_oauth_claims(&claims),
+        sign_oauth_claims(&format!("connection_oauth:{provider}"), &claims),
         oauth_browser_cookie(provider, &nonce, CONNECTION_OAUTH_TTL, frontend),
     )
 }
@@ -425,7 +429,7 @@ pub(crate) fn connection_oauth_claims(
 ) -> Option<Value> {
     let cookie =
         crate::super_admin::cookie_value(headers, &format!("pulsar_{provider}_connection_state"))?;
-    let claims = verify_oauth_claims(state?)?;
+    let claims = verify_oauth_claims(&format!("connection_oauth:{provider}"), state?)?;
     let digest = claims["browser"].as_str()?;
     let expiration = claims["exp"].as_i64()?;
     if claims["provider"].as_str()? != provider
@@ -488,13 +492,21 @@ mod upstream_guard_tests {
     }
 
     #[test]
+    fn signed_claims_are_separated_by_purpose() {
+        let claims = json!({"exp": chrono::Utc::now().timestamp() + 60});
+        let token = sign_oauth_claims("one", &claims);
+        assert_eq!(verify_oauth_claims("one", &token), Some(claims));
+        assert!(verify_oauth_claims("two", &token).is_none());
+    }
+
+    #[test]
     fn signed_claims_require_an_expiry() {
         for claims in [json!({}), json!({"exp": "invalid"}), json!({"exp": 0})] {
-            assert!(verify_oauth_claims(&sign_oauth_claims(&claims)).is_none());
+            assert!(verify_oauth_claims("test", &sign_oauth_claims("test", &claims)).is_none());
         }
         let claims = json!({"exp": chrono::Utc::now().timestamp() + 60});
         assert_eq!(
-            verify_oauth_claims(&sign_oauth_claims(&claims)),
+            verify_oauth_claims("test", &sign_oauth_claims("test", &claims)),
             Some(claims)
         );
     }

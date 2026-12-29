@@ -4194,11 +4194,14 @@ async fn mcp_servers_auth_url(
         .require_admin()?;
     let srv = mcp_server_json(&st.db, account_id, id).await?;
     let url = srv["url"].as_str().unwrap_or("");
-    let state = sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "mcp_server_id": id,
-        "exp": chrono::Utc::now().timestamp() + 600,
-    }));
+    let state = sign_oauth_claims(
+        "mcp_oauth",
+        &json!({
+            "account_id": account_id,
+            "mcp_server_id": id,
+            "exp": chrono::Utc::now().timestamp() + 600,
+        }),
+    );
     let callback = format!(
         "{}/captain/mcp/callback",
         st.frontend_url.trim_end_matches('/')
@@ -4224,7 +4227,11 @@ async fn mcp_oauth_callback(
     State(st): State<AppState>,
     Query(q): Query<McpCallbackQuery>,
 ) -> Response {
-    let Some(claims) = q.state.as_deref().and_then(verify_oauth_claims) else {
+    let Some(claims) = q
+        .state
+        .as_deref()
+        .and_then(|s| verify_oauth_claims("mcp_oauth", s))
+    else {
         return Redirect::to("/app").into_response();
     };
     let Some(account_id) = claims["account_id"].as_i64() else {
@@ -5229,7 +5236,7 @@ async fn task_follow_up(
 fn verify_firecrawl_token(assistant_id: i64, account_id: i64, token: &str) -> bool {
     if let Ok(env_secret) = std::env::var("FIRECRAWL_WEBHOOK_SECRET")
         && !env_secret.is_empty()
-        && token == env_secret
+        && crate::mfa::ct_eq(token.as_bytes(), env_secret.as_bytes())
     {
         return true;
     }
@@ -5238,7 +5245,7 @@ fn verify_firecrawl_token(assistant_id: i64, account_id: i64, token: &str) -> bo
     let expected = hex::encode(Sha256::digest(
         format!("{secret}:firecrawl:{assistant_id}:{account_id}").as_bytes(),
     ));
-    token == expected
+    crate::mfa::ct_eq(token.as_bytes(), expected.as_bytes())
 }
 
 async fn firecrawl_webhook(

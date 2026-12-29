@@ -523,7 +523,7 @@ async fn csat_metrics(
 
 /// CSVSafe: quote every cell, double embedded quotes, and prefix formula-leading cells with `'`.
 fn csv_cell(s: &str) -> String {
-    let s = if s.starts_with(['=', '+', '-', '@']) {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{s}")
     } else {
         s.to_string()

@@ -508,18 +508,28 @@ async fn bot_reset_token(
     Path((a, id)): Path<(i64, i64)>,
 ) -> ApiResult {
     require_account(&st.db, &user, a).await?.require_admin()?;
-    bot_get(&st, a, id, true).await?;
+    let owned: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_bots WHERE account_id=$1 AND id=$2)")
+            .bind(a)
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    if !owned {
+        return Err(ApiError::not_found());
+    }
     let token = secure_token();
-    let n = sqlx::query("UPDATE access_tokens SET token=$2, updated_at=now() WHERE owner_type='AgentBot' AND owner_id=$1")
+    let n = sqlx::query("UPDATE access_tokens SET token=$2, updated_at=now() WHERE owner_type='AgentBot' AND owner_id=$1 AND EXISTS (SELECT 1 FROM agent_bots WHERE id=$1 AND account_id=$3)")
         .bind(id)
         .bind(&token)
+        .bind(a)
         .execute(&st.db)
         .await?
         .rows_affected();
     if n == 0 {
-        sqlx::query("INSERT INTO access_tokens(owner_type,owner_id,token,created_at,updated_at) VALUES('AgentBot',$1,$2,now(),now())")
+        sqlx::query("INSERT INTO access_tokens(owner_type,owner_id,token,created_at,updated_at) SELECT 'AgentBot',id,$2,now(),now() FROM agent_bots WHERE id=$1 AND account_id=$3")
             .bind(id)
             .bind(&token)
+            .bind(a)
             .execute(&st.db)
             .await?;
     }

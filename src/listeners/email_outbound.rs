@@ -5,10 +5,23 @@ use lettre::{
         Mailbox,
         header::{InReplyTo, References},
     },
-    transport::smtp::authentication::Credentials,
+    transport::smtp::{
+        authentication::Credentials,
+        client::{Tls, TlsParameters},
+    },
 };
 use serde_json::Value;
 use sqlx::Row;
+
+fn smtp_tls(host: &str, ssl: bool, starttls: bool) -> anyhow::Result<Tls> {
+    Ok(if ssl {
+        Tls::Wrapper(TlsParameters::new(host.to_owned())?)
+    } else if starttls {
+        Tls::Required(TlsParameters::new(host.to_owned())?)
+    } else {
+        Tls::None
+    })
+}
 
 fn headers(
     uuid: &str,
@@ -99,7 +112,10 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             .unwrap_or_else(|_| "587".into())
             .parse()?
     };
-    let _resolved = crate::email_inbound::resolve_mail_host(&host, port).await?;
+    let resolved = crate::email_inbound::resolve_mail_host(&host, port).await?;
+    let probe = crate::email_inbound::connect_mail_tcp(&resolved, &host, port).await?;
+    let ip = probe.peer_addr()?.ip().to_string();
+    drop(probe);
     let login = if enabled {
         r.try_get::<Option<String>, _>("smtp_login")?
             .unwrap_or_default()
@@ -152,14 +168,9 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             r.try_get::<Option<String>, _>("content")?
                 .unwrap_or_default(),
         )?;
-    let mut builder = if ssl {
-        AsyncSmtpTransport::<Tokio1Executor>::relay(&host)?
-    } else if starttls {
-        AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)?
-    } else {
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host)
-    }
-    .port(port);
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&ip)
+        .port(port)
+        .tls(smtp_tls(&host, ssl, starttls)?);
     if !login.is_empty() {
         builder = builder.credentials(Credentials::new(login, password));
     }
@@ -171,6 +182,29 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smtp_tls_modes_match_existing_transport() {
+        match smtp_tls("mail.example.com", true, false).unwrap() {
+            Tls::Wrapper(params) => assert_eq!(params.domain(), "mail.example.com"),
+            _ => panic!("expected TLS wrapper"),
+        }
+        match smtp_tls("mail.example.com", false, true).unwrap() {
+            Tls::Required(params) => assert_eq!(params.domain(), "mail.example.com"),
+            _ => panic!("expected STARTTLS"),
+        }
+        assert!(matches!(
+            smtp_tls("mail.example.com", true, true).unwrap(),
+            lettre::transport::smtp::client::Tls::Wrapper(_)
+        ));
+        assert!(matches!(
+            smtp_tls("mail.example.com", false, true).unwrap(),
+            lettre::transport::smtp::client::Tls::Required(_)
+        ));
+        assert!(matches!(
+            smtp_tls("mail.example.com", false, false).unwrap(),
+            lettre::transport::smtp::client::Tls::None
+        ));
+    }
     #[test]
     fn threading_headers() {
         let (id, reply, refs) = headers(

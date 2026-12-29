@@ -319,7 +319,10 @@ async fn verify_webhook(Query(q): Query<HashMap<String, String>>) -> Response {
     let token = q.get("hub.verify_token").map(String::as_str);
     let challenge = q.get("hub.challenge").cloned().unwrap_or_default();
     let expected = std::env::var("FB_VERIFY_TOKEN").unwrap_or_default();
-    if mode == Some("subscribe") && !expected.is_empty() && token == Some(expected.as_str()) {
+    if mode == Some("subscribe")
+        && !expected.is_empty()
+        && token.is_some_and(|token| crate::mfa::ct_eq(token.as_bytes(), expected.as_bytes()))
+    {
         (StatusCode::OK, challenge).into_response()
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -562,7 +565,8 @@ async fn send_outbound(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body_bytes)
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = resp.status();
     let bytes = resp.bytes().await.unwrap_or_default();
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);

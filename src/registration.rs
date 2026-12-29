@@ -69,6 +69,11 @@ async fn issue_token(
         .and_then(|t| t.as_object().cloned())
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
+    let mut dropped: Vec<String> = tokens
+        .iter()
+        .filter(|(_, v)| v["expiry"].as_i64().unwrap_or(0) <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
     tokens.retain(|_, v| v["expiry"].as_i64().unwrap_or(0) > now);
     while tokens.len() >= MAX_DEVICES {
         let oldest = tokens
@@ -76,16 +81,17 @@ async fn issue_token(
             .min_by_key(|(_, v)| v["expiry"].as_i64().unwrap_or(0))
             .map(|(k, _)| k.clone());
         match oldest {
-            Some(k) => tokens.remove(&k),
+            Some(k) => {
+                tokens.remove(&k);
+                dropped.push(k);
+            }
             None => break,
         };
     }
-    tokens.insert(
-        client.clone(),
-        json!({ "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() }),
-    );
-    sqlx::query("UPDATE users SET tokens = $1::json, updated_at = now() WHERE id = $2")
-        .bind(Value::Object(tokens))
+    let new_token = json!({ (client.clone()): { "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() } });
+    sqlx::query("UPDATE users SET tokens = ((CASE WHEN jsonb_typeof(tokens::jsonb) = 'object' THEN tokens::jsonb ELSE '{}'::jsonb END - $1::text[]) || $2::jsonb)::json, updated_at = now() WHERE id = $3")
+        .bind(dropped)
+        .bind(new_token)
         .bind(user_id)
         .execute(db)
         .await?;
