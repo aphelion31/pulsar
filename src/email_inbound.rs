@@ -3,6 +3,7 @@
 //! fetch_imap_emails_job.rb, app/services/imap/base_fetch_email_service.rb,
 //! app/services/imap/fetch_email_service.rb and app/mailboxes/imap/imap_mailbox.rb.
 
+use crate::tenant::Db;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +24,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use futures::StreamExt;
 use mail_parser::{MessageParser, TextList};
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, rustls};
 
@@ -632,7 +632,7 @@ pub(crate) async fn ingest_raw(
 
 /// Contact lookup by lower(email) in the account, then contact_inbox keyed by sender email (Chatwoot from_email + ContactInboxWithContactBuilder).
 async fn find_or_create_contact(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     sender: &str,
@@ -684,7 +684,7 @@ async fn find_or_create_contact(
 
 /// Reply lookup: In-Reply-To / References matching an existing message source_id in this inbox reuses its conversation.
 async fn find_or_create_conversation(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
     contact_id: i64,
@@ -851,7 +851,7 @@ mod live {
             .connect(&url)
             .await?;
         let st = AppState {
-            db: db.clone(),
+            db: crate::tenant::Db::new(db.clone(), false),
             hub: crate::cable::Hub::default(),
             public_dir: std::path::PathBuf::new(),
             frontend_url: String::new(),
@@ -976,7 +976,7 @@ async fn inbound_auth(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-async fn find_email_channel(db: &PgPool, candidates: &[String]) -> Option<(i64, i64)> {
+async fn find_email_channel(db: &Db, candidates: &[String]) -> Option<(i64, i64)> {
     let lower: Vec<String> = candidates
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())

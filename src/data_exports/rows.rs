@@ -1,10 +1,11 @@
 //! Conversation CSV row loading, measurements, and transcript JSONL formatting.
 
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::ApiError;
 
@@ -140,7 +141,7 @@ struct ConvCoreRow {
 
 /// Load and project requested columns for `ids`, preserving exact input ID order and skipping deleted rows.
 pub async fn load_conversation_rows(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     ids: &[i64],
     columns: &[String],
@@ -675,7 +676,7 @@ fn project_details(ct: &str, attrs: &Value) -> Value {
 }
 
 async fn resolve_senders(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     msgs: &[TranscriptMessageRow],
 ) -> Result<HashMap<(String, i64), Option<String>>, ApiError> {
@@ -724,8 +725,9 @@ async fn resolve_senders(
     }
     if !bots.is_empty() {
         let rows: Vec<(i64, Option<String>)> =
-            sqlx::query_as("SELECT id::bigint, name FROM agent_bots WHERE id = ANY($1::bigint[])")
+            sqlx::query_as("SELECT id::bigint, name FROM agent_bots WHERE id = ANY($1::bigint[]) AND (account_id = $2 OR account_id IS NULL)")
                 .bind(&bots)
+                .bind(account_id)
                 .fetch_all(db)
                 .await?;
         for (id, name) in rows {
@@ -760,7 +762,7 @@ async fn resolve_senders(
 }
 
 pub async fn format_transcript_lines(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     msgs: &[TranscriptMessageRow],
 ) -> Result<Vec<String>, ApiError> {
@@ -779,10 +781,11 @@ pub async fn format_transcript_lines(
          LEFT JOIN active_storage_attachments asa
            ON asa.record_type = 'Attachment' AND asa.record_id = a.id AND asa.name = 'file'
          LEFT JOIN active_storage_blobs b ON b.id = asa.blob_id
-         WHERE a.message_id = ANY($1::int4[])
+         WHERE a.message_id = ANY($1::int4[]) AND a.account_id = $2
          ORDER BY a.id ASC",
     )
     .bind(&msg_ids)
+    .bind(account_id)
     .fetch_all(db)
     .await?;
 

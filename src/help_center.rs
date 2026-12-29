@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -8,7 +9,6 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use sqlx::PgPool;
 use std::collections::HashMap;
 
 pub fn routes() -> Router<AppState> {
@@ -147,7 +147,7 @@ fn valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         && !["search", "articles", "categories"].contains(&s)
 }
-async fn portal(db: &PgPool, account: i64, slug: &str) -> Result<Value, ApiError> {
+async fn portal(db: &Db, account: i64, slug: &str) -> Result<Value, ApiError> {
     Ok(
         sqlx::query_scalar("SELECT to_jsonb(p) FROM portals p WHERE account_id=$1 AND slug=$2")
             .bind(account)
@@ -184,7 +184,7 @@ impl IntoResponse for PublicPortalError {
     }
 }
 
-async fn public_portal_row(db: &PgPool, slug: &str) -> Result<Value, PublicPortalError> {
+async fn public_portal_row(db: &Db, slug: &str) -> Result<Value, PublicPortalError> {
     let (portal, status): (Value, Option<i32>) = sqlx::query_as(
         "SELECT to_jsonb(p), a.status FROM portals p JOIN accounts a ON a.id=p.account_id WHERE p.slug=$1 AND p.archived IS NOT TRUE",
     )
@@ -203,7 +203,7 @@ fn default_locale(p: &Value) -> &str {
     p["config"]["default_locale"].as_str().unwrap_or("en")
 }
 async fn portal_json(
-    db: &PgPool,
+    db: &Db,
     p: &Value,
     user: i64,
     count_articles: bool,
@@ -265,7 +265,7 @@ async fn portal_json(
     )
 }
 async fn category_json(
-    db: &PgPool,
+    db: &Db,
     c: &Value,
     locale: Option<&str>,
     public: bool,
@@ -300,7 +300,7 @@ async fn category_json(
     }
     Ok(out)
 }
-async fn article_json(db: &PgPool, a: &Value, public: bool) -> Result<Value, ApiError> {
+async fn article_json(db: &Db, a: &Value, public: bool) -> Result<Value, ApiError> {
     let category: Option<Value> =
         sqlx::query_scalar("SELECT to_jsonb(c) FROM categories c WHERE id=$1 AND portal_id=$2")
             .bind(a["category_id"].as_i64())
@@ -342,7 +342,7 @@ async fn article_json(db: &PgPool, a: &Value, public: bool) -> Result<Value, Api
     }
     Ok(out)
 }
-async fn public_portal_json(db: &PgPool, p: &Value) -> Result<Value, ApiError> {
+async fn public_portal_json(db: &Db, p: &Value) -> Result<Value, ApiError> {
     let rows: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 ORDER BY position",
     )
@@ -436,7 +436,7 @@ async fn portal_create(
 }
 // Only static, allowlisted identifiers enter these statements; values remain bound JSON.
 async fn update(
-    db: &PgPool,
+    db: &Db,
     table: &str,
     pid: i64,
     row_id: i64,
@@ -722,19 +722,22 @@ async fn portal_remove_locale(
         arr.retain(|v| v.as_str() != Some(locale.as_str()));
     }
     let mut tx = st.db.begin().await?;
-    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1 AND locale=$2)")
+    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1 AND locale=$2 AND account_id=$3)")
         .bind(pid)
         .bind(&locale)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2")
+    sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2 AND account_id=$3")
         .bind(pid)
         .bind(&locale)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM categories WHERE portal_id=$1 AND locale=$2")
+    sqlx::query("DELETE FROM categories WHERE portal_id=$1 AND locale=$2 AND account_id=$3")
         .bind(pid)
         .bind(&locale)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
     let updated: Value = sqlx::query_scalar(
@@ -886,7 +889,7 @@ fn validate_locale(p: &Value, locale: &str) -> Result<(), ApiError> {
 const CATEGORY_LINK_FIELDS: &[&str] = &["parent_category_id", "associated_category_id"];
 
 async fn validate_category_refs(
-    db: &PgPool,
+    db: &Db,
     portal: &Value,
     b: &Value,
     old: Option<&Value>,
@@ -914,7 +917,7 @@ async fn validate_category_refs(
     Ok(())
 }
 async fn update_category_extras(
-    db: &PgPool,
+    db: &Db,
     p: &Value,
     c: &Value,
     b: &Value,
@@ -1021,7 +1024,7 @@ async fn category_delete(
     tx.commit().await?;
     Ok(Json(json!({})))
 }
-async fn reorder(db: &PgPool, pid: i64, table: &str, body: &Value) -> Result<Value, ApiError> {
+async fn reorder(db: &Db, pid: i64, table: &str, body: &Value) -> Result<Value, ApiError> {
     let mut tx = db.begin().await?;
     let mut positions = serde_json::Map::new();
     if let Some(m) = body["positions_hash"].as_object() {
@@ -1127,7 +1130,7 @@ fn status_number(s: &str) -> Result<i32, ApiError> {
     }
 }
 async fn validate_article(
-    db: &PgPool,
+    db: &Db,
     p: &Value,
     b: &Value,
     old: Option<&Value>,
@@ -1218,7 +1221,7 @@ async fn validate_article(
     Ok(value)
 }
 async fn article_webhook_data(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     p: &Value,
     a: &Value,
@@ -1236,9 +1239,10 @@ async fn article_webhook_data(
     .await?;
     let category: Option<Value> = if let Some(cid) = a["category_id"].as_i64() {
         sqlx::query_scalar(
-            "SELECT jsonb_build_object('id', id, 'name', name, 'slug', slug, 'locale', locale) FROM categories WHERE id = $1",
+            "SELECT jsonb_build_object('id', id, 'name', name, 'slug', slug, 'locale', locale) FROM categories WHERE id = $1 AND account_id = $2",
         )
         .bind(cid)
+        .bind(account_id)
         .fetch_optional(db)
         .await?
     } else {
@@ -1310,7 +1314,7 @@ async fn article_create(
         json!({"payload":article_json(&st.db,&a,false).await?}),
     ))
 }
-async fn article_row(db: &PgPool, pid: i64, aid: i64) -> Result<Value, ApiError> {
+async fn article_row(db: &Db, pid: i64, aid: i64) -> Result<Value, ApiError> {
     Ok(
         sqlx::query_scalar("SELECT to_jsonb(a) FROM articles a WHERE id=$1 AND portal_id=$2")
             .bind(aid)
@@ -1440,8 +1444,9 @@ async fn article_delete(
     let p = portal(&st.db, account, &slug).await?;
     let old = article_row(&st.db, id(&p), aid).await.ok();
     let mut tx = st.db.begin().await?;
-    sqlx::query("DELETE FROM article_versions WHERE article_id=$1")
+    sqlx::query("DELETE FROM article_versions WHERE article_id=$1 AND account_id=$2")
         .bind(aid)
+        .bind(account)
         .execute(&mut *tx)
         .await?;
     sqlx::query("UPDATE articles SET associated_article_id=NULL WHERE associated_article_id=$1 AND portal_id=$2").bind(aid).bind(id(&p)).execute(&mut *tx).await?;
@@ -1485,7 +1490,7 @@ fn is_select_all(body: &Value) -> bool {
 }
 
 async fn resolve_bulk_article_ids(
-    db: &PgPool,
+    db: &Db,
     portal_id: i64,
     body: &Value,
 ) -> Result<(bool, Vec<i64>), ApiError> {
@@ -1558,7 +1563,7 @@ enum ArticleBulkAction {
 }
 
 async fn run_article_bulk_action(
-    db: &PgPool,
+    db: &Db,
     portal_id: i64,
     matched_ids: &[i64],
     action: ArticleBulkAction,
@@ -1865,11 +1870,12 @@ async fn articles_bulk_translate(
     let category_id = body["category_id"].as_i64();
     if let Some(cid) = category_id {
         let cat_ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM categories WHERE portal_id=$1 AND id=$2 AND locale=$3)",
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE portal_id=$1 AND id=$2 AND locale=$3 AND account_id=$4)",
         )
         .bind(pid)
         .bind(cid)
         .bind(locale)
+        .bind(account)
         .fetch_one(&st.db)
         .await?;
         if !cat_ok {
@@ -1880,9 +1886,10 @@ async fn articles_bulk_translate(
     let sources: Vec<Value> = if ids.is_empty() {
         Vec::new()
     } else {
-        sqlx::query_scalar("SELECT to_jsonb(a) FROM articles a WHERE portal_id=$1 AND id = ANY($2)")
+        sqlx::query_scalar("SELECT to_jsonb(a) FROM articles a WHERE portal_id=$1 AND id = ANY($2) AND account_id=$3")
             .bind(pid)
             .bind(&ids)
+            .bind(account)
             .fetch_all(&st.db)
             .await?
     };
@@ -1895,12 +1902,13 @@ async fn articles_bulk_translate(
         .collect();
     let existing: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(a) FROM articles a
-         WHERE portal_id=$1 AND locale=$2
+         WHERE portal_id=$1 AND locale=$2 AND account_id=$4
            AND (id = ANY($3) OR associated_article_id = ANY($3))",
     )
     .bind(pid)
     .bind(locale)
     .bind(&root_ids)
+    .bind(account)
     .fetch_all(&st.db)
     .await?;
     if existing
@@ -1930,22 +1938,24 @@ async fn articles_bulk_translate(
         let content = src["content"].as_str().unwrap_or("");
         let description = src["description"].as_str().unwrap_or("");
         let dup_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id::bigint FROM articles WHERE portal_id=$1 AND locale=$2 AND associated_article_id=$3 LIMIT 1",
+            "SELECT id::bigint FROM articles WHERE portal_id=$1 AND locale=$2 AND associated_article_id=$3 AND account_id=$4 LIMIT 1",
         )
         .bind(pid)
         .bind(locale)
         .bind(root_id)
+        .bind(account)
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(did) = dup_id {
             sqlx::query(
-                "UPDATE articles SET title=$2, content=$3, description=$4, category_id=COALESCE($5, category_id), updated_at=now() WHERE id=$1",
+                "UPDATE articles SET title=$2, content=$3, description=$4, category_id=COALESCE($5, category_id), updated_at=now() WHERE id=$1 AND account_id=$6",
             )
             .bind(did)
             .bind(title)
             .bind(content)
             .bind(description)
             .bind(category_id)
+            .bind(account)
             .execute(&mut *tx)
             .await?;
         } else {
@@ -2461,7 +2471,7 @@ async fn public_categories(
     Ok(resp)
 }
 async fn public_articles_impl(
-    db: &PgPool,
+    db: &Db,
     frontend_url: &str,
     headers: &HeaderMap,
     slug: &str,
@@ -3012,10 +3022,7 @@ async fn record_article_version(
     Ok(())
 }
 
-async fn ensure_article_version_history_enabled(
-    db: &PgPool,
-    account_id: i64,
-) -> Result<(), ApiError> {
+async fn ensure_article_version_history_enabled(db: &Db, account_id: i64) -> Result<(), ApiError> {
     if !crate::common::account_feature_enabled(db, account_id, "article_version_history").await? {
         return Err(ApiError::forbidden());
     }
@@ -3194,11 +3201,14 @@ mod tests {
     #[ignore = "requires PORTAL_TEST_DATABASE_URL for temporary tables"]
     async fn suspended_portal_public_handlers_return_uncacheable_empty_404() {
         let url = std::env::var("PORTAL_TEST_DATABASE_URL").expect("disposable test database URL");
-        let db = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .unwrap();
+        let db = crate::tenant::Db::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+            false,
+        );
         sqlx::query("CREATE TEMP TABLE accounts (id integer, status integer)")
             .execute(&db)
             .await

@@ -21,6 +21,7 @@ Commands run and what they showed (`cargo test`, `tools/smoke.sh`, `node tools/e
 - [ ] Branch is `PLR-<number>/<type>-<description>`, cut from `develop`
 - [ ] PR title follows Conventional Commits (`feat: ...`, `fix: ...`)
 - [ ] No AI co-author lines in commits (AI use may be disclosed here instead)
+- [ ] I have added a test that proves my fix works or my feature behaves as described
 - [ ] I have performed a self-review of my code
 - [ ] I have updated the documentation where needed
 - [ ] My changes generate no new warnings

@@ -1,5 +1,6 @@
 //! CE Slack integration account routes.
 use crate::common::*;
+use crate::tenant::Db;
 use axum::http::StatusCode;
 use axum::{
     Json, Router,
@@ -13,7 +14,6 @@ use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
-use sqlx::PgPool;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -78,7 +78,7 @@ pub fn public_routes() -> Router<AppState> {
         .route("/slack_uploads", get(slack_uploads_show))
 }
 
-async fn config(db: &PgPool, name: &str, default: &str) -> Result<String, ApiError> {
+async fn config(db: &Db, name: &str, default: &str) -> Result<String, ApiError> {
     let row: Option<(Value,)> =
         sqlx::query_as("SELECT serialized_value FROM installation_configs WHERE name=$1")
             .bind(name)
@@ -149,7 +149,7 @@ struct Hook {
     settings: Option<Value>,
     access_token: Option<String>,
 }
-async fn hook(db: &PgPool, account: i64) -> Result<Hook, ApiError> {
+async fn hook(db: &Db, account: i64) -> Result<Hook, ApiError> {
     Ok(sqlx::query_as("SELECT id,inbox_id,status,reference_id,settings,access_token FROM integrations_hooks WHERE account_id=$1 AND app_id='slack' ORDER BY id LIMIT 1").bind(account).fetch_one(db).await?)
 }
 fn hook_json(h: &Hook, account: i64, admin: bool) -> Value {
@@ -167,7 +167,7 @@ fn hook_json(h: &Hook, account: i64, admin: bool) -> Value {
     }
     value
 }
-pub(crate) async fn app(db: &PgPool, account: i64, admin: bool) -> Result<Value, ApiError> {
+pub(crate) async fn app(db: &Db, account: i64, admin: bool) -> Result<Value, ApiError> {
     let rows: Vec<Hook> = sqlx::query_as("SELECT id,inbox_id,status,reference_id,settings,access_token FROM integrations_hooks WHERE account_id=$1 AND app_id='slack' ORDER BY id").bind(account).fetch_all(db).await?;
     let mut hooks = Vec::new();
     for h in &rows {

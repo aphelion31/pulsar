@@ -1,12 +1,12 @@
 //! Installation config (Chatwoot installation_configs), health, and the 501 fallback.
 //! The dashboard itself is the React Router SPA in web/, served from main.rs.
+use crate::tenant::Db;
 use axum::{
     Json,
     extract::OriginalUri,
     response::{Html, IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
-use sqlx::PgPool;
 
 const GLOBAL_KEYS: &[&str] = &[
     "LOGO",
@@ -61,7 +61,7 @@ fn parse_serialized(v: &Value) -> Value {
     }
 }
 
-pub async fn global_config(db: &PgPool) -> Map<String, Value> {
+pub async fn global_config(db: &Db) -> Map<String, Value> {
     let defaults: Map<String, Value> =
         serde_json::from_str(include_str!("../installation_defaults.json")).unwrap();
     let rows: Vec<(String, Value)> =

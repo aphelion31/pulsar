@@ -10,6 +10,7 @@ const WT = process.env.WEBSITE_TOKEN;
   p.on('response', (r) => { if (r.url().includes('/api/') && r.status() >= 400) bad.push(`${r.status()} ${r.url().replace(BASE, '')}`); });
   p.on('pageerror', (e) => bad.push('JS ' + e.message));
   await p.goto(`${BASE}/widget?website_token=${WT}`);
+  await p.getByText('Start conversation').click(); await p.waitForTimeout(800);
   const text = `visitor says hi ${Date.now()}`;
   await p.getByLabel('Message', { exact: true }).fill(text);
   await p.getByRole('button', { name: 'Send message' }).click();

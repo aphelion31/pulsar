@@ -210,8 +210,9 @@ async fn inbox_create(
         .ok_or_else(|| ApiError::bad("assignment_policy_id is required"))?;
     policy(&st, a, pid).await?;
     let mut tx = st.db.begin().await?;
-    sqlx::query("SELECT id FROM inboxes WHERE id=$1 FOR UPDATE")
+    sqlx::query("SELECT id FROM inboxes WHERE id=$1 AND account_id=$2 FOR UPDATE")
         .bind(id)
+        .bind(a)
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM inbox_assignment_policies WHERE inbox_id=$1")

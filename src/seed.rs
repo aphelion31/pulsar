@@ -1,7 +1,7 @@
 //! `pulsar seed <email> <password> [account name]`: creates confirmed admin + account + API inbox.
-use sqlx::PgPool;
+use crate::tenant::Db;
 
-pub async fn run(db: &PgPool, args: &[String]) -> anyhow::Result<()> {
+pub async fn run(db: &Db, args: &[String]) -> anyhow::Result<()> {
     let email = args
         .first()
         .map(|s| s.to_lowercase())

@@ -1,11 +1,11 @@
 //! Proves that the customer in a conversation can read an email address, by emailing a one-time code they type
 //! back (Chatwoot Captain::EmailVerification). This is the only identity the Stripe tools trust.
 
+use crate::tenant::Db;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde_json::json;
 use sha2_compat::{Digest, Sha256};
-use sqlx::PgPool;
 
 use super::state::{self, HOUR, MINUTE};
 
@@ -24,10 +24,7 @@ pub(crate) struct Conversation {
     pub inbox_name: String,
 }
 
-pub(crate) async fn verified_email(
-    db: &PgPool,
-    conversation_id: i64,
-) -> sqlx::Result<Option<String>> {
+pub(crate) async fn verified_email(db: &Db, conversation_id: i64) -> sqlx::Result<Option<String>> {
     state::get(db, &format!("verified:{conversation_id}")).await
 }
 
@@ -56,11 +53,7 @@ fn stored_value(conversation_id: i64, email: &str, code: &str) -> String {
     json!({ "email": email, "digest": hex::encode(mac.finalize().into_bytes()) }).to_string()
 }
 
-pub(crate) async fn send_code(
-    db: &PgPool,
-    conv: &Conversation,
-    email: &str,
-) -> sqlx::Result<String> {
+pub(crate) async fn send_code(db: &Db, conv: &Conversation, email: &str) -> sqlx::Result<String> {
     let email = email.trim().to_lowercase();
     if !valid_email(&email) {
         return Ok(
@@ -131,7 +124,7 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-pub(crate) async fn verify(db: &PgPool, conv: &Conversation, typed: &str) -> sqlx::Result<String> {
+pub(crate) async fn verify(db: &Db, conv: &Conversation, typed: &str) -> sqlx::Result<String> {
     let code_key = format!("code:{}", conv.id);
     let Some(stored) = state::get(db, &code_key).await? else {
         return Ok("There is no active code. It may have expired. Send a new code first.".into());

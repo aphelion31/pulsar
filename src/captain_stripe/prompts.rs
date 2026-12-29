@@ -1,6 +1,7 @@
 //! The refund questions code writes: buttons in the website widget, and a numbered list plus a typed confirmation
 //! elsewhere. Also the handling of a tap, which is the only thing that sends a refund from the widget.
 
+use crate::tenant::Db;
 use serde_json::{Value, json};
 use sqlx::Row;
 
@@ -184,11 +185,7 @@ struct Tapped {
     conversation_id: i64,
 }
 
-async fn tapped(
-    db: &sqlx::PgPool,
-    account_id: i64,
-    message_id: i64,
-) -> sqlx::Result<Option<Tapped>> {
+async fn tapped(db: &Db, account_id: i64, message_id: i64) -> sqlx::Result<Option<Tapped>> {
     let row = sqlx::query(
         "SELECT conversation_id::bigint AS conversation_id, COALESCE(content_attributes::jsonb, '{}') AS content,
                 COALESCE(additional_attributes, '{}') AS additional
@@ -211,7 +208,7 @@ async fn tapped(
 /// The choice behind the tapped button, or None when the prompt expired or the value is not one of its buttons.
 /// Reading it removes the prompt, so it is answered once, and keeps the choice on the message for a redelivery.
 async fn take_choice(
-    db: &sqlx::PgPool,
+    db: &Db,
     account_id: i64,
     message_id: i64,
     value: Option<&str>,
@@ -501,7 +498,7 @@ fn confirmation_key(conversation_id: i64) -> String {
     format!("confirmation:{conversation_id}")
 }
 
-async fn read(db: &sqlx::PgPool, key: &str) -> Result<Option<Value>> {
+async fn read(db: &Db, key: &str) -> Result<Option<Value>> {
     Ok(state::get(db, key)
         .await?
         .and_then(|s| serde_json::from_str(&s).ok()))
