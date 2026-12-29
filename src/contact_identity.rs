@@ -2,13 +2,13 @@
 //! The default verifier strategy remains HMAC-only until widget/public API callers enable JWT.
 #![allow(dead_code)]
 
+use crate::tenant::Db;
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde_json::{Map, Value, json};
 use sha2_compat::{Digest, Sha256};
-use sqlx::PgPool;
 
 use crate::common::{ApiError, now};
 
@@ -287,13 +287,15 @@ pub fn verify(input: &VerifyInput<'_>, strategies: &[Strategy]) -> Proof {
 }
 
 pub async fn load_inbox_signing_secrets(
-    db: &PgPool,
+    db: &Db,
+    account_id: i64,
     inbox_id: i64,
 ) -> Result<Vec<String>, ApiError> {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT secret FROM contact_identity_signing_keys WHERE inbox_id = $1 ORDER BY id ASC",
+        "SELECT secret FROM contact_identity_signing_keys WHERE inbox_id = $1 AND account_id = $2 ORDER BY id ASC",
     )
     .bind(inbox_id)
+    .bind(account_id)
     .fetch_all(db)
     .await?;
 
@@ -304,7 +306,7 @@ pub async fn load_inbox_signing_secrets(
 }
 
 pub async fn create_signing_key(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     inbox_id: i64,
 ) -> Result<(i64, String), ApiError> {
@@ -322,9 +324,10 @@ pub async fn create_signing_key(
     }
 
     let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM contact_identity_signing_keys WHERE inbox_id = $1",
+        "SELECT COUNT(*)::bigint FROM contact_identity_signing_keys WHERE inbox_id = $1 AND account_id = $2",
     )
     .bind(inbox_id)
+    .bind(account_id)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -525,10 +528,7 @@ async fn load_contact_tx(
     .map_err(Into::into)
 }
 
-pub async fn verified_identify(
-    db: &PgPool,
-    params: VerifiedIdentifyParams,
-) -> Result<i64, ApiError> {
+pub async fn verified_identify(db: &Db, params: VerifiedIdentifyParams) -> Result<i64, ApiError> {
     if !VERIFICATION_SOURCES.contains(&params.source.as_str()) {
         return Err(ApiError::bad(format!(
             "Unknown verification source: {}",
@@ -631,9 +631,10 @@ pub async fn verified_identify(
                 }
             } else if o.identifier.as_deref().is_some_and(|s| !s.is_empty()) {
                 sqlx::query(
-                    "UPDATE contacts SET email = NULL, updated_at = now() WHERE id::bigint = $1",
+                    "UPDATE contacts SET email = NULL, updated_at = now() WHERE id::bigint = $1 AND account_id = $2::bigint",
                 )
                 .bind(o.id)
+                .bind(params.account_id)
                 .execute(&mut *tx)
                 .await?;
             } else {
@@ -680,9 +681,10 @@ pub async fn verified_identify(
                 }
             } else if o.identifier.as_deref().is_some_and(|s| !s.is_empty()) {
                 sqlx::query(
-                    "UPDATE contacts SET phone_number = NULL, updated_at = now() WHERE id::bigint = $1",
+                    "UPDATE contacts SET phone_number = NULL, updated_at = now() WHERE id::bigint = $1 AND account_id = $2::bigint",
                 )
                 .bind(o.id)
+                .bind(params.account_id)
                 .execute(&mut *tx)
                 .await?;
             } else {

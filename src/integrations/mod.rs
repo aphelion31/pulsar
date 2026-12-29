@@ -3,12 +3,13 @@ pub mod linear;
 pub mod notion;
 pub mod stripe;
 
+use crate::tenant::Db;
 use crate::{ar_encryption, common::ApiError};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 pub(crate) async fn load_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     app_id: &str,
 ) -> Result<Option<(i64, Option<String>, Option<String>, Value, i32)>, ApiError> {
@@ -37,7 +38,7 @@ pub(crate) async fn load_hook(
 }
 
 pub(crate) async fn upsert_hook(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     app_id: &str,
     access_token: &str,
@@ -59,12 +60,13 @@ pub(crate) async fn upsert_hook(
                  settings = (CASE WHEN $3 IS NOT NULL AND reference_id IS DISTINCT FROM $3
                      THEN COALESCE(settings, '{}'::jsonb) - 'captain' ELSE COALESCE(settings, '{}'::jsonb) END) || $4::jsonb,
                  updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1 AND account_id = $5",
         )
         .bind(id)
         .bind(&enc_token)
         .bind(reference_id)
         .bind(&settings)
+        .bind(account_id as i32)
         .execute(db)
         .await?;
         Ok(id)
@@ -84,11 +86,7 @@ pub(crate) async fn upsert_hook(
     }
 }
 
-pub(crate) async fn delete_hook(
-    db: &PgPool,
-    account_id: i64,
-    app_id: &str,
-) -> Result<(), ApiError> {
+pub(crate) async fn delete_hook(db: &Db, account_id: i64, app_id: &str) -> Result<(), ApiError> {
     sqlx::query("DELETE FROM integrations_hooks WHERE account_id = $1 AND app_id = $2")
         .bind(account_id as i32)
         .bind(app_id)

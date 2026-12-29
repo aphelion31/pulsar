@@ -2,6 +2,7 @@
 //! Mirrors chatwoot/enterprise/app/controllers/api/v1/accounts/{sla_policies,applied_slas}_controller.rb
 //! and enterprise/app/services/sla/evaluate_applied_sla_service.rb.
 
+use crate::tenant::Db;
 use std::collections::HashMap;
 
 use axum::{
@@ -13,7 +14,7 @@ use axum::{
 };
 use chrono::{Datelike, Duration, NaiveDateTime, TimeZone, Utc};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{
     common::{ApiError, ApiResult, AppState, CurrentUser, require_account, ts},
@@ -435,7 +436,7 @@ pub(crate) fn compute_due_at(
 }
 
 async fn load_inbox_working_hours(
-    db: &PgPool,
+    db: &Db,
     inbox_id: i64,
 ) -> Result<HashMap<i32, WorkingHourRow>, ApiError> {
     let rows: Vec<WorkingHourRow> = sqlx::query_as(
@@ -495,7 +496,7 @@ WHERE a.account_id = $1
   AND ($8::text IS NULL OR COALESCE(c.cached_label_list, '') LIKE '%' || $8 || '%')
 ";
 
-async fn sla_events_for(db: &PgPool, applied_sla_id: i64) -> Result<Vec<Value>, ApiError> {
+async fn sla_events_for(db: &Db, applied_sla_id: i64) -> Result<Vec<Value>, ApiError> {
     let rows: Vec<(
         i64,
         Option<i32>,
@@ -915,10 +916,11 @@ pub(crate) async fn evaluate_open_slas(st: &AppState) -> anyhow::Result<()> {
         if conv_status == 1 {
             let final_status = if sla_status == 0 { 1 } else { 2 };
             sqlx::query(
-                "UPDATE applied_slas SET sla_status = $2, completed_at = COALESCE(completed_at, now()), updated_at = now() WHERE id = $1",
+                "UPDATE applied_slas SET sla_status = $2, completed_at = COALESCE(completed_at, now()), updated_at = now() WHERE id = $1 AND account_id = $3",
             )
             .bind(id)
             .bind(final_status)
+            .bind(account_id)
             .execute(&st.db)
             .await?;
             sla_status = final_status;
@@ -935,7 +937,7 @@ pub(crate) async fn evaluate_open_slas(st: &AppState) -> anyhow::Result<()> {
 
 #[allow(clippy::too_many_arguments)]
 async fn record_sla_miss(
-    db: &PgPool,
+    db: &Db,
     applied_sla_id: i64,
     conversation_id: i64,
     account_id: i64,
@@ -946,11 +948,12 @@ async fn record_sla_miss(
     current_status: i32,
 ) -> anyhow::Result<i32> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sla_events WHERE applied_sla_id = $1 AND event_type = $2 AND meta = $3)",
+        "SELECT EXISTS(SELECT 1 FROM sla_events WHERE applied_sla_id = $1 AND event_type = $2 AND meta = $3 AND account_id = $4)",
     )
     .bind(applied_sla_id)
     .bind(event_type)
     .bind(&meta)
+    .bind(account_id)
     .fetch_one(db)
     .await?;
     if !exists {
@@ -969,8 +972,9 @@ async fn record_sla_miss(
         .await?;
     }
     if current_status != 3 {
-        sqlx::query("UPDATE applied_slas SET sla_status = 3, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE applied_slas SET sla_status = 3, updated_at = now() WHERE id = $1 AND account_id = $2")
             .bind(applied_sla_id)
+            .bind(account_id)
             .execute(db)
             .await?;
     }

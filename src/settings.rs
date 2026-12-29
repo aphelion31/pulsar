@@ -1,5 +1,6 @@
 //! Labels, canned responses, custom attributes, custom filters, notifications, notification settings,
 //! cache keys, search, working hours, branded email layout, and reporting events.
+use crate::tenant::Db;
 use std::collections::{HashMap, HashSet};
 
 use axum::{
@@ -439,7 +440,7 @@ impl Canned {
 }
 const CANNED_COLS: &str = "id::bigint AS id, account_id::bigint AS account_id, short_code, content, visibility, created_by_id, created_at, updated_at";
 
-async fn canned_files_batch(db: &sqlx::PgPool, ids: &[i64]) -> HashMap<i64, Vec<Value>> {
+async fn canned_files_batch(db: &Db, ids: &[i64]) -> HashMap<i64, Vec<Value>> {
     let mut out: HashMap<i64, Vec<Value>> = HashMap::new();
     if ids.is_empty() {
         return out;
@@ -472,7 +473,7 @@ async fn canned_files_batch(db: &sqlx::PgPool, ids: &[i64]) -> HashMap<i64, Vec<
 
 /// Parses and validates `files` signed IDs (#16840): absent -> `Ok(None)` (leave unchanged on update).
 async fn parse_canned_files(
-    db: &sqlx::PgPool,
+    db: &Db,
     account_id: i64,
     body: &Value,
 ) -> Result<Option<Vec<i64>>, ApiError> {
@@ -1157,7 +1158,7 @@ impl Notif {
 }
 
 async fn accessible_conversation_ids(
-    db: &sqlx::PgPool,
+    db: &Db,
     au: &AccountUser,
     conv_ids: &[i64],
 ) -> Result<HashSet<i64>, ApiError> {
@@ -1191,11 +1192,7 @@ async fn accessible_conversation_ids(
     Ok(rows.into_iter().collect())
 }
 
-async fn ensure_notif_accessible(
-    db: &sqlx::PgPool,
-    au: &AccountUser,
-    n: &Notif,
-) -> Result<(), ApiError> {
+async fn ensure_notif_accessible(db: &Db, au: &AccountUser, n: &Notif) -> Result<(), ApiError> {
     if n.primary_actor_type != "Conversation" {
         return Ok(());
     }
@@ -1989,10 +1986,11 @@ async fn branded_email_layout_update(
             .await?;
             if let Some(eid) = existing_id {
                 sqlx::query(
-                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1",
+                    "UPDATE email_templates SET body = $2, updated_at = now() WHERE id = $1 AND account_id = $3",
                 )
                 .bind(eid)
                 .bind(html)
+                .bind(account_id as i32)
                 .execute(&st.db)
                 .await?;
             } else {

@@ -1,6 +1,7 @@
 //! Refunds one payment of the verified customer, in full. The order matters: the marker is taken before the rules
 //! are checked, the rules are checked in code against Stripe's own data, and only then is the refund sent, once.
 
+use crate::tenant::Db;
 use serde_json::{Value, json};
 use sha2_compat::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,12 +55,12 @@ impl Marker {
         }
     }
 
-    async fn take(&self, db: &sqlx::PgPool) -> Result<bool> {
+    async fn take(&self, db: &Db) -> Result<bool> {
         Ok(state::set_nx(db, &self.key, &self.pending, PENDING_TTL).await?)
     }
 
     /// The result of an earlier request, or REQUEST_PENDING while unknown. None when there was none.
-    pub(crate) async fn earlier(&self, db: &sqlx::PgPool) -> Result<Option<String>> {
+    pub(crate) async fn earlier(&self, db: &Db) -> Result<Option<String>> {
         Ok(state::get(db, &self.key).await?.map(|stored| {
             serde_json::from_str::<Value>(&stored)
                 .ok()
@@ -68,7 +69,7 @@ impl Marker {
         }))
     }
 
-    async fn release(&self, db: &sqlx::PgPool) -> Result<()> {
+    async fn release(&self, db: &Db) -> Result<()> {
         state::delete_if_equals(db, &self.key, &self.pending).await?;
         Ok(())
     }

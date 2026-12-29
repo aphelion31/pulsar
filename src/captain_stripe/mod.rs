@@ -11,6 +11,7 @@ mod state;
 mod tools;
 mod verification;
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -21,7 +22,7 @@ use axum::{
 };
 use serde_json::{Map, Value, json};
 use sha2_compat::{Digest, Sha256};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::common::{ApiError, AppState, CurrentUser, account_feature_enabled, require_account};
 
@@ -157,7 +158,7 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// The settings of a connection Captain may use now: feature on, hook enabled, connection usable.
-    pub(crate) async fn active(db: &PgPool, account_id: i64) -> sqlx::Result<Option<Self>> {
+    pub(crate) async fn active(db: &Db, account_id: i64) -> sqlx::Result<Option<Self>> {
         if !available(db, account_id).await? {
             return Ok(None);
         }
@@ -261,7 +262,7 @@ impl Settings {
 
 /// Both features on and Stripe OAuth configured (Chatwoot `Integrations::App#stripe_enabled?`), so turning the
 /// Stripe integration off also stops Captain's reads and refunds.
-async fn available(db: &PgPool, account_id: i64) -> sqlx::Result<bool> {
+async fn available(db: &Db, account_id: i64) -> sqlx::Result<bool> {
     for feature in [FEATURE, "stripe_integration"] {
         let on = account_feature_enabled(db, account_id, feature)
             .await
@@ -284,7 +285,7 @@ fn settings_from(row: &sqlx::postgres::PgRow) -> sqlx::Result<Settings> {
     })
 }
 
-async fn load(db: &PgPool, account_id: i64) -> sqlx::Result<Option<Settings>> {
+async fn load(db: &Db, account_id: i64) -> sqlx::Result<Option<Settings>> {
     let row = sqlx::query(HOOK)
         .bind(account_id)
         .fetch_optional(db)

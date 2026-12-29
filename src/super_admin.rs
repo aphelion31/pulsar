@@ -1,5 +1,6 @@
 //! Installation onboarding and Super Admin management endpoints.
 //! Mirrors Chatwoot Installation::OnboardingController and SuperAdmin::* controllers.
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     extract::{FromRef, FromRequestParts, Path, Query, State},
@@ -9,7 +10,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{
     auth,
@@ -162,12 +163,12 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
 
 impl<S: Send + Sync> FromRequestParts<S> for SuperAdminUser
 where
-    PgPool: FromRef<S>,
+    crate::tenant::Db: FromRef<S>,
 {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let db = PgPool::from_ref(state);
+        let db = crate::tenant::Db::from_ref(state);
         let hdr = |k: &str| {
             parts
                 .headers
@@ -378,7 +379,7 @@ async fn super_admin_sign_in(
     Ok((headers, Json(json!({ "data": data }))).into_response())
 }
 
-async fn super_admin_logout(State(db): State<PgPool>, headers: HeaderMap) -> ApiResult<Response> {
+async fn super_admin_logout(State(db): State<Db>, headers: HeaderMap) -> ApiResult<Response> {
     if let (Some(client), Some(uid)) = (
         headers.get("client").and_then(|v| v.to_str().ok()),
         headers.get("uid").and_then(|v| v.to_str().ok()),
@@ -430,7 +431,7 @@ async fn onboarding_needed(db: &mut sqlx::PgConnection) -> Result<bool, ApiError
     Ok(flag.unwrap_or(true))
 }
 
-async fn onboarding_show(State(db): State<PgPool>, headers: HeaderMap) -> ApiResult<Response> {
+async fn onboarding_show(State(db): State<Db>, headers: HeaderMap) -> ApiResult<Response> {
     let needed = onboarding_needed(&mut *db.acquire().await?).await?;
     let wants_json = headers
         .get(header::ACCEPT)
@@ -560,7 +561,7 @@ async fn onboarding_create(
 // Dashboard & Instance Status
 // ============================================================================
 
-async fn dashboard_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn dashboard_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let accounts_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM accounts")
         .fetch_one(&db)
         .await?;
@@ -597,7 +598,7 @@ async fn dashboard_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiRe
     })))
 }
 
-async fn instance_status_show(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn instance_status_show(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let pg_version: String = sqlx::query_scalar("SELECT version()")
         .fetch_one(&db)
         .await
@@ -615,11 +616,11 @@ async fn instance_status_show(State(db): State<PgPool>, _sa: SuperAdminUser) -> 
     })))
 }
 
-async fn settings_show(State(db): State<PgPool>, sa: SuperAdminUser) -> ApiResult {
+async fn settings_show(State(db): State<Db>, sa: SuperAdminUser) -> ApiResult {
     dashboard_index(State(db), sa).await
 }
 
-async fn settings_refresh(State(db): State<PgPool>, sa: SuperAdminUser) -> ApiResult {
+async fn settings_refresh(State(db): State<Db>, sa: SuperAdminUser) -> ApiResult {
     instance_status_show(State(db), sa).await
 }
 
@@ -633,7 +634,7 @@ struct SearchQ {
     page: Option<i64>,
 }
 
-async fn account_summary_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn account_summary_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     let mut a = auth::account_json(db, id).await?;
     let row = sqlx::query(
         "SELECT limits, status,
@@ -668,7 +669,7 @@ async fn account_summary_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
 }
 
 async fn accounts_index(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Query(q): Query<SearchQ>,
 ) -> ApiResult {
@@ -704,7 +705,7 @@ async fn accounts_index(
 }
 
 async fn accounts_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -712,7 +713,7 @@ async fn accounts_show(
 }
 
 async fn accounts_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -763,7 +764,7 @@ async fn accounts_create(
 }
 
 async fn accounts_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -820,7 +821,7 @@ async fn accounts_update(
 }
 
 async fn accounts_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -836,7 +837,7 @@ async fn accounts_destroy(
 }
 
 async fn accounts_seed(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -906,10 +907,13 @@ async fn accounts_seed(
     .bind(contact_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1")
-        .bind(conv_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2",
+    )
+    .bind(conv_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         json!({ "ok": true, "account_id": id, "conversation_id": conv_id }),
@@ -927,7 +931,7 @@ async fn accounts_reset_cache(
     Ok(Json(json!({ "ok": true, "account_id": id })))
 }
 
-async fn user_summary_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn user_summary_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT id::bigint AS id, name, display_name, email, uid, \"type\", confirmed_at, created_at, sign_in_count
          FROM users WHERE id = $1::bigint",
@@ -952,7 +956,7 @@ async fn user_summary_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
 }
 
 async fn users_index(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Query(q): Query<SearchQ>,
 ) -> ApiResult {
@@ -985,16 +989,12 @@ async fn users_index(
     ))
 }
 
-async fn users_show(
-    State(db): State<PgPool>,
-    _sa: SuperAdminUser,
-    Path(id): Path<i64>,
-) -> ApiResult {
+async fn users_show(State(db): State<Db>, _sa: SuperAdminUser, Path(id): Path<i64>) -> ApiResult {
     Ok(Json(user_summary_json(&db, id).await?))
 }
 
 async fn users_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1043,7 +1043,7 @@ async fn users_create(
 }
 
 async fn users_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -1093,7 +1093,7 @@ async fn users_update(
 }
 
 async fn users_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1112,7 +1112,7 @@ async fn users_destroy(
 }
 
 async fn users_impersonate(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
@@ -1140,7 +1140,7 @@ async fn users_impersonate(
         .into_response())
 }
 
-async fn account_users_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn account_users_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let rows = sqlx::query(
         "SELECT au.id, au.account_id, au.user_id, au.role, a.name AS account_name, u.name AS user_name, u.email AS user_email
          FROM account_users au
@@ -1168,7 +1168,7 @@ async fn account_users_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> A
 }
 
 async fn account_users_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1205,7 +1205,7 @@ async fn account_users_create(
 }
 
 async fn account_users_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1224,11 +1224,11 @@ async fn account_users_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn search_accounts(st: State<PgPool>, sa: SuperAdminUser, q: Query<SearchQ>) -> ApiResult {
+async fn search_accounts(st: State<Db>, sa: SuperAdminUser, q: Query<SearchQ>) -> ApiResult {
     accounts_index(st, sa, q).await
 }
 
-async fn search_users(st: State<PgPool>, sa: SuperAdminUser, q: Query<SearchQ>) -> ApiResult {
+async fn search_users(st: State<Db>, sa: SuperAdminUser, q: Query<SearchQ>) -> ApiResult {
     users_index(st, sa, q).await
 }
 
@@ -1236,7 +1236,7 @@ async fn search_users(st: State<PgPool>, sa: SuperAdminUser, q: Query<SearchQ>) 
 // Agent Bots, Platform Apps, Platform Banners, Access Tokens
 // ============================================================================
 
-async fn agent_bots_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn agent_bots_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let rows = sqlx::query(
         "SELECT id, name, description, outgoing_url, account_id, bot_type FROM agent_bots ORDER BY id DESC LIMIT 100",
     )
@@ -1259,7 +1259,7 @@ async fn agent_bots_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiR
 }
 
 async fn agent_bots_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1281,7 +1281,7 @@ async fn agent_bots_show(
 }
 
 async fn agent_bots_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1309,7 +1309,7 @@ async fn agent_bots_create(
 }
 
 async fn agent_bots_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -1337,7 +1337,7 @@ async fn agent_bots_update(
 }
 
 async fn agent_bots_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1352,7 +1352,7 @@ async fn agent_bots_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn platform_app_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
+async fn platform_app_json(db: &Db, id: i64) -> Result<Value, ApiError> {
     let r = sqlx::query(
         "SELECT p.id, p.name, t.token, EXTRACT(EPOCH FROM p.created_at)::bigint AS created_at
          FROM platform_apps p
@@ -1371,7 +1371,7 @@ async fn platform_app_json(db: &PgPool, id: i64) -> Result<Value, ApiError> {
     }))
 }
 
-async fn platform_apps_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn platform_apps_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM platform_apps ORDER BY id DESC LIMIT 100")
             .fetch_all(&db)
@@ -1384,7 +1384,7 @@ async fn platform_apps_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> A
 }
 
 async fn platform_apps_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1392,7 +1392,7 @@ async fn platform_apps_show(
 }
 
 async fn platform_apps_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1426,7 +1426,7 @@ async fn platform_apps_create(
 }
 
 async fn platform_apps_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -1451,7 +1451,7 @@ async fn platform_apps_update(
 }
 
 async fn platform_apps_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1466,7 +1466,7 @@ async fn platform_apps_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn platform_banners_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn platform_banners_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let rows = sqlx::query(
         "SELECT id, title, banner_message, banner_type, active, video_url FROM platform_banners ORDER BY id DESC",
     )
@@ -1489,7 +1489,7 @@ async fn platform_banners_index(State(db): State<PgPool>, _sa: SuperAdminUser) -
 }
 
 async fn platform_banners_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1511,7 +1511,7 @@ async fn platform_banners_show(
 }
 
 async fn platform_banners_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1540,7 +1540,7 @@ async fn platform_banners_create(
 }
 
 async fn platform_banners_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -1571,7 +1571,7 @@ async fn platform_banners_update(
 }
 
 async fn platform_banners_destroy(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
@@ -1586,7 +1586,7 @@ async fn platform_banners_destroy(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn access_tokens_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn access_tokens_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let rows = sqlx::query(
         "SELECT id, owner_type, owner_id, token, EXTRACT(EPOCH FROM created_at)::bigint AS created_at
          FROM access_tokens ORDER BY id DESC LIMIT 200",
@@ -1651,7 +1651,7 @@ fn validate_installation_config_value(name: &str, val: &Value) -> Result<(), Api
     }
 }
 
-async fn installation_configs_index(State(db): State<PgPool>, _sa: SuperAdminUser) -> ApiResult {
+async fn installation_configs_index(State(db): State<Db>, _sa: SuperAdminUser) -> ApiResult {
     let rows = sqlx::query(
         "SELECT id, name, serialized_value, locked, EXTRACT(EPOCH FROM updated_at)::bigint AS updated_at
          FROM installation_configs ORDER BY name ASC",
@@ -1675,7 +1675,7 @@ async fn installation_configs_index(State(db): State<PgPool>, _sa: SuperAdminUse
 }
 
 async fn installation_configs_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> ApiResult {
@@ -1696,7 +1696,7 @@ async fn installation_configs_show(
 }
 
 async fn installation_configs_create(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {
@@ -1728,7 +1728,7 @@ async fn installation_configs_create(
 }
 
 async fn installation_configs_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
     Json(body): Json<Value>,
@@ -1830,7 +1830,7 @@ struct AppConfigQuery {
 }
 
 async fn app_config_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Query(q): Query<AppConfigQuery>,
 ) -> ApiResult {
@@ -1865,7 +1865,7 @@ async fn app_config_show(
 }
 
 async fn app_config_update(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     sa: SuperAdminUser,
     Query(q): Query<AppConfigQuery>,
     Json(body): Json<Value>,
@@ -1910,7 +1910,7 @@ struct DiagQuery {
 }
 
 async fn user_diagnostics_show(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Query(q): Query<DiagQuery>,
     body: Option<Json<Value>>,
@@ -1994,7 +1994,7 @@ async fn user_diagnostics_show(
 }
 
 async fn user_diagnostics_destroy_subscriptions(
-    State(db): State<PgPool>,
+    State(db): State<Db>,
     _sa: SuperAdminUser,
     Json(body): Json<Value>,
 ) -> ApiResult {

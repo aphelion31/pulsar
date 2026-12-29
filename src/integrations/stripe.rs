@@ -3,6 +3,7 @@
 //! stripe/callbacks_controller.rb, webhooks/stripe_app_controller.rb,
 //! and chatwoot/app/services/integrations/stripe/*.rb.
 
+use crate::tenant::Db;
 use axum::{
     Json, Router,
     body::Bytes,
@@ -206,7 +207,7 @@ pub(crate) fn app_livemode() -> Option<bool> {
     }
 }
 
-pub(crate) async fn mark_reauthorization_required(db: &sqlx::PgPool, account_id: i64) {
+pub(crate) async fn mark_reauthorization_required(db: &Db, account_id: i64) {
     if let Err(error) = sqlx::query(
         "UPDATE integrations_hooks SET settings = COALESCE(settings, '{}'::jsonb) || '{\"reauthorization_required\": true}', updated_at = now()
          WHERE account_id = $1 AND app_id = 'stripe'",
@@ -221,10 +222,7 @@ pub(crate) async fn mark_reauthorization_required(db: &sqlx::PgPool, account_id:
 
 /// The access token of the account's connection. Chatwoot stores Stripe App credentials as JSON with a short-lived
 /// token, which is refreshed here; Pulsar's own connections store the token itself. None when it cannot be used.
-pub(crate) async fn api_token(
-    db: &sqlx::PgPool,
-    account_id: i64,
-) -> anyhow::Result<Option<String>> {
+pub(crate) async fn api_token(db: &Db, account_id: i64) -> anyhow::Result<Option<String>> {
     let mut tx = db.begin().await?;
     // The row lock keeps two requests from spending the same refresh token
     let stored: Option<Option<String>> = sqlx::query_scalar(

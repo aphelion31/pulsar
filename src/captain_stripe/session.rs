@@ -1,6 +1,7 @@
 //! One use of the account's Stripe connection for the customer who verified an email in a conversation. Everything
 //! read or changed goes through the customers found here: no caller passes a customer ID or an email.
 
+use crate::tenant::Db;
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio::sync::OnceCell;
@@ -41,7 +42,7 @@ pub(crate) struct Conv {
 }
 
 impl Conv {
-    pub(crate) async fn load(db: &sqlx::PgPool, account_id: i64, id: i64) -> sqlx::Result<Self> {
+    pub(crate) async fn load(db: &Db, account_id: i64, id: i64) -> sqlx::Result<Self> {
         let r = sqlx::query(
             "SELECT c.id::bigint AS id, c.account_id::bigint AS account_id, c.display_id::bigint AS display_id,
                     c.status, c.assignee_id::bigint AS assignee_id,

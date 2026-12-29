@@ -1,5 +1,6 @@
 //! Async export execution, chunked conversation staging/assembly, notification, expiry & recovery.
 
+use crate::tenant::Db;
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -10,7 +11,7 @@ use std::{
 
 use chrono::{NaiveDateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::Row;
 
 use crate::{
     common::{ApiError, AppState},
@@ -61,7 +62,7 @@ pub fn spawn_export_job(st: AppState, export_id: i64, run_id: String, data_type:
 }
 
 async fn check_owner_and_access(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
 ) -> Result<(i64, Option<i64>, String, Value, bool), Option<String>> {
@@ -104,7 +105,7 @@ async fn check_owner_and_access(
 }
 
 async fn mark_export_failed(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     error_message: &str,
@@ -142,7 +143,7 @@ async fn mark_export_failed(
 }
 
 async fn publish_export_file(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     data_type: &str,
@@ -262,7 +263,7 @@ async fn run_contact_export(st: &AppState, export_id: i64, run_id: &str) {
 }
 
 async fn execute_contact_export(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     account_id: i64,
@@ -539,7 +540,7 @@ async fn execute_conversation_export(
 }
 
 async fn batch_selection(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     account_id: i64,
@@ -628,7 +629,7 @@ async fn batch_selection(
 
 #[allow(clippy::too_many_arguments)]
 async fn process_single_batch(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     account_id: i64,
@@ -951,7 +952,7 @@ fn decode_transcript_row(r: &sqlx::postgres::PgRow) -> Result<TranscriptMessageR
 }
 
 async fn fetch_conv_messages(
-    db: &PgPool,
+    db: &Db,
     account_id: i64,
     conv_id: i64,
     cursor: Option<(NaiveDateTime, i64)>,
@@ -1001,7 +1002,7 @@ async fn fetch_conv_messages(
 }
 
 async fn touch_heartbeat(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     last_beat: &mut Instant,
@@ -1026,7 +1027,7 @@ async fn touch_heartbeat(
 }
 
 async fn assemble_and_publish(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: &str,
     account_id: i64,
@@ -1201,7 +1202,7 @@ async fn assemble_and_publish(
 }
 
 pub async fn cleanup_export_run(
-    db: &PgPool,
+    db: &Db,
     export_id: i64,
     run_id: Option<&str>,
 ) -> Result<(), ApiError> {

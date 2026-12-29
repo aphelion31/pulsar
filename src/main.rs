@@ -42,6 +42,7 @@ mod sla;
 mod slack;
 mod storage;
 mod super_admin;
+mod tenant;
 mod voice;
 mod web;
 mod web_push;
@@ -253,7 +254,7 @@ async fn enterprise_topup_options(
 }
 
 async fn resolve_billing_help(
-    db: &sqlx::PgPool,
+    db: &tenant::Db,
     account_id: i64,
     user_id: i64,
 ) -> Result<Option<String>, common::ApiError> {
@@ -602,6 +603,7 @@ pub fn app(state: AppState) -> Router {
         .route_service("/sdk.js", ServeFile::new(web_dir.join("sdk.js")))
         .route_service("/sw.js", ServeFile::new(web_dir.join("sw.js")))
         // Negotiated via Accept-Encoding; skips tiny bodies, images and SSE/ws upgrades by default.
+        .layer(axum::middleware::from_fn(tenant::scope_account))
         .layer(tower_http::compression::CompressionLayer::new())
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
@@ -629,7 +631,7 @@ async fn main() -> anyhow::Result<()> {
             })
             .connect(&url)
             .await?;
-        return reports::year_in_review_task(&db, &args[2..]).await;
+        return reports::year_in_review_task(&tenant::Db::new(db, false), &args[2..]).await;
     }
     if args.get(1).map(String::as_str) != Some("seed") {
         anyhow::ensure!(
@@ -643,7 +645,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     if args.get(1).map(String::as_str) == Some("seed") {
-        return seed::run(&db, &args[2..]).await;
+        return seed::run(&tenant::Db::new(db.clone(), false), &args[2..]).await;
     }
 
     // One instance migrates at a time. The lock belongs to this connection, so a crash releases it.
@@ -653,10 +655,12 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     // Chatwoot 4.15.1 databases are upgraded first (no-op otherwise); older ones are refused.
-    sqlx::raw_sql(include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("upgrading chatwoot 4.15.1 schema: {e}"))?;
+    apply_boot_migration(
+        &db,
+        "upgrading chatwoot 4.15.1 schema",
+        include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"),
+    )
+    .await?;
 
     // Released Chatwoot 4.19.1 lacks account_users.accepts_conversations/accepts_calls (added later on main).
     let has_wp: bool = sqlx::query_scalar(
@@ -673,77 +677,68 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Pulsar-owned table (same as migrations/0003). Created here too so an install that skipped the
-    // migration keeps the widget working instead of failing every request. Idempotent; Chatwoot
-    // tables are not touched.
-    sqlx::query(include_str!(
-        "../migrations/0003_pulsar_widget_token_floor.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("creating pulsar_widget_token_floors: {e}"))?;
-    sqlx::query(include_str!("../migrations/0004_pulsar_draft_messages.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating pulsar_draft_messages: {e}"))?;
-    sqlx::query(include_str!("../migrations/0005_pulsar_events.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating pulsar_events: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0006_data_exports.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating data_exports: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0007_parity_extras.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating parity extras: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0008_chatwoot_4_20.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying chatwoot 4.20 schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0009_chatwoot_4_20_3.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying chatwoot 4.20.3 schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!(
-        "../migrations/0010_chatwoot_exports_shopify.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("applying chatwoot exports and shopify schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!(
-        "../migrations/0011_canned_response_visibility.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("applying personal canned responses schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0012_article_versions.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("applying article version history schema delta: {e}"))?;
-    sqlx::raw_sql(include_str!(
-        "../migrations/0013_portal_password_protection.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("applying portal password protection schema delta: {e}"))?;
-
-    sqlx::raw_sql(include_str!(
-        "../migrations/0014_contact_inbox_verified_identifier.sql"
-    ))
-    .execute(&db)
-    .await
-    .map_err(|e| anyhow::anyhow!("applying contact inbox verified identifier schema delta: {e}"))?;
-
-    sqlx::raw_sql(include_str!("../migrations/0015_message_json_objects.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("unwrapping message attributes: {e}"))?;
-    sqlx::raw_sql(include_str!("../migrations/0016_captain_state.sql"))
-        .execute(&db)
-        .await
-        .map_err(|e| anyhow::anyhow!("creating pulsar_captain_state: {e}"))?;
+    // Pulsar-owned tables and Chatwoot schema deltas, re-applied on every boot so an install that
+    // skipped a migration keeps working. All are idempotent.
+    for (step, sql) in [
+        (
+            "creating pulsar_widget_token_floors",
+            include_str!("../migrations/0003_pulsar_widget_token_floor.sql"),
+        ),
+        (
+            "creating pulsar_draft_messages",
+            include_str!("../migrations/0004_pulsar_draft_messages.sql"),
+        ),
+        (
+            "creating pulsar_events",
+            include_str!("../migrations/0005_pulsar_events.sql"),
+        ),
+        (
+            "creating data_exports",
+            include_str!("../migrations/0006_data_exports.sql"),
+        ),
+        (
+            "creating parity extras",
+            include_str!("../migrations/0007_parity_extras.sql"),
+        ),
+        (
+            "applying chatwoot 4.20 schema delta",
+            include_str!("../migrations/0008_chatwoot_4_20.sql"),
+        ),
+        (
+            "applying chatwoot 4.20.3 schema delta",
+            include_str!("../migrations/0009_chatwoot_4_20_3.sql"),
+        ),
+        (
+            "applying chatwoot exports and shopify schema delta",
+            include_str!("../migrations/0010_chatwoot_exports_shopify.sql"),
+        ),
+        (
+            "applying personal canned responses schema delta",
+            include_str!("../migrations/0011_canned_response_visibility.sql"),
+        ),
+        (
+            "applying article version history schema delta",
+            include_str!("../migrations/0012_article_versions.sql"),
+        ),
+        (
+            "applying portal password protection schema delta",
+            include_str!("../migrations/0013_portal_password_protection.sql"),
+        ),
+        (
+            "applying contact inbox verified identifier schema delta",
+            include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"),
+        ),
+        (
+            "unwrapping message attributes",
+            include_str!("../migrations/0015_message_json_objects.sql"),
+        ),
+        (
+            "creating pulsar_captain_state",
+            include_str!("../migrations/0016_captain_state.sql"),
+        ),
+    ] {
+        apply_boot_migration(&db, step, sql).await?;
+    }
     sqlx::Connection::close(migration_lock).await?;
 
     // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
@@ -762,8 +757,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let hub = cable::Hub::with_db(db.clone());
+    let enforce_rls = matches!(std::env::var("TENANT_RLS").as_deref(), Ok("1") | Ok("true"));
+    if enforce_rls {
+        tracing::info!(
+            "TENANT_RLS on: account routes run each statement under a transaction-local app.account_id"
+        );
+    }
     let state = AppState {
-        db,
+        db: tenant::Db::new(db, enforce_rls),
         hub,
         public_dir: std::env::var("WEB_DIR")
             .unwrap_or_else(|_| "web/build/client".into())
@@ -771,7 +772,7 @@ async fn main() -> anyhow::Result<()> {
         frontend_url: std::env::var("FRONTEND_URL")
             .unwrap_or_else(|_| "http://localhost:3000".into()),
     };
-    cable::spawn_pg_fanout(state.hub.clone(), state.db.clone());
+    cable::spawn_pg_fanout(state.hub.clone(), state.db.pool().clone());
     // Async listeners (Chatwoot AsyncDispatcher). Each lane registers its listener here.
     events::start(
         state.clone(),
@@ -864,9 +865,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let state = AppState {
-            db: sqlx::postgres::PgPoolOptions::new()
-                .connect_lazy("postgres://localhost/pulsar")
-                .unwrap(),
+            db: tenant::Db::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://localhost/pulsar")
+                    .unwrap(),
+                false,
+            ),
             hub: cable::Hub::default(),
             public_dir: std::path::PathBuf::from("web/build/client"),
             frontend_url: base.clone(),
@@ -901,11 +905,31 @@ mod tests {
             .connect_lazy("postgres://localhost/pulsar")
             .expect("lazy pool");
         let state = AppState {
-            db,
+            db: tenant::Db::new(db, false),
             hub: cable::Hub::default(),
             public_dir: std::path::PathBuf::from("web/build/client"),
             frontend_url: "http://localhost:3000".into(),
         };
         let _router = app(state);
+    }
+}
+
+/// Runs one idempotent boot migration. Postgres requires table ownership even for
+/// `CREATE INDEX IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS` on objects that already exist, so a
+/// least-privilege role (the one TENANT_RLS is meant for) gets "insufficient privilege" here. That
+/// error is only logged: the schema is expected to have been migrated by the owner role, and a
+/// missing object still fails loudly the first time it is used.
+async fn apply_boot_migration(db: &sqlx::PgPool, step: &str, sql: &str) -> anyhow::Result<()> {
+    match sqlx::raw_sql(sql).execute(db).await {
+        Ok(_) => Ok(()),
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501") => {
+            tracing::warn!(
+                step,
+                error = %e,
+                "skipping boot migration: the database role does not own these tables; run migrations as the owner role"
+            );
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("{step}: {e}")),
     }
 }
