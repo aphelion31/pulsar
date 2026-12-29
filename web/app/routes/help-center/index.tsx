@@ -31,6 +31,7 @@ type Portal = {
     allowed_locales?: LocaleInfo[];
     default_locale?: string;
     layout?: string;
+    visibility?: string;
     disable_search_indexing?: boolean;
     social_profiles?: Record<string, string>;
     footer_text?: string | null;
@@ -109,6 +110,8 @@ export default function HelpCenterDashboard() {
   const [editDomain, setEditDomain] = useState("");
   const [editColor, setEditColor] = useState("#3B7AF5");
   const [editLayout, setEditLayout] = useState("documentation");
+  const [editVisibility, setEditVisibility] = useState("public");
+  const [editPassword, setEditPassword] = useState("");
   const [editNoIndex, setEditNoIndex] = useState(false);
   const [editFooterText, setEditFooterText] = useState("");
   const [editFooterColumns, setEditFooterColumns] = useState<FooterColumn[]>([]);
@@ -158,6 +161,8 @@ export default function HelpCenterDashboard() {
       setEditDomain(p.custom_domain || "");
       setEditColor(p.color || "#3B7AF5");
       setEditLayout(p.config?.layout || "documentation");
+      setEditVisibility(p.config?.visibility || "public");
+      setEditPassword("");
       setEditNoIndex(Boolean(p.config?.disable_search_indexing));
       setEditFooterText(p.config?.footer_text || "");
       setEditFooterColumns(Array.isArray(p.config?.footer_columns) ? p.config.footer_columns : []);
@@ -256,11 +261,13 @@ export default function HelpCenterDashboard() {
             homepage_link: editHomepage.trim() || null,
             custom_domain: editDomain.trim() || null,
             color: editColor,
+            ...(editVisibility === "private_with_password" && editPassword ? { password: editPassword } : {}),
             config: {
               ...(portal?.config || {}),
               allowed_locales: portal?.config?.allowed_locales?.map((l) => l.code) || ["en"],
               default_locale: portal?.config?.default_locale || "en",
               layout: editLayout,
+              visibility: editVisibility,
               disable_search_indexing: editNoIndex,
               footer_text: editFooterText.trim() || null,
               footer_columns: editFooterColumns
@@ -276,6 +283,7 @@ export default function HelpCenterDashboard() {
         },
       });
       await loadPortalDetails(portalSlug, activeLocale);
+      setEditPassword("");
       setNotice("Portal settings updated.");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to update settings");
@@ -795,6 +803,78 @@ export default function HelpCenterDashboard() {
                 <span>Color</span>
                 <input type="color" value={editColor} onChange={(e) => setEditColor(e.target.value)} className="h-10 w-16 rounded border border-n-weak bg-transparent" />
               </label>
+            </div>
+            <div className="space-y-3 border-t border-n-weak pt-4">
+              <div>
+                <h3 className="text-sm font-medium">{t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.HEADER")}</h3>
+                <p className="text-xs text-n-slate-11">
+                  {t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.DESCRIPTION")}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <label
+                  className={`flex cursor-pointer flex-col gap-1 rounded-lg border p-3 text-sm ${
+                    editVisibility === "public"
+                      ? "border-n-blue-9 bg-n-blue-2"
+                      : "border-n-weak bg-n-background"
+                  }`}
+                >
+                  <span className="flex items-center gap-2 font-medium">
+                    <input
+                      type="radio"
+                      name="portal-visibility"
+                      value="public"
+                      checked={editVisibility === "public"}
+                      onChange={() => {
+                        setEditVisibility("public");
+                        setEditPassword("");
+                      }}
+                    />
+                    {t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PUBLIC.LABEL")}
+                  </span>
+                  <span className="text-xs text-n-slate-11">
+                    {t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PUBLIC.DESCRIPTION")}
+                  </span>
+                </label>
+                <label
+                  className={`flex cursor-pointer flex-col gap-1 rounded-lg border p-3 text-sm ${
+                    editVisibility === "private_with_password"
+                      ? "border-n-blue-9 bg-n-blue-2"
+                      : "border-n-weak bg-n-background"
+                  }`}
+                >
+                  <span className="flex items-center gap-2 font-medium">
+                    <input
+                      type="radio"
+                      name="portal-visibility"
+                      value="private_with_password"
+                      checked={editVisibility === "private_with_password"}
+                      onChange={() => setEditVisibility("private_with_password")}
+                    />
+                    {t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD.LABEL")}
+                  </span>
+                  <span className="text-xs text-n-slate-11">
+                    {t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD.DESCRIPTION")}
+                  </span>
+                </label>
+              </div>
+              {editVisibility === "private_with_password" && (
+                <label className="flex flex-col gap-1 text-sm">
+                  <span>{t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD_FIELD.LABEL")}</span>
+                  <input
+                    type="password"
+                    value={editPassword}
+                    onChange={(e) => setEditPassword(e.target.value)}
+                    placeholder={t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD_FIELD.PLACEHOLDER")}
+                    className="h-10 rounded-lg border border-n-weak bg-n-background px-3"
+                  />
+                  <span className="text-xs text-n-slate-11">
+                    {portal.config?.visibility === "private_with_password"
+                      ? t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD_FIELD.CHANGE_HELP")
+                      : t("HELP_CENTER.PORTAL_SETTINGS.ACCESS.PASSWORD_FIELD.HELP")}
+                  </span>
+                </label>
+              )}
             </div>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={editNoIndex} onChange={(e) => setEditNoIndex(e.target.checked)} />

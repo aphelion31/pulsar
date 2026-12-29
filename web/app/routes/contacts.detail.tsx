@@ -11,8 +11,8 @@ import Spinner from "~/components/next/Spinner";
 import TabBar from "~/components/next/TabBar";
 import ContactNotes from "~/components/next/Contacts/ContactNotes";
 import ContactConversations from "~/components/next/Contacts/ContactConversations";
-import ContactMergeDialog from "~/components/next/Contacts/ContactMergeDialog";
 import NewConversationDialog from "~/components/next/Contacts/NewConversationDialog";
+import ContactMergeDialog from "~/components/next/Contacts/ContactMergeDialog";
 import ConfirmContactDeleteDialog from "~/components/next/Contacts/ConfirmContactDeleteDialog";
 import type { ContactItem } from "~/components/next/Contacts/types";
 import type { ShellCtx } from "./shell";
@@ -28,6 +28,7 @@ export default function ContactDetailPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [composing, setComposing] = useState(false);
 
   // Profile form state
   const [firstName, setFirstName] = useState("");
@@ -52,7 +53,6 @@ export default function ContactDetailPage() {
   // Tabs: notes, conversations, merge
   const [activeTabKey, setActiveTabKey] = useState<"notes" | "conversations" | "merge">("notes");
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
-  const [newConversationOpen, setNewConversationOpen] = useState(false);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isBlocking, setIsBlocking] = useState(false);
@@ -255,8 +255,7 @@ export default function ContactDetailPage() {
               color="blue"
               size="sm"
               label={t("CONTACTS_LAYOUT.HEADER.SEND_MESSAGE")}
-              disabled={contact.blocked}
-              onClick={() => setNewConversationOpen(true)}
+              onClick={() => setComposing(true)}
             />
           </div>
         </div>
@@ -463,6 +462,7 @@ export default function ContactDetailPage() {
           <div className="flex-1 py-4">
             {activeTabKey === "notes" && (
               <ContactNotes
+                key={`${accountId}:${contactId}`}
                 accountId={accountId}
                 contactId={contactId}
                 currentUserId={me?.id}
@@ -501,16 +501,7 @@ export default function ContactDetailPage() {
         }}
       />
 
-      <NewConversationDialog
-        accountId={accountId}
-        contact={contact}
-        open={newConversationOpen}
-        onClose={() => setNewConversationOpen(false)}
-        onCreated={(conversationId) => {
-          setNewConversationOpen(false);
-          navigate(`/accounts/${accountId}/conversations/${conversationId}`);
-        }}
-      />
+      {composing && <NewConversationDialog accountId={accountId} contact={contact} onClose={() => setComposing(false)} />}
 
       {/* Delete Dialog */}
       <ConfirmContactDeleteDialog

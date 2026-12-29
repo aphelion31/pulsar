@@ -94,12 +94,9 @@ check "PUT direct upload bad token rejected" 403 "$BAD_CODE"
 check "direct upload returned signed_id" 1 "$SIGNED_OK"
 
 # ---- year in review ----
-req GET "$B/api/v2/accounts/1/year_in_review"
-check "GET /api/v2/accounts/1/year_in_review" 200 "$CODE" '"support_personality"' "$BODY"
-check "year_in_review default year 2025" 200 "$CODE" '"year":2025' "$BODY"
-
-req GET "$B/api/v2/accounts/1/year_in_review?year=2024"
-check "year_in_review year=2024" 200 "$CODE" '"year":2024' "$BODY"
+# Cache-only endpoint: use a year with no prebuilt review in the fixture.
+req GET "$B/api/v2/accounts/1/year_in_review?year=1900"
+check "year_in_review without prebuild" 404 "$CODE"
 
 # ---- onboarding (self-host) ----
 req PUT "$A/onboarding" -H 'content-type: application/json' -d '{"onboarding_step":"bogus"}'

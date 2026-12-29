@@ -7,11 +7,13 @@ mod bots;
 mod cable;
 mod capacity_policies;
 mod captain;
+mod captain_stripe;
 mod channels;
 mod common;
 mod companies;
 mod contact_identity;
 mod contacts;
+mod conversation_extras;
 mod conversations;
 mod custom_domains;
 mod data_exports;
@@ -37,10 +39,10 @@ mod seed;
 mod settings;
 mod shopify;
 mod sla;
-mod tenant;
 mod slack;
 mod storage;
 mod super_admin;
+mod tenant;
 mod voice;
 mod web;
 mod web_push;
@@ -57,6 +59,7 @@ use tower_http::services::{ServeDir, ServeFile};
 fn account_routes() -> Router<AppState> {
     Router::new()
         .merge(conversations::routes())
+        .merge(conversation_extras::routes())
         .merge(contacts::routes())
         .merge(inboxes::routes())
         .merge(inbox_actions::routes())
@@ -85,6 +88,7 @@ fn account_routes() -> Router<AppState> {
         .merge(integrations::notion::account_routes())
         .merge(integrations::stripe::account_routes())
         .merge(captain::account_routes())
+        .merge(captain_stripe::account_routes())
         .merge(monitors::account_routes())
         .merge(voice::account_routes())
         .fallback(web::not_implemented)
@@ -353,6 +357,25 @@ async fn enterprise_subscription_noop(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
+async fn protect_dashboard(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, header};
+    let path = request.uri().path();
+    let protect = path.starts_with("/app/") && !matches!(path, "/app/widget" | "/app/widget/");
+    let mut response = next.run(request).await;
+    if protect {
+        let headers = response.headers_mut();
+        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'self'"),
+        );
+    }
+    response
+}
+
 pub fn app(state: AppState) -> Router {
     // React Router SPA: real files under /app/* (assets), everything else under /app falls back to index.html
     let web_dir = state.public_dir.clone();
@@ -576,6 +599,7 @@ pub fn app(state: AppState) -> Router {
             get(|| async { axum::response::Redirect::to("/app/") }),
         )
         .nest_service("/app/", spa)
+        .layer(axum::middleware::from_fn(protect_dashboard))
         .route_service("/sdk.js", ServeFile::new(web_dir.join("sdk.js")))
         .route_service("/sw.js", ServeFile::new(web_dir.join("sw.js")))
         // Negotiated via Accept-Encoding; skips tiny bodies, images and SSE/ws upgrades by default.
@@ -592,30 +616,51 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let url =
         std::env::var("DATABASE_URL").unwrap_or_else(|_| "postgres://localhost/pulsar".into());
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("year-in-review") {
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                        .bind("600s")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&url)
+            .await?;
+        return reports::year_in_review_task(&tenant::Db::new(db, false), &args[2..]).await;
+    }
+    if args.get(1).map(String::as_str) != Some("seed") {
+        anyhow::ensure!(
+            common::secret_key_base_status() == "configured",
+            "Set SECRET_KEY_BASE to a private random value before starting Pulsar"
+        );
+    }
     let db = sqlx::postgres::PgPoolOptions::new()
         .max_connections(10)
         .connect(&url)
         .await?;
 
-    let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("seed") {
         return seed::run(&tenant::Db::new(db.clone(), false), &args[2..]).await;
     }
 
-    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
-    const SCHEMA: &str = "20261202172547";
-    let db_schema: Option<String> =
-        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
-            .fetch_one(&db)
-            .await
-            .ok()
-            .flatten();
-    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
-        tracing::warn!(
-            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Upgrade Chatwoot first, or apply migrations/0001_schema.sql column additions",
-            db_schema.as_deref().unwrap_or("unknown")
-        );
-    }
+    // One instance migrates at a time. The lock belongs to this connection, so a crash releases it.
+    let mut migration_lock = db.acquire().await?.detach();
+    sqlx::query("SELECT pg_advisory_lock(hashtext('pulsar_startup_migrations'))")
+        .execute(&mut migration_lock)
+        .await?;
+
+    // Chatwoot 4.15.1 databases are upgraded first (no-op otherwise); older ones are refused.
+    apply_boot_migration(
+        &db,
+        "upgrading chatwoot 4.15.1 schema",
+        include_str!("../migrations/0000_chatwoot_4_15_upgrade.sql"),
+    )
+    .await?;
 
     // Released Chatwoot 4.19.1 lacks account_users.accepts_conversations/accepts_calls (added later on main).
     let has_wp: bool = sqlx::query_scalar(
@@ -632,20 +677,83 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Pulsar-owned tables and Chatwoot schema deltas (migrations/0003-0010), re-applied on every boot
-    // so an install that skipped a migration keeps working. All statements are idempotent; Chatwoot
-    // tables are only extended.
+    // Pulsar-owned tables and Chatwoot schema deltas, re-applied on every boot so an install that
+    // skipped a migration keeps working. All are idempotent.
     for (step, sql) in [
-        ("creating pulsar_widget_token_floors", include_str!("../migrations/0003_pulsar_widget_token_floor.sql")),
-        ("creating pulsar_draft_messages", include_str!("../migrations/0004_pulsar_draft_messages.sql")),
-        ("creating pulsar_events", include_str!("../migrations/0005_pulsar_events.sql")),
-        ("creating data_exports", include_str!("../migrations/0006_data_exports.sql")),
-        ("creating parity extras", include_str!("../migrations/0007_parity_extras.sql")),
-        ("applying chatwoot 4.20 schema delta", include_str!("../migrations/0008_chatwoot_4_20.sql")),
-        ("applying chatwoot 4.20.3 schema delta", include_str!("../migrations/0009_chatwoot_4_20_3.sql")),
-        ("applying chatwoot exports and shopify schema delta", include_str!("../migrations/0010_chatwoot_exports_shopify.sql")),
+        (
+            "creating pulsar_widget_token_floors",
+            include_str!("../migrations/0003_pulsar_widget_token_floor.sql"),
+        ),
+        (
+            "creating pulsar_draft_messages",
+            include_str!("../migrations/0004_pulsar_draft_messages.sql"),
+        ),
+        (
+            "creating pulsar_events",
+            include_str!("../migrations/0005_pulsar_events.sql"),
+        ),
+        (
+            "creating data_exports",
+            include_str!("../migrations/0006_data_exports.sql"),
+        ),
+        (
+            "creating parity extras",
+            include_str!("../migrations/0007_parity_extras.sql"),
+        ),
+        (
+            "applying chatwoot 4.20 schema delta",
+            include_str!("../migrations/0008_chatwoot_4_20.sql"),
+        ),
+        (
+            "applying chatwoot 4.20.3 schema delta",
+            include_str!("../migrations/0009_chatwoot_4_20_3.sql"),
+        ),
+        (
+            "applying chatwoot exports and shopify schema delta",
+            include_str!("../migrations/0010_chatwoot_exports_shopify.sql"),
+        ),
+        (
+            "applying personal canned responses schema delta",
+            include_str!("../migrations/0011_canned_response_visibility.sql"),
+        ),
+        (
+            "applying article version history schema delta",
+            include_str!("../migrations/0012_article_versions.sql"),
+        ),
+        (
+            "applying portal password protection schema delta",
+            include_str!("../migrations/0013_portal_password_protection.sql"),
+        ),
+        (
+            "applying contact inbox verified identifier schema delta",
+            include_str!("../migrations/0014_contact_inbox_verified_identifier.sql"),
+        ),
+        (
+            "unwrapping message attributes",
+            include_str!("../migrations/0015_message_json_objects.sql"),
+        ),
+        (
+            "creating pulsar_captain_state",
+            include_str!("../migrations/0016_captain_state.sql"),
+        ),
     ] {
         apply_boot_migration(&db, step, sql).await?;
+    }
+    sqlx::Connection::close(migration_lock).await?;
+
+    // Pulsar's queries target this Chatwoot schema version. An older Chatwoot database misses columns and some endpoints 500.
+    const SCHEMA: &str = "20261215125127";
+    let db_schema: Option<String> =
+        sqlx::query_scalar("SELECT max(version) FROM schema_migrations")
+            .fetch_one(&db)
+            .await
+            .ok()
+            .flatten();
+    if db_schema.as_deref().is_none_or(|v| v < SCHEMA) {
+        tracing::warn!(
+            "database schema {} is older than {SCHEMA} (Chatwoot 4.20). Load migrations/0001_schema.sql on a new database, or upgrade Chatwoot to 4.15.1 or later",
+            db_schema.as_deref().unwrap_or("unknown")
+        );
     }
 
     let hub = cable::Hub::with_db(db.clone());
@@ -751,6 +859,45 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_rejects_framing_without_blocking_widget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let state = AppState {
+            db: tenant::Db::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .connect_lazy("postgres://localhost/pulsar")
+                    .unwrap(),
+                false,
+            ),
+            hub: cable::Hub::default(),
+            public_dir: std::path::PathBuf::from("web/build/client"),
+            frontend_url: base.clone(),
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app(state)).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for path in [
+            "/app/login",
+            "/app/accounts/1",
+            "/app/widget",
+            "/app/widget/",
+        ] {
+            let res = client.get(format!("{base}{path}")).send().await.unwrap();
+            let widget = path.starts_with("/app/widget");
+            assert_eq!(
+                res.headers().contains_key("x-frame-options"),
+                !widget,
+                "{path}"
+            );
+            assert_eq!(
+                res.headers().contains_key("content-security-policy"),
+                !widget,
+                "{path}"
+            );
+        }
+        server.abort();
+    }
 
     #[tokio::test]
     async fn router_builds_without_overlapping_routes() {

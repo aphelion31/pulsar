@@ -508,18 +508,28 @@ async fn bot_reset_token(
     Path((a, id)): Path<(i64, i64)>,
 ) -> ApiResult {
     require_account(&st.db, &user, a).await?.require_admin()?;
-    bot_get(&st, a, id, true).await?;
+    let owned: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM agent_bots WHERE account_id=$1 AND id=$2)")
+            .bind(a)
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    if !owned {
+        return Err(ApiError::not_found());
+    }
     let token = secure_token();
-    let n = sqlx::query("UPDATE access_tokens SET token=$2, updated_at=now() WHERE owner_type='AgentBot' AND owner_id=$1")
+    let n = sqlx::query("UPDATE access_tokens SET token=$2, updated_at=now() WHERE owner_type='AgentBot' AND owner_id=$1 AND EXISTS (SELECT 1 FROM agent_bots WHERE id=$1 AND account_id=$3)")
         .bind(id)
         .bind(&token)
+        .bind(a)
         .execute(&st.db)
         .await?
         .rows_affected();
     if n == 0 {
-        sqlx::query("INSERT INTO access_tokens(owner_type,owner_id,token,created_at,updated_at) VALUES('AgentBot',$1,$2,now(),now())")
+        sqlx::query("INSERT INTO access_tokens(owner_type,owner_id,token,created_at,updated_at) SELECT 'AgentBot',id,$2,now(),now() FROM agent_bots WHERE id=$1 AND account_id=$3")
             .bind(id)
             .bind(&token)
+            .bind(a)
             .execute(&st.db)
             .await?;
     }
@@ -563,13 +573,15 @@ async fn resolve_campaign_id(
     .ok_or_else(ApiError::not_found)
 }
 
+/// Chatwoot `CampaignRecipient.statuses`.
 fn recipient_status_name(code: i32) -> &'static str {
     match code {
-        0 => "sent",
-        1 => "delivered",
-        2 => "read",
-        3 => "failed",
-        _ => "skipped",
+        1 => "skipped",
+        2 => "sent",
+        3 => "delivered",
+        4 => "read",
+        5 => "failed",
+        _ => "queued",
     }
 }
 
@@ -599,11 +611,12 @@ async fn campaign_analytics_metrics(
         total += cnt;
         status_counts.insert(recipient_status_name(st_code).into(), json!(cnt));
         match st_code {
-            0 => sent += cnt,
-            1 => delivered += cnt,
-            2 => read += cnt,
-            3 => failed += cnt,
-            _ => skipped += cnt,
+            1 => skipped += cnt,
+            2 => sent += cnt,
+            3 => delivered += cnt,
+            4 => read += cnt,
+            5 => failed += cnt,
+            _ => {}
         }
     }
     Ok(Json(json!({
@@ -638,11 +651,12 @@ async fn campaign_analytics_contacts(
         .clamp(1, 100);
     let offset = (page - 1) * per_page;
     let status_filter = q.get("status").and_then(|s| match s.as_str() {
-        "sent" => Some(0i32),
-        "delivered" => Some(1),
-        "read" => Some(2),
-        "failed" => Some(3),
-        "skipped" => Some(4),
+        "queued" => Some(0i32),
+        "skipped" => Some(1),
+        "sent" => Some(2),
+        "delivered" => Some(3),
+        "read" => Some(4),
+        "failed" => Some(5),
         _ => None,
     });
 

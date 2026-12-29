@@ -18,7 +18,7 @@ pub async fn run(db: &Db, args: &[String]) -> anyhow::Result<()> {
     let uid: i64 = sqlx::query_scalar(
         "INSERT INTO users (provider, uid, encrypted_password, name, email, confirmed_at, pubsub_token, created_at, updated_at, tokens)
          VALUES ('email', $1, $2, $3, $1, now(), $4, now(), now(), '{}')
-         ON CONFLICT (uid, provider) DO UPDATE SET encrypted_password = EXCLUDED.encrypted_password RETURNING id::bigint",
+         ON CONFLICT (uid, provider) DO UPDATE SET encrypted_password = EXCLUDED.encrypted_password, tokens = '{}'::json RETURNING id::bigint",
     )
     .bind(&email)
     .bind(&hash)

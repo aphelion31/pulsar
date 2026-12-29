@@ -17,7 +17,7 @@ chk "admin summary" "$(code "$R$P")" 200
 login "$E" 'Password123!'
 chk "agent summary" "$(code "$R$P")" 401
 chk "agent live" "$(code "$R/live_reports/conversation_metrics")" 401
-chk "agent year_in_review" "$(code "$R/year_in_review")" 200
+chk "agent year_in_review without prebuild" "$(code "$R/year_in_review")" 404
 ROLE=$(q "INSERT INTO custom_roles (name, account_id, permissions, created_at, updated_at) VALUES ('rep $R1', 1, '{report_manage}', now(), now()) RETURNING id")
 q "UPDATE account_users SET custom_role_id=$ROLE WHERE user_id=$U AND account_id=1" >/dev/null
 chk "report_manage role summary" "$(code "$R$P")" 200

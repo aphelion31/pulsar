@@ -247,7 +247,8 @@ async fn health(
         ));
     }
     if inbox.channel_type == "Channel::TwilioSms" {
-        let (sid, tok, phone, msid, medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
+        let (sid, tok, phone, msid, medium) =
+            load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
         let base = crate::channels::twilio::api_base();
         let client = reqwest::Client::new();
         let acc_resp = client
@@ -527,7 +528,8 @@ async fn register_webhook(
         ));
     }
     if inbox.channel_type == "Channel::TwilioSms" {
-        let (sid, tok, phone, msid, _medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
+        let (sid, tok, phone, msid, _medium) =
+            load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
         let base = crate::channels::twilio::api_base();
         let client = reqwest::Client::new();
         let cb_url = format!("{}/twilio/callback", st.frontend_url.trim_end_matches('/'));
@@ -651,7 +653,7 @@ async fn csat_create(
     Json(body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let au = require_account(&st.db, &user, account_id).await?;
-    authorize_show(&st.db, &au, inbox_id).await?;
+    authorize_csat_management(&au)?;
     let inbox = load_inbox(&st.db, account_id, inbox_id).await?;
     csat_guard(&st.db, &inbox).await?;
     let tpl = body
@@ -760,7 +762,8 @@ async fn csat_create(
     }
 
     // Twilio WhatsApp Content API
-    let (sid, tok, _phone, _msid, _medium) = load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
+    let (sid, tok, _phone, _msid, _medium) =
+        load_twilio_creds(&st.db, account_id, inbox.channel_id).await?;
     let twilio_content_url = std::env::var("TWILIO_CONTENT_API_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -834,7 +837,7 @@ async fn csat_analyze(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let au = require_account(&st.db, &user, account_id).await?;
-    authorize_show(&st.db, &au, inbox_id).await?;
+    authorize_csat_management(&au)?;
     let inbox = load_inbox(&st.db, account_id, inbox_id).await?;
     csat_guard(&st.db, &inbox).await?;
     let tpl = body
@@ -871,4 +874,9 @@ async fn csat_analyze(
             Vec::<&str>::new()
         },
     })))
+}
+
+fn authorize_csat_management(au: &AccountUser) -> Result<(), ApiError> {
+    au.require_admin()
+        .map_err(|err| ApiError(StatusCode::UNAUTHORIZED, err.1))
 }

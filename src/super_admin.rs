@@ -150,7 +150,7 @@ pub struct SuperAdminUser {
     pub id: i64,
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     for part in raw.split(';') {
         let mut kv = part.trim().splitn(2, '=');
@@ -199,7 +199,7 @@ where
 
         // 2. SuperAdmin session cookie
         if let Some(tok) = cookie_value(&parts.headers, SA_COOKIE)
-            && let Some(claims) = verify_oauth_claims(&tok)
+            && let Some(claims) = verify_oauth_claims("super_admin", &tok)
             && let Some(uid) = claims["super_admin_id"].as_i64()
         {
             let user_type: Option<Option<String>> =
@@ -220,13 +220,21 @@ where
     }
 }
 
-fn sa_cookie_header(user_id: i64) -> HeaderValue {
-    let tok = sign_oauth_claims(&json!({
-        "super_admin_id": user_id,
-        "exp": chrono::Utc::now().timestamp() + 7 * 86400,
-    }));
+fn sa_cookie_header(user_id: i64, frontend_url: &str) -> HeaderValue {
+    let tok = sign_oauth_claims(
+        "super_admin",
+        &json!({
+            "super_admin_id": user_id,
+            "exp": chrono::Utc::now().timestamp() + 7 * 86400,
+        }),
+    );
+    let secure = if frontend_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
     HeaderValue::from_str(&format!(
-        "{SA_COOKIE}={tok}; HttpOnly; SameSite=Lax; Path=/"
+        "{SA_COOKIE}={tok}; HttpOnly; SameSite=Lax; Path=/{secure}"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
@@ -235,13 +243,33 @@ fn clear_sa_cookie_header() -> HeaderValue {
     HeaderValue::from_static("pulsar_super_admin_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
 }
 
+#[cfg(test)]
+mod cookie_tests {
+    #[test]
+    fn super_admin_cookie_is_secure_on_https() {
+        assert!(
+            super::sa_cookie_header(1, "https://example.com")
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+        assert!(
+            !super::sa_cookie_header(1, "http://localhost")
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+    }
+}
+
 async fn super_admin_sign_in(
-    State(db): State<Db>,
+    State(st): State<AppState>,
     crate::common::OptionalPeerIp(peer): crate::common::OptionalPeerIp,
     headers: HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
+    let db = st.db;
     let body = body.map(|b| b.0).unwrap_or_default();
     let remote_ip = auth::extract_remote_ip(&headers, peer);
     if auth::check_window_rate_limit(&db, &format!("super_admin_login:ip:{remote_ip}"), 60, 10)
@@ -254,13 +282,11 @@ async fn super_admin_sign_in(
         ));
     }
     let sa_scope = body.get("super_admin").filter(|v| v.is_object());
-    let body_email = sa_scope.and_then(|s| s.get("email")).or_else(|| body.get("email"));
-    let throttle_email = auth::normalized_auth_email(
-        q.get("email").map(String::as_str),
-        body_email,
-        None,
-        false,
-    );
+    let body_email = sa_scope
+        .and_then(|s| s.get("email"))
+        .or_else(|| body.get("email"));
+    let throttle_email =
+        auth::normalized_auth_email(q.get("email").map(String::as_str), body_email, None, false);
     if let Some(tkey) = throttle_email.as_deref()
         && auth::check_rate_limit(&db, &format!("super_admin:{tkey}"), false).await >= 10
     {
@@ -305,14 +331,30 @@ async fn super_admin_sign_in(
     .fetch_optional(&db)
     .await?;
     let Some((id, uid, enc, tokens, user_type)) = row else {
-        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
+        auth::check_rate_limit(
+            &db,
+            &format!(
+                "super_admin:{}",
+                throttle_email.as_deref().unwrap_or(&email)
+            ),
+            true,
+        )
+        .await;
         return Err(ApiError::unauthorized());
     };
 
     let rehash_pw = auth::needs_rehash(&enc).then(|| password.clone());
     let ok = auth::verify_password_async(password, enc).await;
     if !ok {
-        auth::check_rate_limit(&db, &format!("super_admin:{}", throttle_email.as_deref().unwrap_or(&email)), true).await;
+        auth::check_rate_limit(
+            &db,
+            &format!(
+                "super_admin:{}",
+                throttle_email.as_deref().unwrap_or(&email)
+            ),
+            true,
+        )
+        .await;
         return Err(ApiError::unauthorized());
     }
     if user_type.as_deref() != Some("SuperAdmin") {
@@ -332,7 +374,7 @@ async fn super_admin_sign_in(
 
     let (client, token, expiry) = auth::issue_token(&db, id, tokens).await?;
     let mut headers = auth::auth_headers(&uid, &client, &token, expiry);
-    headers.insert(header::SET_COOKIE, sa_cookie_header(id));
+    headers.insert(header::SET_COOKIE, sa_cookie_header(id, &st.frontend_url));
     let data = auth::user_json(&db, id).await?;
     Ok((headers, Json(json!({ "data": data }))).into_response())
 }
@@ -361,28 +403,36 @@ async fn super_admin_logout(State(db): State<Db>, headers: HeaderMap) -> ApiResu
 // Installation Onboarding
 // ============================================================================
 
-async fn onboarding_needed(db: &Db) -> Result<bool, ApiError> {
-    let super_admins: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE \"type\" = 'SuperAdmin'")
-            .fetch_one(db)
+async fn onboarding_needed(db: &mut sqlx::PgConnection) -> Result<bool, ApiError> {
+    let has_super_admin: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE \"type\" = 'SuperAdmin')")
+            .fetch_one(&mut *db)
             .await?;
-    if super_admins == 0 {
-        return Ok(true);
+    if has_super_admin {
+        sqlx::query(
+            "UPDATE installation_configs SET serialized_value = $1, updated_at = now()
+             WHERE name = 'INSTALLATION_ONBOARDING' AND serialized_value IS DISTINCT FROM $1",
+        )
+        .bind(json!({ "value": false }))
+        .execute(&mut *db)
+        .await?;
+        return Ok(false);
     }
     let cfg: Option<Value> = sqlx::query_scalar(
         "SELECT serialized_value FROM installation_configs WHERE name = 'INSTALLATION_ONBOARDING' ORDER BY created_at DESC LIMIT 1",
     )
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
     let flag = cfg
         .as_ref()
         .and_then(|v| v.get("value").or(Some(v)))
         .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "true")));
-    Ok(flag == Some(true))
+    // Fresh Pulsar databases have no flag. An explicit false still disables setup.
+    Ok(flag.unwrap_or(true))
 }
 
 async fn onboarding_show(State(db): State<Db>, headers: HeaderMap) -> ApiResult<Response> {
-    let needed = onboarding_needed(&db).await?;
+    let needed = onboarding_needed(&mut *db.acquire().await?).await?;
     let wants_json = headers
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
@@ -398,11 +448,20 @@ async fn onboarding_show(State(db): State<Db>, headers: HeaderMap) -> ApiResult<
 }
 
 async fn onboarding_create(
-    State(db): State<Db>,
+    State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
-    if !onboarding_needed(&db).await? {
-        return Err(ApiError::forbidden());
+    let db = st.db;
+    let mut tx = db.begin().await?;
+    // Serialize competing first-run requests through the existence check and insert.
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(-5_i32)
+        .bind(1_i32)
+        .execute(&mut *tx)
+        .await?;
+    if !onboarding_needed(&mut tx).await? {
+        tx.commit().await?;
+        return Ok(Redirect::to("/app/").into_response());
     }
     let u = body.get("user").filter(|v| v.is_object()).unwrap_or(&body);
     let company = u["company"]
@@ -432,7 +491,6 @@ async fn onboarding_create(
     let hash = auth::hash_password_async(password).await?;
     let (ff, ff1) = auth::default_feature_flags();
 
-    let mut tx = db.begin().await?;
     let uid: i64 = sqlx::query_scalar(
         "INSERT INTO users (provider, uid, encrypted_password, name, display_name, email, confirmed_at, pubsub_token, \"type\", created_at, updated_at, tokens)
          VALUES ('email', $1, $2, $3, $3, $1, now(), $4, 'SuperAdmin', now(), now(), '{}')
@@ -486,7 +544,7 @@ async fn onboarding_create(
 
     let (client, token, expiry) = auth::issue_token(&db, uid, None).await?;
     let mut hdrs = auth::auth_headers(&email, &client, &token, expiry);
-    hdrs.insert(header::SET_COOKIE, sa_cookie_header(uid));
+    hdrs.insert(header::SET_COOKIE, sa_cookie_header(uid, &st.frontend_url));
     let user_data = auth::user_json(&db, uid).await?;
 
     Ok((
@@ -553,6 +611,7 @@ async fn instance_status_show(State(db): State<Db>, _sa: SuperAdminUser) -> ApiR
             "Postgres alive": "true",
             "Postgres version": pg_version,
             "Database Migrations": "completed",
+            "Secret key base": crate::common::secret_key_base_status(),
         }
     })))
 }
@@ -848,11 +907,13 @@ async fn accounts_seed(
     .bind(contact_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2")
-        .bind(conv_id)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2",
+    )
+    .bind(conv_id)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(
         json!({ "ok": true, "account_id": id, "conversation_id": conv_id }),
@@ -928,11 +989,7 @@ async fn users_index(
     ))
 }
 
-async fn users_show(
-    State(db): State<Db>,
-    _sa: SuperAdminUser,
-    Path(id): Path<i64>,
-) -> ApiResult {
+async fn users_show(State(db): State<Db>, _sa: SuperAdminUser, Path(id): Path<i64>) -> ApiResult {
     Ok(Json(user_summary_json(&db, id).await?))
 }
 
@@ -960,7 +1017,7 @@ async fn users_create(
     let pw = b["password"]
         .as_str()
         .filter(|s| s.len() >= 6)
-        .unwrap_or("Password123!")
+        .ok_or_else(|| ApiError::bad("Password must be at least 6 characters"))?
         .to_string();
     let user_type = b["type"]
         .as_str()
@@ -1023,11 +1080,13 @@ async fn users_update(
 
     if let Some(pw) = b["password"].as_str().filter(|s| s.len() >= 6) {
         let hash = auth::hash_password_async(pw.to_string()).await?;
-        sqlx::query("UPDATE users SET encrypted_password = $1 WHERE id = $2::bigint")
-            .bind(hash)
-            .bind(id)
-            .execute(&db)
-            .await?;
+        sqlx::query(
+            "UPDATE users SET encrypted_password = $1, tokens = '{}'::json WHERE id = $2::bigint",
+        )
+        .bind(hash)
+        .bind(id)
+        .execute(&db)
+        .await?;
     }
 
     Ok(Json(user_summary_json(&db, id).await?))
@@ -1150,14 +1209,18 @@ async fn account_users_destroy(
     _sa: SuperAdminUser,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
-    let n = sqlx::query("DELETE FROM account_users WHERE id = $1")
-        .bind(id)
-        .execute(&db)
-        .await?
-        .rows_affected();
-    if n == 0 {
+    let mut tx = db.begin().await?;
+    let removed: Option<(i64, i64)> = sqlx::query_as(
+        "DELETE FROM account_users WHERE id = $1 RETURNING account_id::bigint, user_id::bigint",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((account_id, user_id)) = removed else {
         return Err(ApiError::not_found());
-    }
+    };
+    crate::settings::remove_personal_canned_responses(&mut tx, account_id, user_id).await?;
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -12,8 +12,11 @@ use anyhow::{Context, anyhow};
 use axum::{
     Json, Router,
     body::Bytes,
+    extract::Request,
     extract::{Multipart, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::post,
 };
 use base64::Engine as _;
@@ -88,12 +91,11 @@ async fn fetch_all(st: &AppState) -> anyhow::Result<()> {
 }
 
 async fn fetch_inbox(st: &AppState, ch: EmailInbox) -> anyhow::Result<()> {
-    let raws = fetch_raw_messages(&ch).await?;
-    for raw in raws {
-        if let Err(e) = ingest_raw(st, ch.account_id as i64, ch.inbox_id as i64, &raw).await {
-            tracing::error!("[IMAP] inbox {} ingest failed: {e:#}", ch.inbox_id);
-        }
-    }
+    let fetched_count = fetch_and_ingest_messages(st, &ch).await?;
+    tracing::info!(
+        "[IMAP::FETCH_EMAIL_SERVICE] Fetched {fetched_count} new emails for inbox {}",
+        ch.inbox_id
+    );
     Ok(())
 }
 
@@ -107,7 +109,9 @@ pub(crate) fn filter_mail_addrs(
     anyhow::ensure!(!addrs.is_empty(), "mail host resolved to no addresses");
     if enforce_public {
         anyhow::ensure!(
-            addrs.iter().all(|a| crate::listeners::webhooks::public_ip(a.ip())),
+            addrs
+                .iter()
+                .all(|a| crate::listeners::webhooks::public_ip(a.ip())),
             "mail server address is not public"
         );
     }
@@ -128,7 +132,11 @@ pub(crate) async fn resolve_mail_host(host: &str, port: u16) -> anyhow::Result<V
     filter_mail_addrs(addrs, enforce_public)
 }
 
-async fn connect_mail_tcp(addrs: &[SocketAddr], host: &str, port: u16) -> anyhow::Result<TcpStream> {
+pub(crate) async fn connect_mail_tcp(
+    addrs: &[SocketAddr],
+    host: &str,
+    port: u16,
+) -> anyhow::Result<TcpStream> {
     let mut last_err = None;
     for addr in addrs {
         match TcpStream::connect(addr).await {
@@ -139,11 +147,11 @@ async fn connect_mail_tcp(addrs: &[SocketAddr], host: &str, port: u16) -> anyhow
     Err(last_err
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow!("no addresses to connect for {host}:{port}")))
-        .with_context(|| format!("connect {host}:{port}"))
+    .with_context(|| format!("connect {host}:{port}"))
 }
 
-/// Connect (TLS when imap_enable_ssl), log in, SEARCH SINCE yesterday, return raw bodies not yet stored.
-async fn fetch_raw_messages(ch: &EmailInbox) -> anyhow::Result<Vec<Vec<u8>>> {
+/// Connect (TLS when imap_enable_ssl), log in, SEARCH SINCE yesterday, ingest each message before fetching the next (#16823).
+async fn fetch_and_ingest_messages(st: &AppState, ch: &EmailInbox) -> anyhow::Result<usize> {
     let port = u16::try_from(ch.imap_port).context("invalid imap port")?;
     let addrs = resolve_mail_host(&ch.imap_address, port).await?;
     let tcp = connect_mail_tcp(&addrs, &ch.imap_address, port).await?;
@@ -159,9 +167,9 @@ async fn fetch_raw_messages(ch: &EmailInbox) -> anyhow::Result<Vec<Vec<u8>>> {
             .connect(server, tcp)
             .await
             .context("tls handshake")?;
-        session_fetch(async_imap::Client::new(tls), ch).await
+        session_fetch_and_ingest(st, async_imap::Client::new(tls), ch).await
     } else {
-        session_fetch(async_imap::Client::new(tcp), ch).await
+        session_fetch_and_ingest(st, async_imap::Client::new(tcp), ch).await
     }
 }
 
@@ -257,10 +265,11 @@ fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
     md5_digest(&outer)
 }
 
-async fn session_fetch<T>(
+async fn session_fetch_and_ingest<T>(
+    st: &AppState,
     client: async_imap::Client<T>,
     ch: &EmailInbox,
-) -> anyhow::Result<Vec<Vec<u8>>>
+) -> anyhow::Result<usize>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
@@ -286,34 +295,56 @@ where
             .await
             .map_err(|(e, _)| anyhow!("imap login failed: {e}"))?
     };
-    session.select("INBOX").await.context("select INBOX")?;
-    let since = (Utc::now() - ChronoDuration::days(1))
-        .format("%d-%b-%Y")
-        .to_string();
-    let seqs = session
-        .search(format!("SINCE {since}"))
-        .await
-        .context("imap search")?;
-    let mut seq_list: Vec<u32> = seqs.into_iter().collect();
-    seq_list.sort_unstable();
-    seq_list.truncate(MAX_MESSAGES_PER_SYNC);
 
-    let mut out = Vec::new();
-    for seq in seq_list {
-        // BODY.PEEK[] keeps the message unread, as Chatwoot does.
-        let mut stream = session
-            .fetch(seq.to_string(), "BODY.PEEK[]")
+    let res: anyhow::Result<usize> = async {
+        session.select("INBOX").await.context("select INBOX")?;
+        let since = (Utc::now() - ChronoDuration::days(1))
+            .format("%d-%b-%Y")
+            .to_string();
+        let seqs = session
+            .search(format!("SINCE {since}"))
             .await
-            .context("imap fetch")?;
-        while let Some(item) = stream.next().await {
-            let fetch = item.context("imap fetch item")?;
-            if let Some(body) = fetch.body() {
-                out.push(body.to_vec());
+            .context("imap search")?;
+        let mut seq_list: Vec<u32> = seqs.into_iter().collect();
+        seq_list.sort_unstable();
+        seq_list.truncate(MAX_MESSAGES_PER_SYNC);
+
+        let mut count = 0usize;
+        for seq in seq_list {
+            let mut bodies = Vec::new();
+            {
+                // BODY.PEEK[] keeps the message unread, as Chatwoot does.
+                let mut stream = session
+                    .fetch(seq.to_string(), "BODY.PEEK[]")
+                    .await
+                    .context("imap fetch")?;
+                while let Some(item) = stream.next().await {
+                    let fetch = item.context("imap fetch item")?;
+                    if let Some(body) = fetch.body() {
+                        bodies.push(body.to_vec());
+                    }
+                }
+            }
+            // Save each email before fetching the next one so large syncs hold one body in memory (#16823).
+            for raw in bodies {
+                count += 1;
+                if let Err(e) = ingest_raw(st, ch.account_id as i64, ch.inbox_id as i64, &raw).await
+                {
+                    tracing::error!("[IMAP] inbox {} ingest failed: {e:#}", ch.inbox_id);
+                }
             }
         }
+        Ok(count)
     }
-    let _ = session.logout().await;
-    Ok(out)
+    .await;
+
+    if let Err(e) = session.logout().await {
+        tracing::info!(
+            "[IMAP::FETCH_EMAIL_SERVICE] Logout failed for inbox {}: {e}",
+            ch.inbox_id
+        );
+    }
+    res
 }
 
 /// Decoded attachment extracted from an inbound email.
@@ -354,12 +385,10 @@ pub(crate) fn first_header_value(msg: &mail_parser::Message<'_>, name: &str) -> 
         .find(|h| h.name().as_str().eq_ignore_ascii_case(name))
         .and_then(|h| match h.value() {
             mail_parser::HeaderValue::Text(s) => Some(s.trim().to_string()),
-            mail_parser::HeaderValue::Address(addr) => addr
-                .first()
-                .and_then(|a| a.address().map(str::to_string)),
-            mail_parser::HeaderValue::TextList(list) => {
-                list.first().map(|s| s.trim().to_string())
+            mail_parser::HeaderValue::Address(addr) => {
+                addr.first().and_then(|a| a.address().map(str::to_string))
             }
+            mail_parser::HeaderValue::TextList(list) => list.first().map(|s| s.trim().to_string()),
             mail_parser::HeaderValue::DateTime(dt) => Some(dt.to_rfc3339()),
             _ => None,
         })
@@ -472,8 +501,7 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
     let x_forwarded_for = first_header_value(&msg, "X-Forwarded-For");
     let is_auto_reply = first_header_value(&msg, "Auto-Submitted")
         .is_some_and(|v| !v.eq_ignore_ascii_case("no"))
-        || first_header_value(&msg, "X-Autoreply")
-            .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+        || first_header_value(&msg, "X-Autoreply").is_some_and(|v| v.eq_ignore_ascii_case("yes"));
     let is_bounced = first_header_value(&msg, "X-Failed-Recipients").is_some();
     Ok(ParsedMail {
         message_id,
@@ -791,7 +819,10 @@ mod tests {
         assert!(filter_mail_addrs(loopback, true).is_err());
 
         let mixed = vec![
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)), 993),
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 1)),
+                993,
+            ),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 993),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35)), 993),
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 36)), 993),
@@ -917,6 +948,32 @@ pub(crate) fn webhook_routes() -> Router<AppState> {
             "/rails/action_mailbox/amazon/inbound_emails",
             post(amazon_inbound),
         )
+        .layer(middleware::from_fn(inbound_auth))
+}
+
+// Action Mailbox relay credentials. Providers without Basic auth need a trusted authenticated gateway.
+fn inbound_authorized(headers: &axum::http::HeaderMap, password: Option<&str>) -> bool {
+    let Some(password) = password.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+    let Some(credentials) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|v| base64::engine::general_purpose::STANDARD.decode(v).ok())
+    else {
+        return false;
+    };
+    let expected = format!("actionmailbox:{password}");
+    crate::mfa::ct_eq(&credentials, expected.as_bytes())
+}
+
+async fn inbound_auth(request: Request, next: Next) -> Response {
+    let password = std::env::var("RAILS_INBOUND_EMAIL_PASSWORD").ok();
+    if !inbound_authorized(request.headers(), password.as_deref()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(request).await
 }
 
 async fn find_email_channel(db: &Db, candidates: &[String]) -> Option<(i64, i64)> {
@@ -1137,7 +1194,9 @@ async fn mandrill_inbound(State(st): State<AppState>, body: Bytes) -> StatusCode
             let mid = msg["headers"]["Message-Id"]
                 .as_str()
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("mandrill-{}@pulsar.local", uuid::Uuid::new_v4().simple()));
+                .unwrap_or_else(|| {
+                    format!("mandrill-{}@pulsar.local", uuid::Uuid::new_v4().simple())
+                });
             let raw = synth_rfc822(from, to, subject, &mid, text);
             let _ = route_raw_email(&st, &raw, &hints).await;
         }
@@ -1153,10 +1212,8 @@ async fn relay_inbound(State(st): State<AppState>, body: Bytes) -> StatusCode {
 }
 
 async fn amazon_inbound(State(st): State<AppState>, Json(env): Json<Value>) -> StatusCode {
-    if env["Type"].as_str() == Some("SubscriptionConfirmation")
-        && let Some(sub_url) = env["SubscribeURL"].as_str()
-    {
-        let _ = crate::listeners::webhooks::safe_fetch_bytes(sub_url, 64 * 1024).await;
+    // Never follow a URL supplied in an inbound message. Confirm subscriptions out of band.
+    if env["Type"].as_str() == Some("SubscriptionConfirmation") {
         return StatusCode::NO_CONTENT;
     }
     let msg: Value = match &env["Message"] {
@@ -1185,4 +1242,23 @@ async fn amazon_inbound(State(st): State<AppState>, Json(env): Json<Value>) -> S
         return route_raw_email(&st, content.as_bytes(), &hints).await;
     }
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod webhook_auth_tests {
+    use super::*;
+    #[test]
+    fn inbound_basic_auth_fails_closed() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Basic YWN0aW9ubWFpbGJveDpzZWNyZXQ=".parse().unwrap(),
+        );
+        assert!(inbound_authorized(&headers, Some("secret")));
+        assert!(!inbound_authorized(&headers, Some("wrong")));
+        assert!(!inbound_authorized(&headers, None));
+        assert!(!inbound_authorized(&headers, Some("")));
+        headers.clear();
+        assert!(!inbound_authorized(&headers, Some("secret")));
+    }
 }

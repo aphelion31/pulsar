@@ -70,7 +70,10 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             let region = settings["region"].as_str().unwrap_or("global");
             let base = crate::account_more::dialogflow_endpoint(region)
                 .unwrap_or("https://dialogflow.googleapis.com");
-            format!("{base}/v2/projects/{pid}/agent/sessions/{}:detectIntent", conv.uuid)
+            format!(
+                "{base}/v2/projects/{pid}/agent/sessions/{}:detectIntent",
+                conv.uuid
+            )
         });
 
     let payload = serde_json::to_vec(&json!({

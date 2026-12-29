@@ -189,6 +189,18 @@ CREATE TABLE "article_embeddings" (
   "updated_at" timestamp NOT NULL
 );
 CREATE INDEX "index_article_embeddings_on_embedding" ON "article_embeddings" USING ivfflat ("embedding");
+CREATE TABLE "article_versions" (
+  "id" bigserial PRIMARY KEY,
+  "account_id" bigint NOT NULL,
+  "article_id" bigint NOT NULL,
+  "user_id" bigint,
+  "title" varchar,
+  "content" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+CREATE INDEX "index_article_versions_on_account_id" ON "article_versions" ("account_id");
+CREATE INDEX "index_article_versions_on_article_id_and_created_at" ON "article_versions" ("article_id", "created_at");
 CREATE TABLE "articles" (
   "id" bigserial PRIMARY KEY,
   "account_id" integer NOT NULL,
@@ -404,6 +416,8 @@ CREATE TABLE "canned_responses" (
   "account_id" integer NOT NULL,
   "short_code" varchar,
   "content" text,
+  "visibility" integer DEFAULT 0 NOT NULL,
+  "created_by_id" bigint,
   "created_at" timestamp NOT NULL,
   "updated_at" timestamp NOT NULL
 );
@@ -1597,7 +1611,8 @@ CREATE TABLE "portals" (
   "config" jsonb DEFAULT '{"allowed_locales":["en"]}',
   "archived" boolean DEFAULT false,
   "channel_web_widget_id" bigint,
-  "ssl_settings" jsonb DEFAULT '{}' NOT NULL
+  "ssl_settings" jsonb DEFAULT '{}' NOT NULL,
+  "password_digest" varchar
 );
 CREATE INDEX "index_portals_on_channel_web_widget_id" ON "portals" ("channel_web_widget_id");
 CREATE UNIQUE INDEX "index_portals_on_custom_domain" ON "portals" ("custom_domain");

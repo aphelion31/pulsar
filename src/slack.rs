@@ -1,6 +1,6 @@
 //! CE Slack integration account routes.
-use crate::tenant::Db;
 use crate::common::*;
+use crate::tenant::Db;
 use axum::http::StatusCode;
 use axum::{
     Json, Router,
@@ -10,9 +10,53 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2_compat::Sha256;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+const SLACK_OAUTH_STATE_TTL: Duration = Duration::from_secs(15 * 60);
+static SLACK_OAUTH_STATES: OnceLock<DashMap<String, Instant>> = OnceLock::new();
+
+fn slack_oauth_states() -> &'static DashMap<String, Instant> {
+    SLACK_OAUTH_STATES.get_or_init(DashMap::new)
+}
+
+fn slack_state_key(account_id: i64, user_id: i64, state: &str) -> String {
+    format!("slack:oauth:{account_id}:{user_id}:{state}")
+}
+
+fn issue_slack_state(account_id: i64, user_id: i64) -> String {
+    let store = slack_oauth_states();
+    let now = Instant::now();
+    store.retain(|_, expires_at| *expires_at > now);
+    let state = hex::encode(rand::random::<[u8; 32]>());
+    store.insert(
+        slack_state_key(account_id, user_id, &state),
+        now + SLACK_OAUTH_STATE_TTL,
+    );
+    state
+}
+
+fn consume_slack_state(account_id: i64, user_id: i64, state: Option<&str>) -> bool {
+    let Some(state) = state else {
+        return false;
+    };
+    if state.len() != 64
+        || !state
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return false;
+    }
+    let key = slack_state_key(account_id, user_id, state);
+    matches!(
+        slack_oauth_states().remove(&key),
+        Some((_, expires_at)) if expires_at > Instant::now()
+    )
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -20,6 +64,7 @@ pub fn routes() -> Router<AppState> {
             "/integrations/slack",
             post(create).patch(update).put(update).delete(destroy),
         )
+        .route("/integrations/slack/auth", post(auth))
         .route("/integrations/slack/list_all_channels", get(channels))
         .route(
             "/integrations/hooks/{id}/process_event",
@@ -142,28 +187,48 @@ pub(crate) async fn app(db: &Db, account: i64, admin: bool) -> Result<Value, Api
     }
     let mut out = json!({"id":"slack","name":"Slack","description":"Integrate Pulsar with Slack to keep your team in sync. This integration allows you to receive notifications for new conversations and respond to them directly within Slack's interface.","short_description":"Receive notifications and respond to conversations directly in Slack.","enabled":!rows.is_empty(),"hooks":hooks});
     if admin {
-        let redirect = format!(
-            "{}/app/accounts/{account}/settings/integrations/slack",
-            std::env::var("FRONTEND_URL")
-                .unwrap_or_default()
-                .trim_end_matches('/')
-        );
-        let action = format!(
-            "https://slack.com/oauth/v2/authorize?scope=commands,chat:write,channels:read,channels:manage,channels:join,groups:read,groups:write,im:write,mpim:write,users:read,users:read.email,chat:write.customize,channels:history,groups:history,mpim:history,im:history,files:read,files:write&client_id={}&redirect_uri={}",
-            config(db, "SLACK_CLIENT_ID", "").await?,
-            redirect
-        );
         out["logo"] = json!("slack.png");
         out["i18n_key"] = json!("slack");
         out["hook_type"] = json!("account");
         out["allow_multiple_hooks"] = json!(false);
         out["visible_properties"] = json!(["channel_name", "message_mode"]);
         out["settings_json_schema"] = json!({"type":"object","properties":{"channel_name":{"type":"string"},"message_mode":{"type":"string","enum":["two_way","alert"]}}});
-        out["action"] = json!(action);
-        out["button"] = out["action"].clone();
+        out["action"] = Value::Null;
+        out["button"] = Value::Null;
     }
     Ok(out)
 }
+
+async fn auth(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(account): Path<i64>,
+) -> ApiResult {
+    require_account(&st.db, &user, account)
+        .await?
+        .require_admin()?;
+    let client_id = config(&st.db, "SLACK_CLIENT_ID", "").await?;
+    let redirect = format!(
+        "{}/app/accounts/{account}/settings/integrations/slack",
+        std::env::var("FRONTEND_URL")
+            .unwrap_or_default()
+            .trim_end_matches('/')
+    );
+    let state = issue_slack_state(account, user.id);
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair(
+            "scope",
+            "commands,chat:write,channels:read,channels:manage,channels:join,groups:read,groups:write,im:write,mpim:write,users:read,users:read.email,chat:write.customize,channels:history,groups:history,mpim:history,im:history,files:read,files:write",
+        )
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", &redirect)
+        .append_pair("state", &state)
+        .finish();
+    Ok(Json(json!({
+        "url": format!("https://slack.com/oauth/v2/authorize?{query}")
+    })))
+}
+
 async fn create(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -173,6 +238,11 @@ async fn create(
     require_account(&st.db, &user, account)
         .await?
         .require_admin()?;
+    if !consume_slack_state(account, user.id, body["state"].as_str()) {
+        return Err(ApiError::bad(
+            "The Slack connection attempt could not be verified. Click Connect to try again.",
+        ));
+    }
     let code = body["code"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -222,11 +292,15 @@ async fn create(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad("Invalid Slack response"))?;
+    let team_id = response["team"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ApiError::bad("Slack workspace ID is missing"))?;
     let encrypted = crate::ar_encryption::encrypt_deterministic(token)?;
     if encrypted.len() > 255 {
         return Err(ApiError::bad("Slack token is too long"));
     }
-    sqlx::query("INSERT INTO integrations_hooks (account_id,app_id,inbox_id,hook_type,status,access_token,settings,created_at,updated_at) VALUES ($1,'slack',$2,0,0,$3,'{}',NOW(),NOW())").bind(account).bind(inbox).bind(encrypted).execute(&st.db).await?;
+    sqlx::query("INSERT INTO integrations_hooks (account_id,app_id,inbox_id,hook_type,status,access_token,settings,created_at,updated_at) VALUES ($1,'slack',$2,0,0,$3,$4,NOW(),NOW())").bind(account).bind(inbox).bind(encrypted).bind(json!({"team_id": team_id})).execute(&st.db).await?;
     Ok(Json(app(&st.db, account, true).await?))
 }
 async fn channel_list(h: &Hook) -> Result<Vec<Value>, ApiError> {
@@ -367,12 +441,22 @@ async fn process_event(
 }
 
 fn verify_slack_sig(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
+    if secret.trim().is_empty() {
+        return false;
+    }
     let Some(ts) = headers
         .get("x-slack-request-timestamp")
         .and_then(|v| v.to_str().ok())
     else {
         return false;
     };
+    if ts
+        .parse::<i64>()
+        .ok()
+        .is_none_or(|ts| chrono::Utc::now().timestamp().abs_diff(ts) > 300)
+    {
+        return false;
+    }
     let Some(sig) = headers
         .get("x-slack-signature")
         .and_then(|v| v.to_str().ok())
@@ -391,6 +475,13 @@ fn verify_slack_sig(secret: &str, headers: &HeaderMap, body: &[u8]) -> bool {
     mac.verify_slice(&sig).is_ok()
 }
 
+fn unique_slack_conversation(ids: &[i64]) -> Option<i64> {
+    match ids {
+        [id] => Some(*id),
+        _ => None,
+    }
+}
+
 /// POST /api/v1/integrations/webhooks (Slack Events API intake & url_verification)
 async fn slack_webhook(
     State(st): State<AppState>,
@@ -400,7 +491,11 @@ async fn slack_webhook(
     let signing_secret = config(&st.db, "SLACK_SIGNING_SECRET", "")
         .await
         .unwrap_or_default();
-    if !signing_secret.is_empty() && !verify_slack_sig(&signing_secret, &headers, &body) {
+    if signing_secret.is_empty() {
+        tracing::warn!("[SLACK] Rejected Slack webhook: SLACK_SIGNING_SECRET is not configured");
+        return Err(ApiError::unauthorized());
+    }
+    if !verify_slack_sig(&signing_secret, &headers, &body) {
         return Err(ApiError::unauthorized());
     }
     let payload: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -416,21 +511,28 @@ async fn slack_webhook(
                 .as_str()
                 .or_else(|| ev["ts"].as_str())
                 .unwrap_or("");
+            let team_id = payload["team_id"].as_str().unwrap_or("");
             let channel = ev["channel"].as_str().unwrap_or("");
-            if !text.is_empty() && !thread_ts.is_empty() && !channel.is_empty() {
-                // Only accounts whose Slack hook is connected to this channel.
-                let conv_id: Option<i64> = sqlx::query_scalar(
-                    "SELECT id::bigint FROM conversations
-                     WHERE (identifier = $1 OR additional_attributes->>'slack_thread_ts' = $1)
-                       AND account_id IN (SELECT account_id FROM integrations_hooks
-                                          WHERE app_id = 'slack' AND reference_id = $2)
-                     ORDER BY id DESC LIMIT 1",
+            if !text.is_empty()
+                && !thread_ts.is_empty()
+                && !team_id.is_empty()
+                && !channel.is_empty()
+            {
+                let conv_ids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT DISTINCT c.id::bigint FROM conversations c
+                     JOIN integrations_hooks h ON h.account_id = c.account_id
+                     WHERE h.app_id = 'slack' AND h.status = 1
+                       AND h.settings->>'team_id' = $2 AND h.reference_id = $3
+                       AND (h.inbox_id IS NULL OR h.inbox_id = c.inbox_id)
+                       AND (c.identifier = $1 OR c.additional_attributes->>'slack_thread_ts' = $1)
+                     LIMIT 2",
                 )
                 .bind(thread_ts)
+                .bind(team_id)
                 .bind(channel)
-                .fetch_optional(&st.db)
+                .fetch_all(&st.db)
                 .await?;
-                if let Some(cid) = conv_id
+                if let Some(cid) = unique_slack_conversation(&conv_ids)
                     && let Ok(conv) = crate::conversations::reload(&st.db, cid).await
                 {
                     let _ = crate::conversations::insert_message(
@@ -482,4 +584,60 @@ async fn slack_uploads_show(
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .unwrap_or("agent");
     Redirect::temporary(&format!("/integrations/slack/{sender}.png")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slack_oauth_state_is_single_use_and_scoped() {
+        let state = issue_slack_state(10, 20);
+        assert_eq!(state.len(), 64);
+        assert!(!consume_slack_state(10, 21, Some(&state)));
+        assert!(!consume_slack_state(11, 20, Some(&state)));
+        assert!(!consume_slack_state(10, 20, Some("not-a-64-hex-state")));
+        assert!(consume_slack_state(10, 20, Some(&state)));
+        assert!(!consume_slack_state(10, 20, Some(&state)));
+    }
+}
+
+#[cfg(test)]
+mod webhook_security_tests {
+    use super::*;
+    #[test]
+    fn slack_conversation_lookup_rejects_ambiguity() {
+        assert_eq!(unique_slack_conversation(&[]), None);
+        assert_eq!(unique_slack_conversation(&[7]), Some(7));
+        assert_eq!(unique_slack_conversation(&[7, 8]), None);
+    }
+    #[test]
+    fn slack_signature_rejects_stale_and_empty_secret() {
+        let body = b"{}";
+        let timestamp = chrono::Utc::now().timestamp().to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+        mac.update(format!("v0:{timestamp}:").as_bytes());
+        mac.update(body);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-slack-request-timestamp", timestamp.parse().unwrap());
+        headers.insert(
+            "x-slack-signature",
+            format!("v0={}", hex::encode(mac.finalize().into_bytes()))
+                .parse()
+                .unwrap(),
+        );
+        assert!(verify_slack_sig("secret", &headers, body));
+        assert!(!verify_slack_sig("", &headers, body));
+        headers.insert("x-slack-request-timestamp", "1".parse().unwrap());
+        let mut stale = Hmac::<Sha256>::new_from_slice(b"secret").unwrap();
+        stale.update(b"v0:1:");
+        stale.update(body);
+        headers.insert(
+            "x-slack-signature",
+            format!("v0={}", hex::encode(stale.finalize().into_bytes()))
+                .parse()
+                .unwrap(),
+        );
+        assert!(!verify_slack_sig("secret", &headers, body));
+    }
 }

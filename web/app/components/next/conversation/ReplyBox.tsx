@@ -3,6 +3,8 @@ import {
   BookOpen,
   FileText,
   Image as ImageIcon,
+  LayoutTemplate,
+  ListChecks,
   Maximize2,
   Mic,
   Minimize2,
@@ -20,13 +22,22 @@ import { RichTextEditor } from "~/components/next/RichTextEditor";
 import { acct, api, type Agent, type Canned, type CannedFile, type Conversation, type Inbox, type Message } from "~/lib/api";
 import {
   adaptCannedResponse,
+  CANNED_VISIBILITY,
   getCannedAttachments,
+  groupCannedResponses,
   type AttachmentChannel,
   type CannedPreviewFile,
 } from "~/lib/cannedResponseHelper";
 import { bytes } from "~/lib/format";
 import { t } from "~/lib/i18n";
 import { renderSafeMarkdown } from "~/lib/markdown";
+import {
+  ReplyOptionsEditor,
+  ReplyWindowBanner,
+  TemplateSender,
+  useReplyWindow,
+  useTypingIndicator,
+} from "~/components/next/conversation/WhatsappExtras";
 
 const EMOJI_GROUPS: Array<{ name: string; emojis: string[] }> = [
   { name: "Smileys", emojis: ["😀", "😄", "😊", "😉", "😍", "🥳", "🤔", "😅", "🙏", "👍", "👏", "❤️", "🎉", "🔥", "✨", "✅"] },
@@ -67,9 +78,23 @@ export function ReplyBox({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
+  // WhatsApp: 24-hour reply window, templates, reply options, typing indicator
+  const win = useReplyWindow(conversation);
+  const typing = useTypingIndicator(base);
+  const isWhatsapp = inbox?.channel_type === "Channel::Whatsapp";
+  const replyLocked = !note && win.windowed && !win.open;
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [options, setOptions] = useState<string[] | null>(null);
+  const [listLabel, setListLabel] = useState(() => t("PULSAR_WHATSAPP.OPTIONS_LIST_LABEL_DEFAULT"));
+  const filledOptions = (options ?? []).map((o) => o.trim()).filter(Boolean);
+
   // Captain AI
   const [aiOpen, setAiOpen] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
+  const [agentNote, setAgentNote] = useState("");
+  const [noReplyReason, setNoReplyReason] = useState<string | null>(null);
+  const activeReplyRequestRef = useRef<string | null>(null);
+  const replyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Popups: emoji, canned responses, agent mentions, help center articles
   const [showEmoji, setShowEmoji] = useState(false);
@@ -174,6 +199,7 @@ export function ReplyBox({
 
   function handleTextChange(val: string) {
     setText(val);
+    if (!note && val.trim()) typing.ping();
     const pos = textareaRef.current?.selectionStart ?? val.length;
     const before = val.slice(0, pos);
 
@@ -253,10 +279,60 @@ export function ReplyBox({
     setTimeout(() => textareaRef.current?.focus(), 0);
   }
 
+  useEffect(() => {
+    const clearPending = () => {
+      if (replyTimeoutRef.current) {
+        clearTimeout(replyTimeoutRef.current);
+        replyTimeoutRef.current = null;
+      }
+      activeReplyRequestRef.current = null;
+    };
+    const onCable = (ev: Event) => {
+      const ce = (ev as CustomEvent<{ event?: string; data?: Record<string, unknown> }>).detail;
+      if (ce?.event !== "captain.reply_suggestion.ready" || !ce.data) return;
+      const data = ce.data;
+      if (data.conversation_id !== conversationDisplayId) return;
+      if (!activeReplyRequestRef.current || data.request_id !== activeReplyRequestRef.current) return;
+      clearPending();
+      setAiBusy(false);
+      if (typeof data.error === "string" && data.error) {
+        setError(data.error);
+        return;
+      }
+      if (typeof data.no_reply_reason === "string") {
+        setNoReplyReason(data.no_reply_reason);
+        setAgentNote("");
+        return;
+      }
+      if (typeof data.message === "string" && data.message) {
+        setText(data.message);
+        setNoReplyReason(null);
+        setAgentNote(typeof data.note_for_agent === "string" ? data.note_for_agent : "");
+      }
+    };
+    const onDisconnect = () => {
+      if (activeReplyRequestRef.current) {
+        clearPending();
+        setAiBusy(false);
+        setError("Connection lost while generating reply suggestion.");
+      }
+    };
+    window.addEventListener("pulsar:cable-event", onCable);
+    window.addEventListener("pulsar:cable-reconnect", onDisconnect);
+    return () => {
+      window.removeEventListener("pulsar:cable-event", onCable);
+      window.removeEventListener("pulsar:cable-reconnect", onDisconnect);
+      clearPending();
+    };
+  }, [conversationDisplayId]);
+
   async function runCaptainTask(kind: "reply_suggestion" | "rewrite" | "summarize") {
     setAiBusy(true);
     setAiOpen(false);
     setError("");
+    setNoReplyReason(null);
+    setAgentNote("");
+    let waitingAsync = false;
     try {
       if (kind === "rewrite") {
         if (!text.trim()) throw new Error("Type a draft first to rewrite");
@@ -271,11 +347,34 @@ export function ReplyBox({
         });
         if (res.message) setText(res.message);
       } else if (kind === "reply_suggestion") {
-        const res = await api<{ message: string }>(`${acct(accountId)}/captain/tasks/reply_suggestion`, {
+        const res = await api<{
+          request_id?: string;
+          message?: string;
+          no_reply_reason?: string;
+          note_for_agent?: string;
+        }>(`${acct(accountId)}/captain/tasks/reply_suggestion`, {
           method: "POST",
-          json: { conversation_display_id: conversationDisplayId, inbox_id: inboxId },
+          json: { conversation_display_id: conversationDisplayId, inbox_id: inboxId, async: true },
         });
-        if (res.message) setText(res.message);
+        if (res.request_id) {
+          waitingAsync = true;
+          activeReplyRequestRef.current = res.request_id;
+          if (replyTimeoutRef.current) clearTimeout(replyTimeoutRef.current);
+          replyTimeoutRef.current = setTimeout(() => {
+            if (activeReplyRequestRef.current === res.request_id) {
+              activeReplyRequestRef.current = null;
+              setAiBusy(false);
+              setError("Captain reply suggestion timed out after 90 seconds.");
+            }
+          }, 90_000);
+          return;
+        }
+        if (res.no_reply_reason !== undefined) {
+          setNoReplyReason(res.no_reply_reason);
+        } else if (res.message) {
+          setText(res.message);
+          if (res.note_for_agent) setAgentNote(res.note_for_agent);
+        }
       } else {
         const res = await api<{ message: string }>(`${acct(accountId)}/captain/tasks/summarize`, {
           method: "POST",
@@ -286,13 +385,18 @@ export function ReplyBox({
     } catch (e) {
       setError(e instanceof Error ? e.message : "Captain AI failed");
     } finally {
-      setAiBusy(false);
+      if (!waitingAsync) setAiBusy(false);
     }
   }
 
   async function send() {
     const content = text;
     if (!content.trim() && files.length === 0 && signedAttachments.length === 0) return;
+    if (replyLocked) {
+      setError(t("PULSAR_WHATSAPP.WINDOW_CLOSED"));
+      return;
+    }
+    typing.stop();
     setBusy(true);
     setError("");
     setText("");
@@ -316,13 +420,27 @@ export function ReplyBox({
             private: note,
             echo_id,
             ...(signedAttachments.length ? { attachments: signedAttachments.map((f) => f.signed_id) } : {}),
-            ...(inReplyTo?.id ? { content_attributes: { in_reply_to: inReplyTo.id } } : {}),
+            ...(!note && filledOptions.length
+              ? {
+                  content_type: "input_select",
+                  content_attributes: {
+                    items: filledOptions.map((title) => ({ title, value: title })),
+                    ...(filledOptions.length > 3 && listLabel.trim() ? { button_label: listLabel.trim() } : {}),
+                    ...(inReplyTo?.id ? { in_reply_to: inReplyTo.id } : {}),
+                  },
+                }
+              : inReplyTo?.id
+                ? { content_attributes: { in_reply_to: inReplyTo.id } }
+                : {}),
           },
         });
       }
       onSent(m);
       setFiles([]);
       setSignedAttachments([]);
+      setNoReplyReason(null);
+      setAgentNote("");
+      setOptions(null);
       onClearReplyTo?.();
     } catch (e) {
       setText(content);
@@ -332,8 +450,8 @@ export function ReplyBox({
     }
   }
 
-  const filteredCanned = useMemo(() => {
-    return cannedList
+  const { items: filteredCanned, defaultSelectedIndex } = useMemo(() => {
+    const matched = cannedList
       .filter(
         (c) =>
           !cannedFilter ||
@@ -353,11 +471,16 @@ export function ReplyBox({
             })();
         return { ...c, previewFiles };
       });
+    return groupCannedResponses(matched, cannedFilter);
   }, [cannedList, cannedFilter, attachmentChannel]);
 
   const activeCanned = useMemo(
-    () => filteredCanned.find((c) => c.id === hoveredCannedId) ?? filteredCanned[0] ?? null,
-    [filteredCanned, hoveredCannedId]
+    () =>
+      filteredCanned.find((c) => c.id === hoveredCannedId) ??
+      filteredCanned[defaultSelectedIndex] ??
+      filteredCanned[0] ??
+      null,
+    [filteredCanned, hoveredCannedId, defaultSelectedIndex]
   );
 
   const filteredAgents = useMemo(
@@ -396,26 +519,38 @@ export function ReplyBox({
               <div className="px-2 py-1 text-[11px] font-medium uppercase tracking-wider text-n-slate-10">
                 Canned Responses
               </div>
-              {filteredCanned.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onMouseEnter={() => setHoveredCannedId(c.id)}
-                  onFocus={() => setHoveredCannedId(c.id)}
-                  onClick={() => pickCanned(c)}
-                  className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left ${
-                    activeCanned?.id === c.id ? "bg-n-alpha-2" : "hover:bg-n-alpha-2"
-                  }`}
-                >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
-                    {c.previewFiles.some((file) => !file.isBlocked) && (
-                      <Paperclip className="size-3 shrink-0 text-n-slate-10" />
+              {filteredCanned.map((c, idx) => {
+                const prev = idx > 0 ? filteredCanned[idx - 1] : null;
+                const isPersonal = c.visibility === CANNED_VISIBILITY.PERSONAL;
+                const prevPersonal = prev?.visibility === CANNED_VISIBILITY.PERSONAL;
+                const showGroup = idx === 0 || isPersonal !== prevPersonal;
+                return (
+                  <div key={c.id}>
+                    {showGroup && (
+                      <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-n-slate-10">
+                        {isPersonal ? t("CANNED_MGMT.TABS.PERSONAL") : t("CANNED_MGMT.TABS.SHARED")}
+                      </div>
                     )}
+                    <button
+                      type="button"
+                      onMouseEnter={() => setHoveredCannedId(c.id)}
+                      onFocus={() => setHoveredCannedId(c.id)}
+                      onClick={() => pickCanned(c)}
+                      className={`flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left ${
+                        activeCanned?.id === c.id ? "bg-n-alpha-2" : "hover:bg-n-alpha-2"
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-medium text-n-blue-11">/{c.short_code}</span>
+                        {c.previewFiles.some((file) => !file.isBlocked) && (
+                          <Paperclip className="size-3 shrink-0 text-n-slate-10" />
+                        )}
+                      </div>
+                      <span className="truncate text-xs text-n-slate-11">{c.content}</span>
+                    </button>
                   </div>
-                  <span className="truncate text-xs text-n-slate-11">{c.content}</span>
-                </button>
-              ))}
+                );
+              })}
             </div>
             {activeCanned && (
               <div className="flex min-w-0 flex-1 flex-col justify-between max-h-64 overflow-y-auto p-3">
@@ -624,6 +759,14 @@ export function ReplyBox({
           </div>
         </div>
 
+        {!note && (
+          <ReplyWindowBanner
+            win={win}
+            neverWrote={conversation?.messaging_window_ends_at == null}
+            onSendTemplate={isWhatsapp && inboxId ? () => setTemplateOpen(true) : undefined}
+          />
+        )}
+
         {/* Quoted Reply-To Preview */}
         {inReplyTo && (
           <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-lg border border-n-weak bg-n-alpha-1 px-2.5 py-1.5 text-xs">
@@ -638,6 +781,49 @@ export function ReplyBox({
               onClick={onClearReplyTo}
               aria-label="Cancel reply"
               className="shrink-0 text-n-slate-10 hover:text-n-slate-12"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Captain no-reply reason or agent note banner */}
+        {noReplyReason !== null && (
+          <div
+            data-testid="copilot-no-reply-note"
+            className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-lg bg-n-amber-3 px-2.5 py-2 text-xs text-n-amber-11"
+          >
+            <span className="flex-1">
+              <span className="font-medium">
+                {t("INTEGRATION_SETTINGS.OPEN_AI.AGENT_NOTE_LABEL")}{" "}
+              </span>
+              {t("INTEGRATION_SETTINGS.OPEN_AI.NO_REPLY_NEEDED", {
+                reason: noReplyReason,
+              })}
+            </span>
+            <button
+              type="button"
+              onClick={() => setNoReplyReason(null)}
+              aria-label="Close"
+              className="shrink-0 text-n-amber-11 hover:opacity-80"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+        {agentNote && noReplyReason === null && (
+          <div className="mx-3 mt-2 flex items-start justify-between gap-2 rounded-lg bg-n-iris-2 px-2.5 py-2 text-xs text-n-iris-11">
+            <span className="flex-1">
+              <span className="font-medium">
+                {t("INTEGRATION_SETTINGS.OPEN_AI.AGENT_NOTE_LABEL")}{" "}
+              </span>
+              {agentNote}
+            </span>
+            <button
+              type="button"
+              onClick={() => setAgentNote("")}
+              aria-label="Close"
+              className="shrink-0 text-n-iris-11 hover:opacity-80"
             >
               <X className="size-3.5" />
             </button>
@@ -672,6 +858,16 @@ export function ReplyBox({
               }
             }}
           />
+
+          {options && !note && (
+            <ReplyOptionsEditor
+              options={options}
+              listLabel={listLabel}
+              onChange={setOptions}
+              onListLabelChange={setListLabel}
+              onRemove={() => setOptions(null)}
+            />
+          )}
 
           {(files.length > 0 || signedAttachments.length > 0) && (
             <ul className="mb-2 flex flex-wrap gap-2">
@@ -761,6 +957,30 @@ export function ReplyBox({
             >
               <Slash className="size-4" />
             </button>
+            {isWhatsapp && !note && files.length === 0 && (
+              <button
+                type="button"
+                onClick={() => setOptions((o) => (o ? null : ["", ""]))}
+                title={t("PULSAR_WHATSAPP.OPTIONS_ADD")}
+                aria-label={t("PULSAR_WHATSAPP.OPTIONS_ADD")}
+                className={`grid size-7 place-items-center rounded-lg hover:bg-n-alpha-2 hover:text-n-slate-12 ${
+                  options ? "text-n-blue-11" : "text-n-slate-11"
+                }`}
+              >
+                <ListChecks className="size-4" />
+              </button>
+            )}
+            {!note && isWhatsapp && inboxId && (
+              <button
+                type="button"
+                onClick={() => setTemplateOpen(true)}
+                title={t("PULSAR_WHATSAPP.SEND_TEMPLATE")}
+                aria-label={t("PULSAR_WHATSAPP.SEND_TEMPLATE")}
+                className="grid size-7 place-items-center rounded-lg text-n-slate-11 hover:bg-n-alpha-2 hover:text-n-slate-12 focus-visible:outline-2 focus-visible:outline-n-brand"
+              >
+                <LayoutTemplate className="size-4" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void openArticles()}
@@ -789,7 +1009,7 @@ export function ReplyBox({
           <button
             type="button"
             onClick={() => void send()}
-            disabled={busy || (!text.trim() && files.length === 0 && signedAttachments.length === 0)}
+            disabled={busy || replyLocked || (!text.trim() && files.length === 0 && signedAttachments.length === 0)}
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-white shadow-xs transition disabled:opacity-40 ${
               note
                 ? "bg-n-amber-9 hover:bg-n-amber-10"
@@ -802,6 +1022,15 @@ export function ReplyBox({
           </button>
         </div>
       </div>
+      {templateOpen && inboxId && (
+        <TemplateSender
+          accountId={accountId}
+          inboxId={inboxId}
+          base={base}
+          onSent={onSent}
+          onClose={() => setTemplateOpen(false)}
+        />
+      )}
     </div>
   );
 }

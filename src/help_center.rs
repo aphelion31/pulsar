@@ -1,9 +1,10 @@
-use crate::tenant::Db;
 use crate::common::*;
+use crate::tenant::Db;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -86,10 +87,23 @@ pub fn routes() -> Router<AppState> {
             get(article_preview_token),
         )
         .route("/portals/{portal}/articles/{id}/edit", get(article_show))
+        .route(
+            "/portals/{portal}/articles/{id}/versions",
+            get(article_versions_index),
+        )
+        .route(
+            "/portals/{portal}/articles/{id}/versions/{version_id}",
+            get(article_versions_show),
+        )
+        .route(
+            "/portals/{portal}/articles/{id}/versions/{version_id}/restore",
+            post(article_versions_restore),
+        )
 }
 pub fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/hc/{portal}", get(public_redirect))
+        .route("/hc/{portal}/unlock", post(public_portal_unlock))
         .route("/hc/{portal}/sitemap.xml", get(public_sitemap))
         .route("/hc/{portal}/{locale}", get(public_portal))
         .route("/hc/{portal}/{locale}/search", get(public_search))
@@ -142,13 +156,45 @@ async fn portal(db: &Db, account: i64, slug: &str) -> Result<Value, ApiError> {
             .await?,
     )
 }
-async fn public_portal_row(db: &Db, slug: &str) -> Result<Value, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT to_jsonb(p) FROM portals p WHERE slug=$1 AND archived IS NOT TRUE",
+enum PublicPortalError {
+    Suspended,
+    Api(ApiError),
+}
+
+impl From<ApiError> for PublicPortalError {
+    fn from(error: ApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+impl From<sqlx::Error> for PublicPortalError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Api(error.into())
+    }
+}
+
+impl IntoResponse for PublicPortalError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Suspended => {
+                (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response()
+            }
+            Self::Api(error) => error.into_response(),
+        }
+    }
+}
+
+async fn public_portal_row(db: &Db, slug: &str) -> Result<Value, PublicPortalError> {
+    let (portal, status): (Value, Option<i32>) = sqlx::query_as(
+        "SELECT to_jsonb(p), a.status FROM portals p JOIN accounts a ON a.id=p.account_id WHERE p.slug=$1 AND p.archived IS NOT TRUE",
     )
     .bind(slug)
     .fetch_one(db)
-    .await?)
+    .await?;
+    if status != Some(0) {
+        return Err(PublicPortalError::Suspended);
+    }
+    Ok(portal)
 }
 fn id(v: &Value) -> i64 {
     v["id"].as_i64().unwrap_or_default()
@@ -215,7 +261,7 @@ async fn portal_json(
     .await?;
     let logo = logo_row.map(|(bid, fname)| json!({ "url": crate::storage::blob_url(bid, &fname) }));
     Ok(
-        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"footer_text":config.get("footer_text").cloned().unwrap_or(Value::Null),"footer_columns":config.get("footer_columns").and_then(Value::as_array).cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
+        json!({"id":pid,"color":p["color"],"custom_domain":p["custom_domain"],"header_text":p["header_text"],"homepage_link":p["homepage_link"],"name":p["name"],"page_title":p["page_title"],"slug":p["slug"],"archived":p["archived"],"account_id":p["account_id"],"logo":logo,"config":{"allowed_locales":allowed,"default_locale":default,"layout":config["layout"].as_str().unwrap_or("classic"),"visibility":portal_visibility(p),"social_profiles":config["social_profiles"].as_object().cloned().unwrap_or_default(),"footer_text":config.get("footer_text").cloned().unwrap_or(Value::Null),"footer_columns":config.get("footer_columns").and_then(Value::as_array).cloned().unwrap_or_default(),"locale_translations":config["locale_translations"].as_object().cloned().unwrap_or_default(),"popular_content":config["popular_content"].as_object().cloned().unwrap_or_default(),"analytics":config["analytics"].as_object().cloned().unwrap_or_default(),"disable_search_indexing":config["disable_search_indexing"].as_bool().unwrap_or(false)},"meta":meta}),
     )
 }
 async fn category_json(
@@ -225,7 +271,15 @@ async fn category_json(
     public: bool,
 ) -> Result<Value, ApiError> {
     let cid = id(c);
-    let count:i64=sqlx::query_scalar("SELECT count(*) FROM articles WHERE category_id=$1 AND ($2::text IS NULL OR locale=$2) AND (NOT $3 OR status=1)").bind(cid).bind(locale).bind(public).fetch_one(db).await?;
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM articles WHERE category_id=$1 AND portal_id=$4 AND ($2::text IS NULL OR locale=$2) AND (NOT $3 OR status=1)",
+    )
+    .bind(cid)
+    .bind(locale)
+    .bind(public)
+    .bind(c["portal_id"].as_i64())
+    .fetch_one(db)
+    .await?;
     if public {
         return Ok(
             json!({"name":c["name"],"slug":c["slug"],"locale":c["locale"],"description":c["description"],"position":c["position"],"meta":{"articles_count":count}}),
@@ -442,6 +496,7 @@ const PORTAL_FIELDS: &[&str] = &[
     "page_title",
     "archived",
     "config",
+    "password_digest",
 ];
 const CATEGORY_FIELDS: &[&str] = &[
     "name",
@@ -492,6 +547,42 @@ async fn portal_update(
             }
         }
         validate_portal_footer_config(cfg)?;
+        validate_portal_visibility(cfg)?;
+    }
+    let effective_visibility = b
+        .get("config")
+        .and_then(|c| c["visibility"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| portal_visibility(&p))
+        .to_string();
+    let raw_password = b
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if effective_visibility == "private_with_password" {
+        let linked_inboxes: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM inboxes WHERE portal_id=$1::bigint)")
+                .bind(id(&p))
+                .fetch_one(&st.db)
+                .await?;
+        if linked_inboxes {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Remove this help center from its inboxes before password protecting it".into(),
+            ));
+        }
+        if let Some(pw) = raw_password {
+            let digest = crate::auth::hash_password_async(pw).await?;
+            b["password_digest"] = json!(digest);
+        } else if portal_password_salt(&p).is_none() {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Password can't be blank".into(),
+            ));
+        }
+    } else if p["password_digest"].as_str().is_some_and(|s| !s.is_empty()) {
+        b["password_digest"] = Value::Null;
     }
     let p = update(&st.db, "portals", account, id(&p), &b, PORTAL_FIELDS, true).await?;
     if let Some(signed) = b
@@ -539,6 +630,10 @@ async fn portal_delete(
     let mut tx = st.db.begin().await?;
     let pid = id(&p);
     sqlx::query("DELETE FROM related_categories WHERE category_id IN (SELECT id FROM categories WHERE portal_id=$1) OR related_category_id IN (SELECT id FROM categories WHERE portal_id=$1)").bind(pid).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1)")
+        .bind(pid)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM articles WHERE portal_id=$1")
         .bind(pid)
         .execute(&mut *tx)
@@ -627,6 +722,12 @@ async fn portal_remove_locale(
         arr.retain(|v| v.as_str() != Some(locale.as_str()));
     }
     let mut tx = st.db.begin().await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id IN (SELECT id FROM articles WHERE portal_id=$1 AND locale=$2 AND account_id=$3)")
+        .bind(pid)
+        .bind(&locale)
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM articles WHERE portal_id=$1 AND locale=$2 AND account_id=$3")
         .bind(pid)
         .bind(&locale)
@@ -765,6 +866,7 @@ async fn category_create(
     let s = text(b, "slug").ok_or_else(|| ApiError::bad("Slug can't be blank"))?;
     let locale = text(b, "locale").unwrap_or("en");
     validate_locale(&p, locale)?;
+    validate_category_refs(&st.db, &p, b, None, CATEGORY_LINK_FIELDS).await?;
     let c:Value=sqlx::query_scalar("INSERT INTO categories (account_id,portal_id,name,slug,description,locale,position,icon,icon_color,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),now()) RETURNING to_jsonb(categories.*)").bind(account).bind(id(&p)).bind(name).bind(s).bind(text(b,"description")).bind(locale).bind(b["position"].as_i64().map(|x|x as i32)).bind(text(b,"icon").unwrap_or("")).bind(text(b,"icon_color").unwrap_or("")).fetch_one(&st.db).await?;
     let c = update_category_extras(&st.db, &p, &c, b).await?;
     Ok(Json(
@@ -784,24 +886,32 @@ fn validate_locale(p: &Value, locale: &str) -> Result<(), ApiError> {
         ))
     }
 }
+const CATEGORY_LINK_FIELDS: &[&str] = &["parent_category_id", "associated_category_id"];
+
 async fn validate_category_refs(
     db: &Db,
-    pid: i64,
+    portal: &Value,
     b: &Value,
+    old: Option<&Value>,
     fields: &[&str],
 ) -> Result<(), ApiError> {
     for k in fields {
-        if let Some(v) = b[*k].as_i64() {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2)",
-            )
-            .bind(v)
-            .bind(pid)
-            .fetch_one(db)
-            .await?;
-            if !exists {
-                return Err(ApiError::bad("Invalid category"));
-            }
+        let Some(value) = b.get(*k) else { continue };
+        if value.is_null() || old.is_some_and(|o| o[*k] == *value) {
+            continue;
+        }
+        let invalid = || ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{k} is invalid"));
+        let v = value.as_i64().ok_or_else(invalid)?;
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM categories WHERE id=$1 AND portal_id=$2 AND account_id=$3)",
+        )
+        .bind(v)
+        .bind(id(portal))
+        .bind(portal["account_id"].as_i64())
+        .fetch_one(db)
+        .await?;
+        if !exists {
+            return Err(invalid());
         }
     }
     Ok(())
@@ -812,13 +922,6 @@ async fn update_category_extras(
     c: &Value,
     b: &Value,
 ) -> Result<Value, ApiError> {
-    validate_category_refs(
-        db,
-        id(p),
-        b,
-        &["parent_category_id", "associated_category_id"],
-    )
-    .await?;
     let c = update(db, "categories", id(p), id(c), b, CATEGORY_FIELDS, true).await?;
     if let Some(ids) = b["related_category_ids"].as_array() {
         if !ids.is_empty() {
@@ -877,6 +980,7 @@ async fn category_update(
             .bind(id(&p))
             .fetch_one(&st.db)
             .await?;
+    validate_category_refs(&st.db, &p, b, Some(&c), CATEGORY_LINK_FIELDS).await?;
     let c = update_category_extras(&st.db, &p, &c, b).await?;
     Ok(Json(
         json!({"payload":category_json(&st.db,&c,None,false).await?}),
@@ -1087,15 +1191,15 @@ async fn validate_article(
     if !ok {
         return Err(ApiError::bad("Invalid author ID"));
     }
-    validate_category_refs(db, id(p), &value, &["category_id"]).await?;
+    validate_category_refs(db, p, &value, old, &["category_id"]).await?;
     if let Some(cid) = value["category_id"].as_i64() {
-        let locale: String =
+        let locale: Option<String> =
             sqlx::query_scalar("SELECT locale FROM categories WHERE id=$1 AND portal_id=$2")
                 .bind(cid)
                 .bind(id(p))
-                .fetch_one(db)
+                .fetch_optional(db)
                 .await?;
-        value["locale"] = json!(locale);
+        value["locale"] = json!(locale.as_deref().unwrap_or_else(|| default_locale(p)));
     } else if text(&value, "locale").is_none() {
         value["locale"] = json!(default_locale(p));
     }
@@ -1186,6 +1290,23 @@ async fn article_create(
     let p = portal(&st.db, account, &slug).await?;
     let b = validate_article(&st.db, &p, data(&body, "article")?, None, account).await?;
     let a:Value=sqlx::query_scalar("INSERT INTO articles (account_id,portal_id,title,slug,content,description,status,category_id,author_id,locale,position,views,meta,draft_title,draft_content,associated_article_id,created_at,updated_at) SELECT $2,$3,x.title,x.slug,x.content,x.description,x.status,x.category_id,x.author_id,x.locale,COALESCE(x.position,(SELECT COALESCE(max(position),0)+10 FROM articles WHERE account_id=$2 AND category_id IS NOT DISTINCT FROM x.category_id)),0,COALESCE(x.meta,'{}'::jsonb),x.draft_title,x.draft_content,x.associated_article_id,now(),now() FROM jsonb_populate_record(NULL::articles,$1) x RETURNING to_jsonb(articles.*)").bind(&b).bind(account).bind(id(&p)).fetch_one(&st.db).await?;
+    if a["status"].as_i64() == Some(1) {
+        let mut conn = st.db.acquire().await?;
+        record_article_version(
+            &mut conn,
+            account,
+            Some(u.id),
+            id(&a),
+            0,
+            None,
+            None,
+            None,
+            1,
+            a["title"].as_str().map(str::to_owned),
+            a["content"].as_str().map(str::to_owned),
+        )
+        .await?;
+    }
     if let Ok(wh) = article_webhook_data(&st.db, account, &p, &a).await {
         crate::events::publish("article.created", account, wh, None);
     }
@@ -1224,12 +1345,15 @@ async fn article_preview_token(
     require_account(&st.db, &u, account).await?;
     let p = portal(&st.db, account, &slug).await?;
     let _ = article_row(&st.db, id(&p), aid).await?;
-    let preview_token = crate::common::sign_oauth_claims(&json!({
-        "purpose": "article_preview",
-        "article_id": aid,
-        "portal_id": id(&p),
-        "exp": chrono::Utc::now().timestamp() + 3600,
-    }));
+    let preview_token = crate::common::sign_oauth_claims(
+        "article_preview",
+        &json!({
+            "purpose": "article_preview",
+            "article_id": aid,
+            "portal_id": id(&p),
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        }),
+    );
     Ok(Json(json!({ "preview_token": preview_token })))
 }
 async fn article_update(
@@ -1263,6 +1387,26 @@ async fn article_update(
         .keys()
         .any(|k| k != "draft_title" && k != "draft_content");
     let a = update(&st.db, "articles", id(&p), aid, &b, ARTICLE_FIELDS, touch).await?;
+    {
+        let mut conn = st.db.acquire().await?;
+        let old_ts = old["updated_at"]
+            .as_str()
+            .and_then(|s| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").ok());
+        record_article_version(
+            &mut conn,
+            account,
+            Some(u.id),
+            aid,
+            old["status"].as_i64().unwrap_or(0) as i32,
+            old["title"].as_str().map(str::to_owned),
+            old["content"].as_str().map(str::to_owned),
+            old_ts,
+            a["status"].as_i64().unwrap_or(0) as i32,
+            a["title"].as_str().map(str::to_owned),
+            a["content"].as_str().map(str::to_owned),
+        )
+        .await?;
+    }
     let mut changed = serde_json::Map::new();
     for k in [
         "title",
@@ -1300,6 +1444,11 @@ async fn article_delete(
     let p = portal(&st.db, account, &slug).await?;
     let old = article_row(&st.db, id(&p), aid).await.ok();
     let mut tx = st.db.begin().await?;
+    sqlx::query("DELETE FROM article_versions WHERE article_id=$1 AND account_id=$2")
+        .bind(aid)
+        .bind(account)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE articles SET associated_article_id=NULL WHERE associated_article_id=$1 AND portal_id=$2").bind(aid).bind(id(&p)).execute(&mut *tx).await?;
     let n = sqlx::query("DELETE FROM articles WHERE id=$1 AND portal_id=$2")
         .bind(aid)
@@ -1423,23 +1572,37 @@ async fn run_article_bulk_action(
     let mut tx = db.begin().await?;
     match action {
         ArticleBulkAction::UpdateStatus(status_num) => {
-            let rows: Vec<(i64, i32, Option<String>, Option<String>, Option<String>, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT id, status, title, content, draft_title, draft_content
-                     FROM articles WHERE portal_id=$1 AND id = ANY($2)",
-                )
-                .bind(portal_id)
-                .bind(matched_ids)
-                .fetch_all(&mut *tx)
-                .await?;
-            for (aid, cur_status, title, content, draft_title, draft_content) in rows {
+            let rows: Vec<(
+                i64,
+                i32,
+                i32,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                chrono::NaiveDateTime,
+            )> = sqlx::query_as(
+                "SELECT id, account_id, status, title, content, draft_title, draft_content, updated_at
+                 FROM articles WHERE portal_id=$1 AND id = ANY($2)",
+            )
+            .bind(portal_id)
+            .bind(matched_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (aid, acc_id, cur_status, title, content, draft_title, draft_content, updated_at) in
+                rows
+            {
                 let has_unpublished =
                     cur_status == 1 && (draft_title.is_some() || draft_content.is_some());
                 if has_unpublished {
                     if status_num == 1 {
-                        let next_title = draft_title.or(title);
-                        let next_content = draft_content.or(content);
-                        if next_content.as_deref().map(str::trim).is_none_or(str::is_empty) {
+                        let next_title = draft_title.or_else(|| title.clone());
+                        let next_content = draft_content.or_else(|| content.clone());
+                        if next_content
+                            .as_deref()
+                            .map(str::trim)
+                            .is_none_or(str::is_empty)
+                        {
                             if skip_invalid {
                                 continue;
                             }
@@ -1449,11 +1612,25 @@ async fn run_article_bulk_action(
                             "UPDATE articles SET title=$1, content=$2, draft_title=NULL, draft_content=NULL, updated_at=now()
                              WHERE portal_id=$3 AND id=$4",
                         )
-                        .bind(next_title)
-                        .bind(next_content)
+                        .bind(&next_title)
+                        .bind(&next_content)
                         .bind(portal_id)
                         .bind(aid)
                         .execute(&mut *tx)
+                        .await?;
+                        record_article_version(
+                            &mut tx,
+                            i64::from(acc_id),
+                            None,
+                            aid,
+                            cur_status,
+                            title,
+                            content,
+                            Some(updated_at),
+                            1,
+                            next_title,
+                            next_content,
+                        )
                         .await?;
                     }
                     continue;
@@ -1472,6 +1649,20 @@ async fn run_article_bulk_action(
                 .bind(aid)
                 .execute(&mut *tx)
                 .await?;
+                record_article_version(
+                    &mut tx,
+                    i64::from(acc_id),
+                    None,
+                    aid,
+                    cur_status,
+                    title.clone(),
+                    content.clone(),
+                    Some(updated_at),
+                    status_num,
+                    title,
+                    content,
+                )
+                .await?;
             }
         }
         ArticleBulkAction::UpdateCategory(cid) => {
@@ -1485,6 +1676,10 @@ async fn run_article_bulk_action(
             .await?;
         }
         ArticleBulkAction::Delete => {
+            sqlx::query("DELETE FROM article_versions WHERE article_id = ANY($1)")
+                .bind(matched_ids)
+                .execute(&mut *tx)
+                .await?;
             sqlx::query(
                 "UPDATE articles SET associated_article_id=NULL WHERE portal_id=$1 AND associated_article_id = ANY($2)",
             )
@@ -1860,16 +2055,281 @@ async fn search_articles(
         .collect();
     Ok(Json(json!({ "payload": { "articles": articles } })))
 }
+const PORTAL_ACCESS_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+fn portal_visibility(p: &Value) -> &str {
+    p["config"]["visibility"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("public")
+}
+
+fn validate_portal_visibility(cfg: &Value) -> Result<(), ApiError> {
+    if let Some(vis) = cfg.get("visibility").and_then(Value::as_str)
+        && !matches!(vis, "public" | "private_with_password")
+    {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid portal visibility".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn portal_password_salt(p: &Value) -> Option<&str> {
+    p["password_digest"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|digest| &digest[digest.len().saturating_sub(29)..])
+}
+
+fn portal_cookie_name(pid: i64) -> String {
+    format!("portal_access_{pid}")
+}
+
+fn sign_portal_access_token(pid: i64, salt: &str, now_ts: i64) -> String {
+    crate::common::sign_oauth_claims(
+        "portal_access",
+        &json!({
+            "purpose": "portal_access",
+            "portal_id": pid,
+            "pw": salt,
+            "exp": now_ts + PORTAL_ACCESS_TTL_SECS,
+        }),
+    )
+}
+
+fn verify_portal_access_token(p: &Value, token: &str, now_ts: i64) -> bool {
+    let Some(expected_salt) = portal_password_salt(p) else {
+        return false;
+    };
+    let Some(claims) = crate::common::verify_oauth_claims("portal_access", token) else {
+        return false;
+    };
+    claims["purpose"].as_str() == Some("portal_access")
+        && claims["portal_id"].as_i64() == Some(id(p))
+        && claims["pw"].as_str() == Some(expected_salt)
+        && claims["exp"].as_i64().is_some_and(|exp| exp > now_ts)
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+fn is_portal_unlocked(p: &Value, headers: &HeaderMap) -> bool {
+    if portal_visibility(p) != "private_with_password" {
+        return true;
+    }
+    let cname = portal_cookie_name(id(p));
+    extract_cookie(headers, &cname)
+        .is_some_and(|tok| verify_portal_access_token(p, tok, chrono::Utc::now().timestamp()))
+}
+
+fn wants_html(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/html"))
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_portal_password_response(
+    p: &Value,
+    headers: &HeaderMap,
+    return_to: &str,
+    status: StatusCode,
+    invalid_password: bool,
+) -> Response {
+    let mut resp = if wants_html(headers) {
+        let slug = p["slug"].as_str().unwrap_or("");
+        let name = html_escape(p["name"].as_str().unwrap_or("Help Center"));
+        let ret = html_escape(return_to);
+        let err_html = if invalid_password {
+            "<p role=\"alert\" style=\"color:#dc2626;font-size:14px;margin:6px 0 0\">That password is incorrect. Try again.</p>"
+        } else {
+            ""
+        };
+        let html = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex, nofollow\"><title>{name}</title></head><body style=\"font-family:system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:16px\"><main style=\"width:100%;max-width:360px\"><h1 style=\"font-size:20px;margin:0 0 6px\">This help center is password protected</h1><p style=\"font-size:14px;color:#475569;margin:0 0 16px\">Enter the password to continue.</p><form method=\"post\" action=\"/hc/{slug}/unlock\"><input type=\"hidden\" name=\"return_to\" value=\"{ret}\"><input type=\"password\" name=\"password\" required autofocus autocomplete=\"current-password\" placeholder=\"Password\" style=\"width:100%;box-sizing:border-box;height:40px;padding:0 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:14px\">{err_html}<button type=\"submit\" style=\"width:100%;height:40px;margin-top:12px;border:0;border-radius:8px;background:#1f93ff;color:#fff;font-weight:500;cursor:pointer\">Continue</button></form></main></body></html>"
+        );
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response()
+    } else {
+        let msg = if invalid_password {
+            "That password is incorrect. Try again."
+        } else {
+            "This help center is password protected"
+        };
+        (status, Json(json!({ "error": msg }))).into_response()
+    };
+    attach_no_store_noindex(&mut resp);
+    resp
+}
+
+fn attach_no_store_noindex(resp: &mut Response) {
+    resp.headers_mut().insert(
+        "x-robots-tag",
+        header::HeaderValue::from_static("noindex, nofollow"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+}
+
+fn enforce_portal_access(
+    p: &Value,
+    headers: &HeaderMap,
+    return_to: &str,
+) -> Result<(), Box<Response>> {
+    if is_portal_unlocked(p, headers) {
+        Ok(())
+    } else {
+        Err(Box::new(render_portal_password_response(
+            p,
+            headers,
+            return_to,
+            StatusCode::UNAUTHORIZED,
+            false,
+        )))
+    }
+}
+
+fn safe_return_path(slug: &str, return_to: Option<&str>) -> String {
+    let home = format!("/hc/{slug}");
+    match return_to.map(str::trim) {
+        Some(rt) if rt.starts_with(&format!("{home}/")) || rt == home => rt.to_string(),
+        _ => home,
+    }
+}
+
 async fn public_redirect(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
-) -> ApiResult<Redirect> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
-    Ok(Redirect::temporary(&format!(
-        "/hc/{}/{}",
-        slug,
-        default_locale(&p)
-    )))
+    if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}")) {
+        return Ok(*resp);
+    }
+    let mut resp =
+        Redirect::temporary(&format!("/hc/{}/{}", slug, default_locale(&p))).into_response();
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
+    Ok(resp)
+}
+
+async fn public_portal_unlock(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    body: Bytes,
+) -> Result<Response, PublicPortalError> {
+    let p = public_portal_row(&st.db, &slug).await?;
+    let ip = headers
+        .get("x-forwarded-for")
+        .or_else(|| headers.get("x-real-ip"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    if let Some(retry) =
+        crate::auth::check_window_rate_limit(&st.db, &format!("portal_unlock:{ip}:{slug}"), 300, 10)
+            .await
+    {
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("Retry later in {retry}s"),
+        )
+        .into());
+    }
+
+    let (password, return_to) = if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+        (
+            v["password"].as_str().unwrap_or("").to_string(),
+            v["return_to"].as_str().map(str::to_string),
+        )
+    } else {
+        let mut pw = String::new();
+        let mut ret = None;
+        for (k, v) in url::form_urlencoded::parse(&body) {
+            if k == "password" {
+                pw = v.into_owned();
+            } else if k == "return_to" {
+                ret = Some(v.into_owned());
+            }
+        }
+        (pw, ret)
+    };
+
+    let target = safe_return_path(&slug, return_to.as_deref());
+    if portal_visibility(&p) != "private_with_password" {
+        return Ok(Redirect::to(&target).into_response());
+    }
+
+    let digest = p["password_digest"].as_str().unwrap_or("").to_string();
+    let ok = !digest.is_empty() && crate::auth::verify_password_async(password, digest).await;
+    if !ok {
+        return Ok(render_portal_password_response(
+            &p,
+            &headers,
+            &target,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            true,
+        ));
+    }
+
+    let salt = portal_password_salt(&p).unwrap_or("");
+    let tok = sign_portal_access_token(id(&p), salt, chrono::Utc::now().timestamp());
+    let cname = portal_cookie_name(id(&p));
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let secure = if is_https { "; Secure" } else { "" };
+    let cookie = format!(
+        "{cname}={tok}; Path=/hc/{slug}; Max-Age={PORTAL_ACCESS_TTL_SECS}; HttpOnly; SameSite=Lax{secure}"
+    );
+    let mut resp = if !wants_html(&headers)
+        && headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.contains("application/json"))
+    {
+        (
+            StatusCode::OK,
+            Json(json!({ "unlocked": true, "redirect_to": target })),
+        )
+            .into_response()
+    } else {
+        Redirect::to(&target).into_response()
+    };
+    if let Ok(hv) = header::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    attach_no_store_noindex(&mut resp);
+    Ok(resp)
 }
 fn public_locale_codes(portal: &Value) -> Vec<String> {
     let allowed: Vec<String> = portal["config"]["allowed_locales"]
@@ -1955,11 +2415,15 @@ fn attach_canonical_header(resp: &mut Response, canonical: Option<&str>) {
 
 async fn public_portal(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     let locale = locale.strip_suffix(".json").unwrap_or(&locale);
+    if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}")) {
+        return Ok(*resp);
+    }
     let is_plain = q.get("plain").is_some_and(|v| v == "true");
     let canonical = canonical_url_for(
         &p,
@@ -1974,13 +2438,22 @@ async fn public_portal(
     body["canonical_url"] = json!(canonical);
     let mut resp = Json(body).into_response();
     attach_canonical_header(&mut resp, canonical.as_deref());
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
     Ok(resp)
 }
 async fn public_categories(
     State(st): State<AppState>,
-    Path((slug, _locale)): Path<(String, String)>,
-) -> ApiResult {
+    headers: HeaderMap,
+    Path((slug, locale)): Path<(String, String)>,
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
+    if let Err(resp) =
+        enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}/categories"))
+    {
+        return Ok(*resp);
+    }
     let rows: Vec<Value> = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 ORDER BY position",
     )
@@ -1991,17 +2464,29 @@ async fn public_categories(
     for c in rows {
         out.push(category_json(&st.db, &c, None, true).await?);
     }
-    Ok(Json(json!({"payload":out})))
+    let mut resp = Json(json!({"payload":out})).into_response();
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
+    Ok(resp)
 }
 async fn public_articles_impl(
     db: &Db,
     frontend_url: &str,
+    headers: &HeaderMap,
     slug: &str,
     locale: &str,
     q: &Params,
     category: Option<&str>,
-) -> Result<(Value, Option<String>), ApiError> {
+) -> Result<Result<(Value, Option<String>, bool), Box<Response>>, PublicPortalError> {
     let p = public_portal_row(db, slug).await?;
+    let suffix = match category {
+        Some(cat) => format!("{locale}/categories/{cat}"),
+        None => format!("{locale}/articles"),
+    };
+    if let Err(resp) = enforce_portal_access(&p, headers, &format!("/hc/{slug}/{suffix}")) {
+        return Ok(Err(resp));
+    }
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM articles WHERE portal_id=$1 AND locale=$2 AND status=1",
     )
@@ -2025,10 +2510,6 @@ async fn public_articles_impl(
         out.push(article_json(db, &a, true).await?);
     }
     let is_plain = q.get("plain").is_some_and(|v| v == "true");
-    let suffix = match category {
-        Some(cat) => format!("{locale}/categories/{cat}"),
-        None => format!("{locale}/articles"),
-    };
     let canonical = canonical_url_for(
         &p,
         frontend_url,
@@ -2038,48 +2519,73 @@ async fn public_articles_impl(
         false,
         false,
     );
-    Ok((
+    Ok(Ok((
         json!({"payload":out,"meta":{"articles_count":count},"canonical_url":canonical}),
         canonical,
-    ))
+        portal_visibility(&p) == "private_with_password",
+    )))
 }
 async fn public_articles(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
-    let (body, canonical) =
-        public_articles_impl(&st.db, &st.frontend_url, &slug, &locale, &q, None).await?;
+) -> Result<Response, PublicPortalError> {
+    let (body, canonical, protected) =
+        match public_articles_impl(&st.db, &st.frontend_url, &headers, &slug, &locale, &q, None)
+            .await?
+        {
+            Ok(v) => v,
+            Err(resp) => return Ok(*resp),
+        };
     let mut resp = Json(body).into_response();
     attach_canonical_header(&mut resp, canonical.as_deref());
+    if protected {
+        attach_no_store_noindex(&mut resp);
+    }
     Ok(resp)
 }
 async fn public_category_articles(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, locale, category)): Path<(String, String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
-    let (body, canonical) = public_articles_impl(
+) -> Result<Response, PublicPortalError> {
+    let (body, canonical, protected) = match public_articles_impl(
         &st.db,
         &st.frontend_url,
+        &headers,
         &slug,
         &locale,
         &q,
         Some(&category),
     )
-    .await?;
+    .await?
+    {
+        Ok(v) => v,
+        Err(resp) => return Ok(*resp),
+    };
     let mut resp = Json(body).into_response();
     attach_canonical_header(&mut resp, canonical.as_deref());
+    if protected {
+        attach_no_store_noindex(&mut resp);
+    }
     Ok(resp)
 }
 async fn public_article(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, article)): Path<(String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
+    if let Err(resp) =
+        enforce_portal_access(&p, &headers, &format!("/hc/{slug}/articles/{article}"))
+    {
+        return Ok(*resp);
+    }
     let preview_aid = q.get("preview_token").and_then(|tok| {
-        let claims = crate::common::verify_oauth_claims(tok)?;
+        let claims = crate::common::verify_oauth_claims("article_preview", tok)?;
         if claims["purpose"].as_str() == Some("article_preview")
             && claims["portal_id"].as_i64() == Some(id(&p))
         {
@@ -2097,7 +2603,7 @@ async fn public_article(
         .fetch_optional(&st.db)
         .await?;
         let Some((aid, status)) = aid else {
-            return Err(ApiError::not_found());
+            return Err(ApiError::not_found().into());
         };
         if status == 1 && preview_aid != Some(aid) {
             sqlx::query("UPDATE articles SET views = COALESCE(views, 0) + 1 WHERE id = $1")
@@ -2182,9 +2688,13 @@ async fn public_article(
 
 async fn public_sitemap(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
+    if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/sitemap.xml")) {
+        return Ok(*resp);
+    }
     let disable_index = p["config"]["disable_search_indexing"]
         .as_bool()
         .unwrap_or(false);
@@ -2217,39 +2727,71 @@ async fn public_sitemap(
         ));
     }
     xml.push_str("</urlset>\n");
-    Ok((
+    let mut resp = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
         xml,
     )
-        .into_response())
+        .into_response();
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
+    Ok(resp)
 }
 
 async fn public_search(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, locale)): Path<(String, String)>,
     Query(mut q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
+    let p = public_portal_row(&st.db, &slug).await?;
+    if let Err(resp) = enforce_portal_access(&p, &headers, &format!("/hc/{slug}/{locale}/search")) {
+        return Ok(*resp);
+    }
     let mut resp = if q.get("query").is_none_or(|s| s.trim().is_empty()) {
         Json(json!({ "payload": [], "meta": { "articles_count": 0 } })).into_response()
     } else {
         q.entry("per_page".into()).or_insert_with(|| "10".into());
-        let (body, _) =
-            public_articles_impl(&st.db, &st.frontend_url, &slug, &locale, &q, None).await?;
+        let (body, _, _) = match public_articles_impl(
+            &st.db,
+            &st.frontend_url,
+            &headers,
+            &slug,
+            &locale,
+            &q,
+            None,
+        )
+        .await?
+        {
+            Ok(v) => v,
+            Err(resp) => return Ok(*resp),
+        };
         Json(body).into_response()
     };
     resp.headers_mut()
         .insert("x-robots-tag", header::HeaderValue::from_static("noindex"));
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
     Ok(resp)
 }
 
 async fn public_category_show(
     State(st): State<AppState>,
+    headers: HeaderMap,
     Path((slug, locale, category)): Path<(String, String, String)>,
     Query(q): Query<Params>,
-) -> Result<Response, ApiError> {
+) -> Result<Response, PublicPortalError> {
     let p = public_portal_row(&st.db, &slug).await?;
     let category = category.strip_suffix(".json").unwrap_or(&category);
+    if let Err(resp) = enforce_portal_access(
+        &p,
+        &headers,
+        &format!("/hc/{slug}/{locale}/categories/{category}"),
+    ) {
+        return Ok(*resp);
+    }
     let c: Value = sqlx::query_scalar(
         "SELECT to_jsonb(c) FROM categories c WHERE portal_id=$1 AND locale=$2 AND slug=$3 LIMIT 1",
     )
@@ -2285,6 +2827,9 @@ async fn public_category_show(
     cat["canonical_url"] = json!(canonical);
     let mut resp = Json(cat).into_response();
     attach_canonical_header(&mut resp, canonical.as_deref());
+    if portal_visibility(&p) == "private_with_password" {
+        attach_no_store_noindex(&mut resp);
+    }
     Ok(resp)
 }
 
@@ -2382,9 +2927,405 @@ fn validate_portal_footer_config(cfg: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+const MAX_ARTICLE_VERSIONS: i64 = 20;
+
+fn should_record_article_version(
+    old_status: i32,
+    new_status: i32,
+    old_title: Option<&str>,
+    new_title: Option<&str>,
+    old_content: Option<&str>,
+    new_content: Option<&str>,
+) -> bool {
+    let published_text_changed = new_status == 1
+        && (old_status != 1 || old_title != new_title || old_content != new_content);
+    let left_published = old_status == 1 && new_status != 1;
+    published_text_changed || left_published
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_article_version(
+    conn: &mut sqlx::PgConnection,
+    account_id: i64,
+    user_id: Option<i64>,
+    article_id: i64,
+    old_status: i32,
+    old_title: Option<String>,
+    old_content: Option<String>,
+    old_updated_at: Option<chrono::NaiveDateTime>,
+    new_status: i32,
+    new_title: Option<String>,
+    new_content: Option<String>,
+) -> Result<(), sqlx::Error> {
+    if !should_record_article_version(
+        old_status,
+        new_status,
+        old_title.as_deref(),
+        new_title.as_deref(),
+        old_content.as_deref(),
+        new_content.as_deref(),
+    ) {
+        return Ok(());
+    }
+    let existing_count: i64 =
+        sqlx::query_scalar("SELECT count(*)::bigint FROM article_versions WHERE article_id=$1")
+            .bind(article_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if existing_count == 0 && old_status == 1 {
+        sqlx::query(
+            "INSERT INTO article_versions (account_id, article_id, user_id, title, content, created_at, updated_at)
+             VALUES ($1, $2, NULL, $3, $4, COALESCE($5, now()), COALESCE($5, now()))",
+        )
+        .bind(account_id)
+        .bind(article_id)
+        .bind(old_title)
+        .bind(old_content)
+        .bind(old_updated_at)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if new_status != 1 {
+        return Ok(());
+    }
+    let latest: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT title, content FROM article_versions WHERE article_id=$1 ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(article_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if latest.as_ref().is_some_and(|(lt, lc)| {
+        lt.as_deref() == new_title.as_deref() && lc.as_deref() == new_content.as_deref()
+    }) {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO article_versions (account_id, article_id, user_id, title, content, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, now(), now())",
+    )
+    .bind(account_id)
+    .bind(article_id)
+    .bind(user_id)
+    .bind(new_title)
+    .bind(new_content)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM article_versions WHERE id IN (
+            SELECT id FROM article_versions WHERE article_id=$1 ORDER BY created_at DESC, id DESC OFFSET $2
+        )",
+    )
+    .bind(article_id)
+    .bind(MAX_ARTICLE_VERSIONS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn ensure_article_version_history_enabled(db: &Db, account_id: i64) -> Result<(), ApiError> {
+    if !crate::common::account_feature_enabled(db, account_id, "article_version_history").await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
+fn version_json(
+    id: i64,
+    article_id: i64,
+    title: Option<String>,
+    created_at: i64,
+    user: Option<(i64, Option<String>, Option<String>, Option<String>)>,
+) -> Value {
+    let user_val = match user {
+        Some((uid, name, display_name, _avatar)) => json!({
+            "id": uid,
+            "name": name,
+            "available_name": display_name.or(name),
+            "thumbnail": "",
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "id": id,
+        "article_id": article_id,
+        "title": title,
+        "created_at": created_at,
+        "user": user_val,
+    })
+}
+
+async fn article_versions_index(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid)): Path<(i64, String, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account).await?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let _ = article_row(&st.db, id(&p), aid).await?;
+    let rows: Vec<(
+        i64,
+        i64,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "SELECT v.id::bigint, v.article_id::bigint, v.title,
+                EXTRACT(EPOCH FROM v.created_at)::bigint,
+                u.id::bigint, u.name, u.display_name
+         FROM article_versions v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.article_id = $1 AND v.account_id = $2
+         ORDER BY v.created_at DESC, v.id DESC",
+    )
+    .bind(aid)
+    .bind(account)
+    .fetch_all(&st.db)
+    .await?;
+    let payload: Vec<Value> = rows
+        .into_iter()
+        .map(|(vid, art_id, title, created_at, uid, uname, dname)| {
+            let user = uid.map(|id| (id, uname, dname, None));
+            version_json(vid, art_id, title, created_at, user)
+        })
+        .collect();
+    Ok(Json(json!({ "payload": payload })))
+}
+
+async fn article_versions_show(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid, version_id)): Path<(i64, String, i64, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account).await?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let _ = article_row(&st.db, id(&p), aid).await?;
+    let row: (
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT v.id::bigint, v.article_id::bigint, v.title, v.content,
+                EXTRACT(EPOCH FROM v.created_at)::bigint,
+                u.id::bigint, u.name, u.display_name
+         FROM article_versions v
+         LEFT JOIN users u ON u.id = v.user_id
+         WHERE v.id = $1 AND v.article_id = $2 AND v.account_id = $3",
+    )
+    .bind(version_id)
+    .bind(aid)
+    .bind(account)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let (vid, art_id, title, content, created_at, uid, uname, dname) = row;
+    let user = uid.map(|id| (id, uname, dname, None));
+    let mut obj = version_json(vid, art_id, title, created_at, user);
+    obj["content"] = json!(content);
+    Ok(Json(json!({ "payload": obj })))
+}
+
+async fn article_versions_restore(
+    State(st): State<AppState>,
+    u: CurrentUser,
+    Path((account, slug, aid, version_id)): Path<(i64, String, i64, i64)>,
+) -> ApiResult {
+    require_account(&st.db, &u, account)
+        .await?
+        .require_admin()?;
+    ensure_article_version_history_enabled(&st.db, account).await?;
+    let p = portal(&st.db, account, &slug).await?;
+    let pid = id(&p);
+    let art = article_row(&st.db, pid, aid).await?;
+    let (v_title, v_content): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT title, content FROM article_versions WHERE id=$1 AND article_id=$2 AND account_id=$3",
+    )
+    .bind(version_id)
+    .bind(aid)
+    .bind(account)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let updated: Value = if art["status"].as_i64() == Some(1) {
+        let same = art["title"].as_str() == v_title.as_deref()
+            && art["content"].as_str() == v_content.as_deref();
+        if same {
+            sqlx::query_scalar(
+                "UPDATE articles SET draft_title=NULL, draft_content=NULL WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+            )
+            .bind(aid)
+            .bind(pid)
+            .fetch_one(&st.db)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "UPDATE articles SET draft_title=$3, draft_content=$4 WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+            )
+            .bind(aid)
+            .bind(pid)
+            .bind(v_title)
+            .bind(v_content)
+            .fetch_one(&st.db)
+            .await?
+        }
+    } else {
+        sqlx::query_scalar(
+            "UPDATE articles SET title=$3, content=$4, draft_title=NULL, draft_content=NULL, updated_at=now() WHERE id=$1 AND portal_id=$2 RETURNING to_jsonb(articles.*)",
+        )
+        .bind(aid)
+        .bind(pid)
+        .bind(v_title)
+        .bind(v_content)
+        .fetch_one(&st.db)
+        .await?
+    };
+    Ok(Json(json!({
+        "payload": article_json(&st.db, &updated, false).await?
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run only against an explicitly supplied disposable PostgreSQL database.
+    #[tokio::test]
+    #[ignore = "requires PORTAL_TEST_DATABASE_URL for temporary tables"]
+    async fn suspended_portal_public_handlers_return_uncacheable_empty_404() {
+        let url = std::env::var("PORTAL_TEST_DATABASE_URL").expect("disposable test database URL");
+        let db = crate::tenant::Db::new(
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+            false,
+        );
+        sqlx::query("CREATE TEMP TABLE accounts (id integer, status integer)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TABLE portals (id integer, account_id integer, slug text, archived boolean, config jsonb)")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO accounts VALUES (1, 1)")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO portals VALUES (1, 1, 'docs', false, '{}')")
+            .execute(&db)
+            .await
+            .unwrap();
+        let st = AppState {
+            db: db.clone(),
+            hub: crate::cable::Hub::default(),
+            public_dir: std::path::PathBuf::new(),
+            frontend_url: "http://localhost".into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/hc/docs", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, public_routes().with_state(st))
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for path in [
+            "",
+            "/unlock",
+            "/en",
+            "/en/search",
+            "/en/categories",
+            "/en/categories.json",
+            "/en/articles",
+            "/en/articles.json",
+            "/en/categories/category/articles",
+            "/en/categories/category",
+            "/sitemap.xml",
+            "/articles/article",
+            "/articles/article.md",
+            "/articles/article.png",
+        ] {
+            let url = format!("{base}{path}");
+            let req = if path == "/unlock" {
+                client.post(url)
+            } else {
+                client.get(url)
+            };
+            let response = req.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store",
+                "{path}"
+            );
+            assert!(response.bytes().await.unwrap().is_empty(), "{path}");
+        }
+        sqlx::query("UPDATE pg_temp.accounts SET status = 0 WHERE id = 1")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get(base).send().await.unwrap().status(),
+            StatusCode::TEMPORARY_REDIRECT
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn article_version_recording_rules() {
+        assert!(should_record_article_version(
+            0,
+            1,
+            Some("Draft"),
+            Some("Live"),
+            Some("A"),
+            Some("A")
+        ));
+        assert!(should_record_article_version(
+            1,
+            1,
+            Some("Live"),
+            Some("Live"),
+            Some("Old"),
+            Some("New")
+        ));
+        assert!(should_record_article_version(
+            1,
+            0,
+            Some("Live"),
+            Some("Live"),
+            Some("A"),
+            Some("A")
+        ));
+        assert!(!should_record_article_version(
+            1,
+            1,
+            Some("Live"),
+            Some("Live"),
+            Some("Same"),
+            Some("Same")
+        ));
+        assert!(!should_record_article_version(
+            0,
+            0,
+            Some("Draft 1"),
+            Some("Draft 2"),
+            Some("A"),
+            Some("B")
+        ));
+    }
 
     #[test]
     fn portal_footer_validation() {
@@ -2418,5 +3359,47 @@ mod tests {
             "footer_columns": [{ "links": [{ "label": "   ", "url": "https://example.com" }] }]
         });
         assert!(validate_portal_footer_config(&blank_label).is_err());
+    }
+
+    #[test]
+    fn portal_access_token_and_return_path() {
+        assert_eq!(
+            safe_return_path("docs", Some("/hc/docs/en/articles")),
+            "/hc/docs/en/articles"
+        );
+        assert_eq!(
+            safe_return_path("docs", Some("https://evil.com")),
+            "/hc/docs"
+        );
+        assert_eq!(safe_return_path("docs", Some("/hc/other/en")), "/hc/docs");
+
+        assert!(validate_portal_visibility(&json!({"visibility": "public"})).is_ok());
+        assert!(
+            validate_portal_visibility(&json!({"visibility": "private_with_password"})).is_ok()
+        );
+        assert!(validate_portal_visibility(&json!({"visibility": "bogus"})).is_err());
+
+        let portal = json!({
+            "id": 7,
+            "password_digest": "$argon2id$v=19$m=19456,t=2,p=1$salt1$hash_value_1",
+            "config": { "visibility": "private_with_password" }
+        });
+        let now_ts = chrono::Utc::now().timestamp();
+        let salt = portal_password_salt(&portal).unwrap();
+        let tok = sign_portal_access_token(7, salt, now_ts);
+        assert!(verify_portal_access_token(&portal, &tok, now_ts + 100));
+        assert!(!verify_portal_access_token(
+            &portal,
+            &tok,
+            now_ts + PORTAL_ACCESS_TTL_SECS
+        ));
+
+        // Password change rotates trailing salt and invalidates earlier token.
+        let rotated = json!({
+            "id": 7,
+            "password_digest": "$argon2id$v=19$m=19456,t=2,p=1$salt2$hash_value_2",
+            "config": { "visibility": "private_with_password" }
+        });
+        assert!(!verify_portal_access_token(&rotated, &tok, now_ts + 100));
     }
 }

@@ -1,12 +1,12 @@
 //! Voice & Calls (Twilio Voice + WhatsApp Calling + Inbox Voice Settings).
 //! Mirrors chatwoot/enterprise/app/controllers/{api/v1/accounts/{calls,conference,whatsapp_calls,inboxes},twilio/voice}_controller.rb.
 use crate::tenant::Db;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     Form, Json, Router,
-    extract::{Path, Query, State},
-    http::{HeaderValue, StatusCode, header},
+    extract::{OriginalUri, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, patch, post, put},
 };
@@ -719,8 +719,8 @@ async fn conference_token(
     let raw_secret = row
         .try_get::<Option<String>, _>("api_key_secret")?
         .map(|s| crate::ar_encryption::decrypt(&s))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "pulsar-voice-secret".into());
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::bad("Twilio API key secret is not configured"))?;
     let twiml_app_sid = row
         .try_get::<Option<String>, _>("twiml_app_sid")?
         .unwrap_or_default();
@@ -1107,7 +1107,7 @@ fn xml_response(xml: String) -> Response {
         .into_response()
 }
 
-async fn find_twilio_voice_inbox(db: &Db, phone: &str) -> Result<(i64, i64), ApiError> {
+async fn find_twilio_voice_inbox(db: &Db, phone: &str) -> Result<(i64, i64, String), ApiError> {
     let clean = phone.trim();
     let with_plus = if clean.starts_with('+') {
         clean.to_string()
@@ -1115,7 +1115,7 @@ async fn find_twilio_voice_inbox(db: &Db, phone: &str) -> Result<(i64, i64), Api
         format!("+{clean}")
     };
     let row = sqlx::query(
-        "SELECT i.account_id::bigint AS account_id, i.id::bigint AS inbox_id
+        "SELECT i.account_id::bigint AS account_id, i.id::bigint AS inbox_id, t.auth_token
          FROM inboxes i
          JOIN channel_twilio_sms t ON i.channel_type = 'Channel::TwilioSms' AND i.channel_id = t.id
          WHERE t.voice_enabled = true AND (t.phone_number = $1 OR t.phone_number = $2)
@@ -1126,15 +1126,73 @@ async fn find_twilio_voice_inbox(db: &Db, phone: &str) -> Result<(i64, i64), Api
     .fetch_optional(db)
     .await?
     .ok_or_else(ApiError::not_found)?;
-    Ok((row.try_get("account_id")?, row.try_get("inbox_id")?))
+    Ok((
+        row.try_get("account_id")?,
+        row.try_get("inbox_id")?,
+        crate::ar_encryption::decrypt(&row.try_get::<String, _>("auth_token")?),
+    ))
+}
+
+fn verify_voice_signature(
+    token: &str,
+    url: &str,
+    params: &BTreeMap<String, String>,
+    sig: Option<&str>,
+) -> bool {
+    use base64::Engine as _;
+    if token.trim().is_empty() {
+        return false;
+    }
+    let Some(signature) =
+        sig.and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+    else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<sha1::Sha1>::new_from_slice(token.as_bytes()) else {
+        return false;
+    };
+    mac.update(url.as_bytes());
+    for (key, value) in params {
+        mac.update(key.as_bytes());
+        mac.update(value.as_bytes());
+    }
+    mac.verify_slice(&signature).is_ok()
+}
+
+fn authorize_voice(
+    st: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+    uri: &OriginalUri,
+    params: &HashMap<String, String>,
+) -> Result<(), ApiError> {
+    let url = format!(
+        "{}{}",
+        st.frontend_url.trim_end_matches('/'),
+        uri.0
+            .path_and_query()
+            .map(|v| v.as_str())
+            .unwrap_or(uri.0.path())
+    );
+    let sorted = params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let sig = headers
+        .get("x-twilio-signature")
+        .and_then(|v| v.to_str().ok());
+    if !verify_voice_signature(token, &url, &sorted, sig) {
+        return Err(ApiError::unauthorized());
+    }
+    Ok(())
 }
 
 async fn twilio_call_twiml(
     State(st): State<AppState>,
     Path(phone): Path<String>,
+    headers: HeaderMap,
+    uri: OriginalUri,
     Form(params): Form<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let (account_id, inbox_id) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    let (account_id, inbox_id, token) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    authorize_voice(&st, &token, &headers, &uri, &params)?;
     let call_sid = params
         .get("CallSid")
         .cloned()
@@ -1212,9 +1270,12 @@ async fn twilio_resume_twiml(Path(_phone): Path<String>) -> Response {
 async fn twilio_status(
     State(st): State<AppState>,
     Path(phone): Path<String>,
+    headers: HeaderMap,
+    uri: OriginalUri,
     Form(params): Form<HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
-    let (account_id, _) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    let (account_id, _, token) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    authorize_voice(&st, &token, &headers, &uri, &params)?;
     let Some(call_sid) = params.get("CallSid") else {
         return Ok(StatusCode::NO_CONTENT);
     };
@@ -1247,9 +1308,12 @@ async fn twilio_status(
 async fn twilio_conference_status(
     State(st): State<AppState>,
     Path(phone): Path<String>,
+    headers: HeaderMap,
+    uri: OriginalUri,
     Form(params): Form<HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
-    let (account_id, _) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    let (account_id, _, token) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    authorize_voice(&st, &token, &headers, &uri, &params)?;
     if let (Some(call_sid), Some(conf_sid)) = (params.get("CallSid"), params.get("ConferenceSid")) {
         let _ = sqlx::query(
             "UPDATE calls SET meta = COALESCE(meta, '{}'::jsonb) || $1, updated_at = now()
@@ -1267,9 +1331,12 @@ async fn twilio_conference_status(
 async fn twilio_recording_status(
     State(st): State<AppState>,
     Path(phone): Path<String>,
+    headers: HeaderMap,
+    uri: OriginalUri,
     Form(params): Form<HashMap<String, String>>,
 ) -> Result<StatusCode, ApiError> {
-    let (account_id, _) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    let (account_id, _, token) = find_twilio_voice_inbox(&st.db, &phone).await?;
+    authorize_voice(&st, &token, &headers, &uri, &params)?;
     if let (Some(call_sid), Some(rec_url)) = (params.get("CallSid"), params.get("RecordingUrl")) {
         let _ = sqlx::query(
             "UPDATE calls SET meta = COALESCE(meta, '{}'::jsonb) || $1, updated_at = now()
@@ -1531,13 +1598,12 @@ async fn transcribe_call(
     body: Option<Json<Value>>,
 ) -> ApiResult {
     require_account(&st.db, &user, account_id).await?;
-    let row: Option<(Option<Value>, Option<String>)> = sqlx::query_as(
-        "SELECT meta, transcript FROM calls WHERE account_id = $1 AND id = $2",
-    )
-    .bind(account_id)
-    .bind(id)
-    .fetch_optional(&st.db)
-    .await?;
+    let row: Option<(Option<Value>, Option<String>)> =
+        sqlx::query_as("SELECT meta, transcript FROM calls WHERE account_id = $1 AND id = $2")
+            .bind(account_id)
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
     let (meta, existing_transcript) = row.ok_or_else(ApiError::not_found)?;
     if let Some(t) = existing_transcript.filter(|s| !s.trim().is_empty()) {
         let mut call = call_json(&st.db, account_id, id).await?;
@@ -1557,13 +1623,47 @@ async fn transcribe_call(
         .await
         .map_err(|_| ApiError::bad("Failed to fetch call recording"))?;
     let text = call_whisper_transcribe(&st.db, "call-recording.mp3", &ct, &bytes).await?;
-    sqlx::query("UPDATE calls SET transcript = $1, updated_at = now() WHERE account_id = $2 AND id = $3")
-        .bind(&text)
-        .bind(account_id)
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    sqlx::query(
+        "UPDATE calls SET transcript = $1, updated_at = now() WHERE account_id = $2 AND id = $3",
+    )
+    .bind(&text)
+    .bind(account_id)
+    .bind(id)
+    .execute(&st.db)
+    .await?;
     let val = call_json(&st.db, account_id, id).await?;
-    st.hub.to_account(account_id, "voice_call.updated", val.clone());
+    st.hub
+        .to_account(account_id, "voice_call.updated", val.clone());
     Ok(Json(val))
+}
+
+#[cfg(test)]
+mod voice_auth_tests {
+    use super::*;
+    #[test]
+    fn voice_signature_fails_closed() {
+        use base64::Engine as _;
+        let params = std::collections::BTreeMap::from([("CallSid".to_string(), "CA1".to_string())]);
+        let mut mac = Hmac::<sha1::Sha1>::new_from_slice(b"secret").unwrap();
+        mac.update(b"https://example.com/twilio/voice/status/1CallSidCA1");
+        let sig = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        assert!(verify_voice_signature(
+            "secret",
+            "https://example.com/twilio/voice/status/1",
+            &params,
+            Some(&sig)
+        ));
+        assert!(!verify_voice_signature(
+            "",
+            "https://example.com/twilio/voice/status/1",
+            &params,
+            Some(&sig)
+        ));
+        assert!(!verify_voice_signature(
+            "secret",
+            "https://example.com/twilio/voice/status/1",
+            &params,
+            None
+        ));
+    }
 }

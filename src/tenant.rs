@@ -3,7 +3,7 @@
 //! Requests under `/api/v{1,2}/accounts/{id}` run inside a task-local account scope (see `scope_account`).
 //! When `TENANT_RLS=1`, every statement a handler runs through `Db` while that scope is set executes inside its own
 //! transaction that first runs `set_config('app.account_id', <id>, true)`. The row-level security policies from
-//! migration 0011 read that setting, so a query that forgets its `account_id` filter still only sees (and can only
+//! `migrations/optional/tenant_rls.sql` read that setting, so a query that forgets its `account_id` filter still only sees (and can only
 //! write) rows of the account in the URL.
 //!
 //! The setting is transaction-local, so it is safe behind PgBouncer in transaction mode. Code that runs without a
@@ -12,10 +12,10 @@
 
 use std::future::Future;
 
-use futures::{future::BoxFuture, stream::BoxStream, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use sqlx::{
-    postgres::{PgConnection, PgQueryResult, PgRow},
     Either, Execute, Executor, PgPool, Postgres, Transaction,
+    postgres::{PgConnection, PgQueryResult, PgRow},
 };
 
 tokio::task_local! {
@@ -29,11 +29,20 @@ pub fn with_scope<F: Future>(account_id: i64, fut: F) -> impl Future<Output = F:
 
 /// Account id from `/api/v1/accounts/{id}/...` or `/api/v2/accounts/{id}/...`.
 pub fn account_from_path(path: &str) -> Option<i64> {
-    let rest = path.strip_prefix("/api/v1/accounts/").or_else(|| path.strip_prefix("/api/v2/accounts/"))?;
-    rest.split('/').next()?.parse::<i64>().ok().filter(|id| *id > 0)
+    let rest = path
+        .strip_prefix("/api/v1/accounts/")
+        .or_else(|| path.strip_prefix("/api/v2/accounts/"))?;
+    rest.split('/')
+        .next()?
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
 }
 
-pub async fn scope_account(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+pub async fn scope_account(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
     match account_from_path(req.uri().path()) {
         Some(id) => with_scope(id, next.run(req)).await,
         None => next.run(req).await,
@@ -60,7 +69,11 @@ impl Db {
     }
 
     fn scope(&self) -> Option<i64> {
-        if self.enforce { ACCOUNT.try_with(|a| *a).ok() } else { None }
+        if self.enforce {
+            ACCOUNT.try_with(|a| *a).ok()
+        } else {
+            None
+        }
     }
 
     /// Starts a transaction that carries the current tenant scope, if any.
@@ -88,7 +101,10 @@ async fn set_scope(conn: &mut PgConnection, account_id: i64) -> Result<(), sqlx:
 impl<'c> Executor<'c> for &'c Db {
     type Database = Postgres;
 
-    fn fetch_many<'e, 'q: 'e, E>(self, query: E) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>
+    fn fetch_many<'e, 'q: 'e, E>(
+        self,
+        query: E,
+    ) -> BoxStream<'e, Result<Either<PgQueryResult, PgRow>, sqlx::Error>>
     where
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
@@ -100,7 +116,8 @@ impl<'c> Executor<'c> for &'c Db {
         futures::stream::once(async move {
             let mut tx = pool.begin().await?;
             set_scope(&mut tx, account_id).await?;
-            let items: Vec<Either<PgQueryResult, PgRow>> = (&mut *tx).fetch_many(query).try_collect().await?;
+            let items: Vec<Either<PgQueryResult, PgRow>> =
+                (&mut *tx).fetch_many(query).try_collect().await?;
             tx.commit().await?;
             Ok::<_, sqlx::Error>(items)
         })
@@ -109,7 +126,10 @@ impl<'c> Executor<'c> for &'c Db {
         .boxed()
     }
 
-    fn fetch_optional<'e, 'q: 'e, E>(self, query: E) -> BoxFuture<'e, Result<Option<PgRow>, sqlx::Error>>
+    fn fetch_optional<'e, 'q: 'e, E>(
+        self,
+        query: E,
+    ) -> BoxFuture<'e, Result<Option<PgRow>, sqlx::Error>>
     where
         'c: 'e,
         E: 'q + Execute<'q, Postgres>,
@@ -138,7 +158,10 @@ impl<'c> Executor<'c> for &'c Db {
         (&self.pool).prepare_with(sql, parameters)
     }
 
-    fn describe<'e, 'q: 'e>(self, sql: &'q str) -> BoxFuture<'e, Result<sqlx::Describe<Postgres>, sqlx::Error>>
+    fn describe<'e, 'q: 'e>(
+        self,
+        sql: &'q str,
+    ) -> BoxFuture<'e, Result<sqlx::Describe<Postgres>, sqlx::Error>>
     where
         'c: 'e,
     {

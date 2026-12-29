@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account};
-use crate::conversations::{CONV_COLS, Conv, MSG_COLS, Msg, emit, msg_json, reload};
+use crate::conversations::{MSG_COLS, Msg, emit, msg_json, reload};
 
 pub const MAX_BYTES: usize = 40 * 1024 * 1024;
 const DEFAULT_SECRET: &str = "pulsar-dev-secret-change-me";
@@ -674,6 +674,7 @@ fn file_type_name(t: i32) -> &'static str {
         5 => "fallback",
         6 => "share",
         7 => "story_mention",
+        8 => "contact",
         _ => "file",
     }
 }
@@ -897,15 +898,66 @@ pub(crate) async fn attachments_json_batch(
     });
     for (id, ft, ext, account_id, msg_id, created, blob_id, filename, ct, size) in rows {
         let data_url = blob_url(blob_id, &filename);
-        let is_image = ct.as_deref().is_some_and(|c| c.starts_with("image/"));
+        // #17093: skip TIFF (plus BMP/ICO/PSD) decoding/variants; return empty thumb_url while keeping data_url downloadable.
+        let non_variable_image = matches!(
+            ct.as_deref().map(|c| c.to_ascii_lowercase()).as_deref(),
+            Some(
+                "image/bmp"
+                    | "image/vnd.microsoft.icon"
+                    | "image/x-icon"
+                    | "image/vnd.adobe.photoshop"
+                    | "image/tiff"
+                    | "image/x-tiff"
+            )
+        );
+        let has_thumb =
+            ct.as_deref().is_some_and(|c| c.starts_with("image/")) && !non_variable_image;
         out.entry(msg_id).or_insert_with(Vec::new).push(json!({
             "id": id, "message_id": msg_id, "account_id": account_id,
             "file_type": file_type_name(ft), "extension": ext,
             "data_url": data_url,
-            "thumb_url": if is_image { data_url.clone() } else { String::new() },
+            "thumb_url": if has_thumb { data_url.clone() } else { String::new() },
             "file_size": size, "width": null, "height": null,
             "created_at": created.and_utc().timestamp(),
         }));
+    }
+    // Location and contact cards have no file (`Attachment#push_event_data`).
+    type Card = (
+        i64,
+        i32,
+        i64,
+        i64,
+        Option<f64>,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    );
+    let cards: Vec<Card> = sqlx::query_as(
+        "SELECT id::bigint, file_type, account_id::bigint, message_id::bigint, coordinates_lat, coordinates_long,
+                fallback_title, external_url, meta
+         FROM attachments WHERE message_id = ANY($1) AND file_type IN (4, 8) ORDER BY message_id, id",
+    )
+    .bind(message_ids)
+    .fetch_all(db)
+    .await
+    .unwrap_or_else(|e| {
+        tracing::error!("attachment cards batch: {e}");
+        vec![]
+    });
+    for (id, ft, account_id, msg_id, lat, long, title, url, meta) in cards {
+        let mut a = json!({
+            "id": id, "message_id": msg_id, "account_id": account_id,
+            "file_type": file_type_name(ft), "fallback_title": title,
+        });
+        if ft == 4 {
+            a["coordinates_lat"] = json!(lat);
+            a["coordinates_long"] = json!(long);
+            a["data_url"] = json!(url);
+        } else {
+            a["meta"] = meta.unwrap_or_else(|| json!({}));
+        }
+        out.entry(msg_id).or_insert_with(Vec::new).push(a);
     }
     out
 }
@@ -925,25 +977,7 @@ pub(crate) async fn create_with_attachments(
     mut multipart: Multipart,
 ) -> ApiResult {
     let au = require_account(&st.db, user, account_id).await?;
-    let conv: Conv = sqlx::query_as(&format!(
-        "SELECT {CONV_COLS} FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2"
-    ))
-    .bind(account_id)
-    .bind(display_id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-    if !au.is_admin() {
-        let member: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM inbox_members WHERE inbox_id = $1 AND user_id = $2")
-                .bind(conv.inbox_id)
-                .bind(user.id)
-                .fetch_optional(&st.db)
-                .await?;
-        if member.is_none() {
-            return Err(ApiError::not_found());
-        }
-    }
+    let conv = crate::conversations::load(&st.db, &au, display_id).await?;
 
     let mut content: Option<String> = None;
     let mut private = false;
@@ -1232,15 +1266,7 @@ pub(crate) async fn conversation_direct_upload(
     Json(body): Json<Value>,
 ) -> ApiResult {
     let au = require_account(&st.db, &user, account_id).await?;
-    let visible: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM conversations c WHERE c.account_id = $1 AND c.display_id = $2
-         AND ($3 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.inbox_id = c.inbox_id AND im.user_id = $4))",
-    )
-    .bind(account_id).bind(display_id).bind(au.is_admin()).bind(user.id)
-    .fetch_optional(&st.db).await?;
-    if visible.is_none() {
-        return Err(ApiError::not_found());
-    }
+    crate::conversations::load(&st.db, &au, display_id).await?;
     direct_upload_create(&st, body).await
 }
 

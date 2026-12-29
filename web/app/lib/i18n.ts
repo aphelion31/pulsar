@@ -47,6 +47,7 @@ import teamsSettings from "../i18n/en/teamsSettings.json";
 import webhooks from "../i18n/en/webhooks.json";
 import whatsappTemplateMgmt from "../i18n/en/whatsappTemplateMgmt.json";
 import whatsappTemplates from "../i18n/en/whatsappTemplates.json";
+import pulsarWhatsapp from "../i18n/en/pulsarWhatsapp.json";
 import yearInReview from "../i18n/en/yearInReview.json";
 
 import { useEffect, useState } from "react";
@@ -105,6 +106,7 @@ const baseMessages: Record<string, unknown> = {
   ...whatsappTemplateMgmt,
   ...whatsappTemplates,
   ...yearInReview,
+  ...pulsarWhatsapp,
 };
 
 const localeCache = new Map<string, Record<string, unknown>>([["en", baseMessages]]);

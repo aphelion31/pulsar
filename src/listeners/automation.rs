@@ -257,11 +257,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .await?;
 
         for rule in rules {
-            let conds = rule
-                .conditions
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or(&[]);
+            let Some(conds) = rule.conditions.as_array() else {
+                continue;
+            };
             if matches_conditions(
                 conds,
                 &conv,
@@ -330,11 +328,9 @@ async fn process(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .await?;
 
         for rule in rules {
-            let conds = rule
-                .conditions
-                .as_array()
-                .map(|a| a.as_slice())
-                .unwrap_or(&[]);
+            let Some(conds) = rule.conditions.as_array() else {
+                continue;
+            };
             if matches_conditions(conds, &conv, contact.as_ref(), None, ev.changed.as_ref()) {
                 execute_rule(st, &rule, &mut conv, None).await?;
             }
@@ -785,6 +781,12 @@ fn matches_conditions(
     msg: Option<&MsgRow>,
     changed_attributes: Option<&Value>,
 ) -> bool {
+    if conditions
+        .iter()
+        .any(|c| crate::common::validate_condition_keys(c).is_err())
+    {
+        return false;
+    }
     if conditions.is_empty() {
         return true;
     }
@@ -1225,11 +1227,13 @@ async fn execute_rule(
                         .await?;
 
                         if let Some(mid) = msg_id {
-                            let _ = sqlx::query("UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2")
-                                .bind(conv.id)
-                                .bind(conv.account_id)
-                                .execute(&st.db)
-                                .await;
+                            let _ = sqlx::query(
+                                "UPDATE conversations SET last_message_at = now() WHERE id = $1 AND account_id = $2",
+                            )
+                            .bind(conv.id)
+                            .bind(conv.account_id)
+                            .execute(&st.db)
+                            .await;
                             for (blob_id, fname, ct) in blobs {
                                 let ft = if ct.as_deref().unwrap_or("").starts_with("image/") {
                                     0
@@ -1318,8 +1322,7 @@ async fn execute_rule(
                     .get("processed_params")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let Some(rendered_processed) =
-                    render_template_value_checked(&processed_in, &drops)
+                let Some(rendered_processed) = render_template_value_checked(&processed_in, &drops)
                 else {
                     continue;
                 };
@@ -1368,10 +1371,16 @@ async fn execute_rule(
     Ok(())
 }
 
-async fn load_template_drops(db: &Db, conv: &Conv) -> std::collections::HashMap<String, String> {
+pub(crate) async fn load_template_drops(
+    db: &Db,
+    conv: &Conv,
+) -> std::collections::HashMap<String, String> {
     let mut drops = std::collections::HashMap::new();
     drops.insert("conversation.id".into(), conv.id.to_string());
-    drops.insert("conversation.display_id".into(), conv.display_id.to_string());
+    drops.insert(
+        "conversation.display_id".into(),
+        conv.display_id.to_string(),
+    );
 
     if let Some(cid) = conv.contact_id
         && let Ok(Some(row)) = sqlx::query(
@@ -1394,33 +1403,51 @@ async fn load_template_drops(db: &Db, conv: &Conv) -> std::collections::HashMap<
     }
 
     if let Some(aid) = conv.assignee_id
-        && let Ok(Some(row)) = sqlx::query("SELECT name, display_name, email FROM users WHERE id = $1")
-            .bind(aid)
-            .fetch_optional(db)
-            .await
+        && let Ok(Some(row)) =
+            sqlx::query("SELECT name, display_name, email FROM users WHERE id = $1")
+                .bind(aid)
+                .fetch_optional(db)
+                .await
     {
-        let name: String = row.try_get::<Option<String>, _>("name").ok().flatten().unwrap_or_default();
-        let avail: String = row.try_get::<Option<String>, _>("display_name").ok().flatten().unwrap_or_else(|| name.clone());
+        let name: String = row
+            .try_get::<Option<String>, _>("name")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let avail: String = row
+            .try_get::<Option<String>, _>("display_name")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| name.clone());
         drops.insert("agent.name".into(), name);
         drops.insert("agent.available_name".into(), avail);
-        drops.insert("agent.email".into(), row.try_get::<Option<String>, _>("email").ok().flatten().unwrap_or_default());
+        drops.insert(
+            "agent.email".into(),
+            row.try_get::<Option<String>, _>("email")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
     }
 
-    if let Ok(Some(iname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM inboxes WHERE id = $1 AND account_id = $2")
-        .bind(conv.inbox_id)
-        .bind(conv.account_id)
-        .fetch_optional(db)
-        .await
-        .map(|o| o.flatten())
+    if let Ok(Some(iname)) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT name FROM inboxes WHERE id = $1 AND account_id = $2",
+    )
+    .bind(conv.inbox_id)
+    .bind(conv.account_id)
+    .fetch_optional(db)
+    .await
+    .map(|o| o.flatten())
     {
         drops.insert("inbox.name".into(), iname);
     }
 
-    if let Ok(Some(aname)) = sqlx::query_scalar::<_, Option<String>>("SELECT name FROM accounts WHERE id = $1")
-        .bind(conv.account_id)
-        .fetch_optional(db)
-        .await
-        .map(|o| o.flatten())
+    if let Ok(Some(aname)) =
+        sqlx::query_scalar::<_, Option<String>>("SELECT name FROM accounts WHERE id = $1")
+            .bind(conv.account_id)
+            .fetch_optional(db)
+            .await
+            .map(|o| o.flatten())
     {
         drops.insert("account.name".into(), aname);
     }
@@ -1518,6 +1545,29 @@ mod tests {
             last_message_at: None,
             assignee_agent_bot_id: None,
         }
+    }
+
+    #[test]
+    fn malformed_automation_condition_keys_do_not_match() {
+        let conv = dummy_conv();
+        for condition in [
+            json!({"attribute_key":[], "filter_operator":"equal_to", "values":["open"]}),
+            json!({"attribute_key":"status", "filter_operator":[], "values":["open"]}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "custom_attribute_type": []}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "query_operator": []}),
+            json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "query_operator": "invalid"}),
+        ] {
+            assert!(!matches_conditions(&[condition], &conv, None, None, None));
+        }
+        assert!(matches_conditions(
+            &[
+                json!({"attribute_key":"status", "filter_operator":"equal_to", "values":["open"], "custom_attribute_type": null, "query_operator": ""})
+            ],
+            &conv,
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]
@@ -1686,16 +1736,12 @@ mod tests {
         drops.insert("contact.name".into(), "Priya".into());
         drops.insert("contact.email".into(), "".into());
 
-        let ok = render_template_value_checked(
-            &json!({ "body": { "1": "{{contact.name}}" } }),
-            &drops,
-        );
+        let ok =
+            render_template_value_checked(&json!({ "body": { "1": "{{contact.name}}" } }), &drops);
         assert_eq!(ok, Some(json!({ "body": { "1": "Priya" } })));
 
-        let skipped = render_template_value_checked(
-            &json!({ "body": { "1": "{{contact.email}}" } }),
-            &drops,
-        );
+        let skipped =
+            render_template_value_checked(&json!({ "body": { "1": "{{contact.email}}" } }), &drops);
         assert_eq!(skipped, None);
     }
 }

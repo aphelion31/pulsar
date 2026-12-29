@@ -1,6 +1,6 @@
 import { Bell, Check, Copy, Eye, EyeOff, KeyRound } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useOutletContext } from "react-router";
+import { useOutletContext, useRevalidator } from "react-router";
 import Avatar from "~/components/next/Avatar";
 import Button from "~/components/next/Button";
 import Switch from "~/components/next/Switch";
@@ -89,11 +89,27 @@ const inputClass =
 export default function ProfileSettings() {
   const { accountId, me } = useOutletContext<ShellCtx>();
 
+  const revalidator = useRevalidator();
+  const [savingAudio, setSavingAudio] = useState(false);
+  async function updateAudio(key: string, value: boolean) {
+    setSavingAudio(true);
+    setError("");
+    try {
+      await api("/api/v1/profile", { method: "PUT", json: { profile: { ui_settings: { [key]: value } } } });
+      await revalidator.revalidate();
+    } catch {
+      setError(t("PROFILE_SETTINGS.FORM.API.UPDATE_ERROR"));
+    } finally {
+      setSavingAudio(false);
+    }
+  }
+
   // Profile basic details state
   const [name, setName] = useState(me.name || "");
   const [displayName, setDisplayName] = useState(me.available_name || "");
   const [email, setEmail] = useState(me.email || "");
   const [initialEmail, setInitialEmail] = useState(me.email || "");
+  const [emailPassword, setEmailPassword] = useState("");
   const [avatarUrl, setAvatarUrl] = useState(me.avatar_url || "");
   const [messageSignature, setMessageSignature] = useState("");
   const [accessToken, setAccessToken] = useState("");
@@ -231,6 +247,7 @@ export default function ProfileSettings() {
             name,
             display_name: displayName,
             email,
+            current_password: emailPassword,
           },
         },
       });
@@ -238,6 +255,7 @@ export default function ProfileSettings() {
       setDisplayName(res.display_name || "");
       setEmail(res.email || "");
       setInitialEmail(res.email || "");
+      setEmailPassword("");
       setStatusMsg(
         hasEmailChanged
           ? t("PROFILE_SETTINGS.AFTER_EMAIL_CHANGED")
@@ -548,6 +566,20 @@ export default function ProfileSettings() {
                   />
                 </label>
 
+                {email.trim().toLowerCase() !== initialEmail.trim().toLowerCase() && (
+                  <label className="grid gap-1 text-sm">
+                    {t("PROFILE_SETTINGS.FORM.CURRENT_PASSWORD.LABEL")}
+                    <input
+                      required
+                      type="password"
+                      autoComplete="current-password"
+                      value={emailPassword}
+                      onChange={(e) => setEmailPassword(e.target.value)}
+                      className={inputClass}
+                    />
+                  </label>
+                )}
+
                 <div>
                   <Button
                     type="submit"
@@ -664,6 +696,20 @@ export default function ProfileSettings() {
                 </div>
               </form>
             </div>
+
+            <fieldset disabled={savingAudio} className="space-y-3 border-b border-n-weak pb-8">
+              <legend className="mb-3 text-lg font-medium">Audio notifications</legend>
+              {([
+                ["alert_on_conversation_assignment", "A conversation is assigned to me"],
+                ["always_play_audio_alert", "Play alerts while this tab is active"],
+                ["alert_if_unread_assigned_conversation_exist", "Repeat alerts while assigned conversations are unread"],
+              ] as const).map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={me.ui_settings?.[key] === true} onChange={(e) => void updateAudio(key, e.target.checked)} />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
 
             {/* Section 4: Notification Preferences */}
             <div className="space-y-4 border-b border-n-weak pb-8">

@@ -17,7 +17,7 @@ export function clearSession() {
 }
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public body?: unknown) {
     super(message);
   }
 }
@@ -52,7 +52,7 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
     clearSession();
     if (!location.pathname.endsWith("/login")) location.assign("/app/login");
   }
-  if (!res.ok) throw new ApiError(res.status, errorMessage(data, res.status));
+  if (!res.ok) throw new ApiError(res.status, errorMessage(data, res.status), data);
   return data as T;
 }
 
@@ -128,7 +128,7 @@ export type Agent = {
   availability_status: string;
   thumbnail?: string;
 };
-export type Attachment = { id: number; file_type: string; data_url: string; thumb_url: string; extension: string | null; file_size: number };
+export type Attachment = { id: number; file_type: string; data_url: string; thumb_url: string; extension: string | null; file_size: number; coordinates_lat?: number | null; coordinates_long?: number | null; fallback_title?: string | null; meta?: { first_name?: string; last_name?: string; firstName?: string; lastName?: string; is_contact_info_response?: boolean } | null };
 export type Message = {
   id: number;
   content: string | null;
@@ -139,12 +139,21 @@ export type Message = {
   sender?: { id: number; name: string; type: "user" | "contact"; thumbnail?: string };
   attachments?: Attachment[];
   echo_id?: string;
+  source_id?: string | null;
   content_type?: string;
+  status?: string;
   content_attributes?: {
     deleted?: boolean;
     in_reply_to?: number | null;
-    email?: { subject?: string; from?: string[]; to?: string[]; cc?: string[]; bcc?: string[] };
+    email?: { subject?: string; from?: string[]; to?: string[]; cc?: string[]; bcc?: string[]; html_content?: { full?: string } };
+    in_reply_to_external_id?: string | null;
+    is_reaction?: boolean;
+    items?: Array<{ title: string; value?: string }>;
+    button_label?: string;
+    is_unsupported?: boolean;
+    external_error?: string | null;
   };
+  external_error?: string | null;
 };
 export type Conversation = {
   id: number;
@@ -158,6 +167,8 @@ export type Conversation = {
   snoozed_until?: number | null;
   muted?: boolean;
   can_reply?: boolean;
+  /** Epoch seconds when the 24-hour reply window closes (WhatsApp, Facebook, Instagram). */
+  messaging_window_ends_at?: number | null;
   additional_attributes?: Record<string, unknown>;
   custom_attributes?: Record<string, unknown>;
   messages: Message[];
@@ -188,6 +199,6 @@ export type CannedFile = {
   byte_size: number;
   file_url: string;
 };
-export type Canned = { id: number; short_code: string; content: string; files?: CannedFile[] };
+export type Canned = { id: number; short_code: string; content: string; visibility?: "shared" | "personal"; files?: CannedFile[] };
 
 export const acct = (id: string | number) => `/api/v1/accounts/${id}`;

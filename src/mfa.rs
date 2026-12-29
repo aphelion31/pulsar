@@ -48,6 +48,15 @@ fn interactive(user: &CurrentUser) -> ApiResult<()> {
     ))
 }
 
+async fn mfa_enforced(db: &Db, user_id: i64) -> ApiResult<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM account_users au JOIN accounts a ON a.id = au.account_id WHERE au.user_id = $1 AND a.settings->>'enforce_mfa' = 'true')",
+    )
+    .bind(user_id)
+    .fetch_one(db)
+    .await?)
+}
+
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
@@ -244,13 +253,14 @@ fn field(b: &Value, k: &str) -> Option<String> {
 pub async fn show(State(db): State<Db>, user: CurrentUser) -> ApiResult {
     interactive(&user)?;
     feature()?;
+    let enforced = mfa_enforced(&db, user.id).await?;
     let mut tx = db.begin().await?;
     let m = lock_mfa(&mut tx, user.id).await?;
     let codes = m.backup.as_deref().map(yaml_load).unwrap_or_default();
     Ok(Json(json!({
         "feature_available": true,
         "enabled": m.enabled,
-        "enforced": false,
+        "enforced": enforced,
         "backup_codes_generated": !codes.is_empty(),
         "remaining_backup_codes": codes.iter().filter(|c| c.as_str() != USED_CODE).count(),
     })))
@@ -332,6 +342,12 @@ pub async fn destroy(
 ) -> ApiResult {
     interactive(&user)?;
     feature()?;
+    if mfa_enforced(&db, user.id).await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "MFA is enforced by an account".into(),
+        ));
+    }
     let b = body_of(body);
     let mut tx = db.begin().await?;
     let m = lock_mfa(&mut tx, user.id).await?;
@@ -485,14 +501,16 @@ mod tests {
         assert_eq!(verify_mfa_token(&format!("{tok}=")), None);
         assert_eq!(verify_mfa_token("invalid"), None);
 
-        let expired_claims = json!({ "uid": 42, "typ": MFA_TOKEN_TYPE, "exp": chrono::Utc::now().timestamp() - 10 });
+        let expired_claims =
+            json!({ "uid": 42, "typ": MFA_TOKEN_TYPE, "exp": chrono::Utc::now().timestamp() - 10 });
         let exp_payload = URL_SAFE_NO_PAD.encode(expired_claims.to_string());
         assert_eq!(
             verify_mfa_token(&format!("{exp_payload}.{}", mfa_sig(&exp_payload))),
             None
         );
 
-        let setup_claims = json!({ "uid": 42, "typ": "mfa_setup", "exp": chrono::Utc::now().timestamp() + 60 });
+        let setup_claims =
+            json!({ "uid": 42, "typ": "mfa_setup", "exp": chrono::Utc::now().timestamp() + 60 });
         let setup_payload = URL_SAFE_NO_PAD.encode(setup_claims.to_string());
         assert_eq!(
             verify_mfa_token(&format!("{setup_payload}.{}", mfa_sig(&setup_payload))),

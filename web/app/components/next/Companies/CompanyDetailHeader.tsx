@@ -32,6 +32,7 @@ export default function CompanyDetailHeader({
         <Avatar
           name={displayName}
           src={company.avatar_url || ""}
+          kind="company"
           size={48}
           hideOfflineStatus
         />

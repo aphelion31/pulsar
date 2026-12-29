@@ -53,14 +53,14 @@ pub(crate) async fn create_channel(
         .get(&me_url)
         .send()
         .await
-        .map_err(|e| ApiError::bad(format!("Invalid bot token: {e}")))?;
+        .map_err(|e| ApiError::bad(format!("Invalid bot token: {}", e.without_url())))?;
     if !me_resp.status().is_success() {
         return Err(ApiError::bad("Invalid bot token"));
     }
     let me_bytes = me_resp
         .bytes()
         .await
-        .map_err(|e| ApiError::bad(format!("Invalid bot token: {e}")))?;
+        .map_err(|e| ApiError::bad(format!("Invalid bot token: {}", e.without_url())))?;
     let me_json: Value =
         serde_json::from_slice(&me_bytes).map_err(|_| ApiError::bad("Invalid bot token"))?;
     if me_json["ok"].as_bool() != Some(true) {
@@ -95,7 +95,7 @@ pub(crate) async fn create_channel(
         .body(hook_body)
         .send()
         .await
-        .map_err(|e| ApiError::bad(format!("Error setting up the webhook: {e}")))?;
+        .map_err(|e| ApiError::bad(format!("Error setting up the webhook: {}", e.without_url())))?;
     if !hook_resp.status().is_success() {
         return Err(ApiError::bad("Error setting up the webhook"));
     }
@@ -338,10 +338,13 @@ async fn attach_media(
             .get(format!("{base}/bot{token}/getFile"))
             .query(&[("file_id", file_id)])
             .send()
-            .await?
-            .error_for_status()?
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?
             .bytes()
-            .await?,
+            .await
+            .map_err(reqwest::Error::without_url)?,
     )?;
     let Some(path) = info["result"]["file_path"].as_str() else {
         return Ok(());
@@ -352,8 +355,10 @@ async fn attach_media(
     let mut resp = client
         .get(format!("{base}/file/bot{token}/{path}"))
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .map_err(reqwest::Error::without_url)?
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?;
     if resp
         .content_length()
         .is_some_and(|n| n as usize > crate::storage::MAX_BYTES)
@@ -367,7 +372,7 @@ async fn attach_media(
         .map(str::to_string);
     // Read in chunks so a missing or false Content-Length cannot exhaust memory.
     let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
+    while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
         if bytes.len() + chunk.len() > crate::storage::MAX_BYTES {
             anyhow::bail!("file too large");
         }

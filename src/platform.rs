@@ -443,7 +443,7 @@ async fn user_update(
     if v.get("custom_attributes").is_some_and(|x| !x.is_object()) {
         return Err(ApiError::bad("invalid custom_attributes"));
     }
-    sqlx::query("UPDATE users SET name=COALESCE($2,name),display_name=COALESCE($3,display_name),email=COALESCE($4,email),uid=COALESCE($4,uid),encrypted_password=COALESCE($5,encrypted_password),custom_attributes=COALESCE(custom_attributes,'{}'::jsonb) || COALESCE($6,'{}'::jsonb),updated_at=now() WHERE id=$1").bind(id).bind(v["name"].as_str()).bind(v["display_name"].as_str()).bind(email).bind(hash).bind(v.get("custom_attributes")).execute(&db).await?;
+    sqlx::query("UPDATE users SET name=COALESCE($2,name),display_name=COALESCE($3,display_name),email=COALESCE($4,email),uid=COALESCE($4,uid),encrypted_password=COALESCE($5,encrypted_password),tokens=CASE WHEN $5::text IS NOT NULL THEN '{}'::json ELSE tokens END,custom_attributes=COALESCE(custom_attributes,'{}'::jsonb) || COALESCE($6,'{}'::jsonb),updated_at=now() WHERE id=$1").bind(id).bind(v["name"].as_str()).bind(v["display_name"].as_str()).bind(email).bind(hash).bind(v.get("custom_attributes")).execute(&db).await?;
     Ok(Json(user_json(&db, id, app).await?))
 }
 async fn user_delete(
@@ -526,12 +526,25 @@ async fn account_user_create(
     let uid = v["user_id"]
         .as_i64()
         .ok_or_else(|| ApiError::bad("user_id is required"))?;
-    permit(&db, app, "User", uid).await?;
     let role = match v["role"].as_str().unwrap_or("agent") {
         "agent" => 0i32,
         "administrator" => 1,
         _ => return Err(ApiError::bad("invalid role")),
     };
+    // Existing memberships can be updated by an app that manages the account.
+    let existing: Option<Value> = sqlx::query_scalar(
+        "UPDATE account_users SET role = $3, updated_at = now() WHERE account_id = $1 AND user_id = $2
+         RETURNING to_jsonb(account_users) || jsonb_build_object('role', CASE role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END)",
+    )
+    .bind(id)
+    .bind(uid)
+    .bind(role)
+    .fetch_optional(&db)
+    .await?;
+    if let Some(existing) = existing {
+        return Ok(Json(existing));
+    }
+    permit(&db, app, "User", uid).await?;
     let result:Value=sqlx::query_scalar("INSERT INTO account_users(account_id,user_id,role,created_at,updated_at) VALUES($1,$2,$3,now(),now()) ON CONFLICT(account_id,user_id) DO UPDATE SET role=EXCLUDED.role,updated_at=now() RETURNING to_jsonb(account_users) || jsonb_build_object('role',CASE role WHEN 0 THEN 'agent' WHEN 1 THEN 'administrator' END)").bind(id).bind(uid).bind(role).fetch_one(&db).await?;
     Ok(Json(result))
 }
@@ -546,11 +559,14 @@ async fn account_user_delete(
         .as_i64()
         .ok_or_else(|| ApiError::bad("user_id is required"))?;
     permit(&db, app, "User", uid).await?;
+    let mut tx = db.begin().await?;
     sqlx::query("DELETE FROM account_users WHERE account_id=$1 AND user_id=$2")
         .bind(id)
         .bind(uid)
-        .execute(&db)
+        .execute(&mut *tx)
         .await?;
+    crate::settings::remove_personal_canned_responses(&mut tx, id, uid).await?;
+    tx.commit().await?;
     Ok(StatusCode::OK)
 }
 async fn bots(State(db): State<Db>, Platform(app): Platform) -> ApiResult {
@@ -562,11 +578,7 @@ async fn bots(State(db): State<Db>, Platform(app): Platform) -> ApiResult {
     }
     Ok(Json(json!(out)))
 }
-async fn bot_show(
-    State(db): State<Db>,
-    Platform(app): Platform,
-    Path(id): Path<i64>,
-) -> ApiResult {
+async fn bot_show(State(db): State<Db>, Platform(app): Platform, Path(id): Path<i64>) -> ApiResult {
     permit(&db, app, "AgentBot", id).await?;
     Ok(Json(bot_json(&db, id).await?))
 }

@@ -14,8 +14,12 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
+import { portraitDataUri, portraitSeed } from "~/lib/portrait";
 import { clock, initials } from "~/lib/format";
 import { renderSafeMarkdown } from "~/lib/markdown";
+
+type SelectItem = { title: string; value: string };
+type SubmittedValues = { csat_survey_response?: { rating?: number; feedback_message?: string } } | SelectItem[];
 
 type WidgetMessage = {
   id: number;
@@ -26,12 +30,25 @@ type WidgetMessage = {
   sender?: { name?: string };
   content_type?: string;
   content_attributes?: {
-    submitted_values?: { csat_survey_response?: { rating?: number } };
+    submitted_values?: SubmittedValues;
+    items?: SelectItem[];
     type?: string;
     data?: { meeting_id?: string };
     external_error?: string;
   };
 };
+
+function MemberFace({ name, photo }: { name: string; photo?: string }) {
+  const [failedPhoto, setFailedPhoto] = useState<string>();
+  const src = photo && photo !== failedPhoto ? photo : portraitDataUri(portraitSeed(name));
+  const className = "grid size-8 place-items-center overflow-hidden rounded-full border-2 border-white bg-n-blue-3 text-xs font-semibold text-n-blue-11 dark:border-n-solid-2";
+  if (!src) return <span title={name} className={className}>{initials(name)}</span>;
+  return (
+    <span title={name} className={className}>
+      <img src={src} alt="" className="size-full object-cover" onError={() => setFailedPhoto(photo)} />
+    </span>
+  );
+}
 
 type AgentMember = {
   id: number;
@@ -94,7 +111,8 @@ const REPLY: Record<string, string> = {
 };
 
 function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, rating: number) => Promise<void> }) {
-  const picked = message.content_attributes?.submitted_values?.csat_survey_response?.rating;
+  const submitted = message.content_attributes?.submitted_values;
+  const picked = submitted && !Array.isArray(submitted) ? submitted.csat_survey_response?.rating : undefined;
   const [busy, setBusy] = useState(false);
   const [expiredMsg, setExpiredMsg] = useState("");
   if (picked) return <p className="mt-2 text-xs text-n-slate-11">Thank you for submitting the rating</p>;
@@ -126,6 +144,43 @@ function Csat({ message, rate }: { message: WidgetMessage; rate: (id: number, ra
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** Buttons of an `input_select` message. One answer per message, and the server decides whether it still counts. */
+function SelectOptions({ message, choose }: { message: WidgetMessage; choose: (id: number, item: SelectItem) => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submitted = message.content_attributes?.submitted_values;
+  const chosen = Array.isArray(submitted) ? submitted[0]?.value : undefined;
+  return (
+    <div className="mt-2 flex flex-col gap-1.5" role="group" aria-label={message.content ?? "Options"}>
+      {(message.content_attributes?.items ?? []).map((item) => (
+        <button
+          key={item.value}
+          type="button"
+          disabled={busy || chosen !== undefined}
+          aria-pressed={chosen === item.value}
+          className={`min-h-10 rounded-lg border px-3 py-2 text-left text-sm transition enabled:hover:bg-n-alpha-1 ${
+            chosen === item.value ? "border-n-brand font-medium" : "border-n-weak disabled:opacity-60"
+          }`}
+          onClick={async () => {
+            setBusy(true);
+            setError("");
+            try {
+              await choose(message.id, item);
+            } catch (err) {
+              setError(err instanceof Error ? err.message : "Could not send your choice");
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {item.title}
+        </button>
+      ))}
+      {error && <p role="alert" className="text-xs text-n-ruby-11">{error}</p>}
     </div>
   );
 }
@@ -261,6 +316,9 @@ export default function Widget() {
               : [...prev, e.data]
           );
         }
+        if (e?.event === "message.updated" && !e.data.private) {
+          setMessages((prev) => prev.map((m) => (m.id === e.data.id ? { ...m, ...e.data } : m)));
+        }
       };
       ws.onclose = () => {
         if (!closed) retry = setTimeout(open, 2000);
@@ -308,9 +366,8 @@ export default function Widget() {
     };
   }, [cfg, messages.length > 0]);
 
-  async function rate(id: number, rating: number) {
+  async function submitValues(id: number, submitted_values: SubmittedValues) {
     if (!cfg) return;
-    const submitted_values = { csat_survey_response: { rating, feedback_message: "" } };
     await call(`messages/${id}`, cfg.website_channel_config.auth_token, {
       method: "PATCH",
       body: JSON.stringify({ message: { submitted_values } }),
@@ -319,6 +376,9 @@ export default function Widget() {
       prev.map((x) => (x.id === id ? { ...x, content_attributes: { ...x.content_attributes, submitted_values } } : x))
     );
   }
+  const rate = (id: number, rating: number) =>
+    submitValues(id, { csat_survey_response: { rating, feedback_message: "" } });
+  const choose = (id: number, item: SelectItem) => submitValues(id, [{ title: item.title, value: item.value }]);
 
   async function sendPreChat(e: React.FormEvent) {
     e.preventDefault();
@@ -504,13 +564,7 @@ export default function Widget() {
               {displayMembers.length > 0 && (
                 <div className="flex -space-x-2">
                   {displayMembers.map((m) => (
-                    <span
-                      key={m.id}
-                      title={m.name}
-                      className="grid size-8 place-items-center rounded-full border-2 border-white bg-n-blue-3 text-xs font-semibold text-n-blue-11 dark:border-n-solid-2"
-                    >
-                      {initials(m.name)}
-                    </span>
+                    <MemberFace key={m.id} name={m.name} photo={m.avatar_url} />
                   ))}
                 </div>
               )}
@@ -743,6 +797,7 @@ export default function Widget() {
                   >
                     <p className="whitespace-pre-wrap break-words">{m.content}</p>
                     {m.content_type === "input_csat" && <Csat message={m} rate={rate} />}
+                    {m.content_type === "input_select" && <SelectOptions message={m} choose={choose} />}
                     {m.content_type === "integrations" && m.content_attributes?.type === "dyte" && (
                       <div className="mt-2 space-y-1.5">
                         <button

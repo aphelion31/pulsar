@@ -1,6 +1,6 @@
 use crate::common::{ApiError, ApiResult, AppState};
 use crate::conversations::{
-    CONV_COLS, Conv, MSG_COLS, Msg, contact_json, emit, emit_conv, insert_message, msg_json, reload,
+    CONV_COLS, Conv, MSG_COLS, Msg, emit, emit_conv, insert_message, msg_json, reload,
 };
 use axum::{
     Json, Router,
@@ -47,7 +47,7 @@ async fn csat_message(st: &AppState, uuid: &str) -> Result<(Msg, Conv), ApiError
     let uuid = uuid::Uuid::parse_str(uuid).map_err(|_| ApiError::not_found())?;
     let mid: i64 = sqlx::query_scalar(
         "SELECT m.id::bigint FROM conversations c JOIN messages m ON m.conversation_id = c.id
-         WHERE c.uuid = $1 AND m.content_type = $2 ORDER BY m.id LIMIT 1",
+         WHERE c.uuid = $1 AND m.account_id = c.account_id AND m.private = false AND m.content_type = $2 ORDER BY m.id LIMIT 1",
     )
     .bind(uuid)
     .bind(INPUT_CSAT_TYPE)
@@ -73,8 +73,9 @@ async fn csat_json(st: &AppState, m: &Msg, c: &Conv) -> Result<Value, ApiError> 
     .fetch_optional(&st.db)
     .await?;
     let (config, inbox_name, locale) = row.ok_or_else(ApiError::not_found)?;
+    // #17079: public and unauthenticated, expose only what the customer submitted.
     let response: Option<Value> = sqlx::query_scalar(
-        "SELECT row_to_json(r)::jsonb FROM (SELECT id, rating, feedback_message, contact_id, assigned_agent_id, conversation_id, message_id, account_id FROM csat_survey_responses WHERE message_id = $1) r",
+        "SELECT row_to_json(r)::jsonb FROM (SELECT rating, feedback_message FROM csat_survey_responses WHERE message_id = $1) r",
     )
     .bind(m.id as i32)
     .fetch_optional(&st.db)
@@ -170,7 +171,7 @@ async fn message_index(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(i64::MAX);
     let mut rows: Vec<Msg> = sqlx::query_as(&format!(
-        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.id < $3 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
+        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.message_type <> 2 AND m.id < $3 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
     ))
     .bind(c.id as i32)
     .bind(c.account_id as i32)
@@ -221,7 +222,7 @@ async fn message_update(
 ) -> Result<Response, ApiError> {
     let mid = i32::try_from(mid).map_err(|_| ApiError::not_found())?;
     let c = scoped_conv(&st, &ident, &source, id).await?;
-    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3"))
+    let m: Msg = sqlx::query_as(&format!("SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.conversation_id = $2 AND m.account_id = $3 AND {}", crate::conversations::AWAITING_CONTACT_INPUT_SQL))
         .bind(mid as i32).bind(c.id as i32).bind(c.account_id as i32).fetch_one(&st.db).await?;
     let window = crate::inboxes::csat_response_window_days(&st.db, c.inbox_id).await;
     if crate::inboxes::csat_survey_expired(
@@ -242,6 +243,14 @@ async fn message_update(
     Ok(Json(public_message(&st, &c, &updated).await).into_response())
 }
 
+// Legacy API sessions keep their inbox scope. JWT proof grants the contact's account history.
+const PUBLIC_CONVERSATION_SCOPE: &str = "c.account_id = $1 AND EXISTS (
+    SELECT 1 FROM contact_inboxes ci JOIN contacts ct ON ct.id = ci.contact_id AND ct.account_id = c.account_id
+     WHERE ci.inbox_id = $2 AND ci.source_id = $3 AND (
+         (c.inbox_id = ci.inbox_id AND c.contact_inbox_id = ci.id) OR
+         (c.contact_id = ct.id AND pulsar_session_verified(ci.verified_identifier, false, ct.identifier, ct.verified_attributes))
+     ))";
+
 async fn scoped_conv(
     st: &AppState,
     ident: &str,
@@ -250,17 +259,17 @@ async fn scoped_conv(
 ) -> Result<Conv, ApiError> {
     let display_id = i32::try_from(display_id).map_err(|_| ApiError::not_found())?;
     let (inbox_id, account_id, _, _) = inbox(st, ident).await?;
-    let (ci, _) = contact(st, inbox_id, source).await?;
-    Ok(sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE c.inbox_id = $1 AND c.account_id = $2 AND c.contact_inbox_id = $3 AND c.display_id = $4"))
-        .bind(inbox_id as i32).bind(account_id as i32).bind(ci).bind(display_id as i32).fetch_one(&st.db).await?)
+    Ok(sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE {PUBLIC_CONVERSATION_SCOPE} AND c.display_id = $4"))
+        .bind(account_id as i32).bind(inbox_id).bind(source).bind(display_id).fetch_one(&st.db).await?)
 }
 
 fn shape_public_message(v: &Value) -> Value {
     let mut out = json!({"id":v["id"],"content":v["content"],"message_type":v["message_type"],"content_type":v["content_type"],"content_attributes":v["content_attributes"],"created_at":v["created_at"],"conversation_id":v["conversation_id"]});
-    for key in ["sender", "attachments"] {
-        if let Some(value) = v.get(key) {
-            out[key] = value.clone();
-        }
+    if let Some(sender) = v.get("sender").filter(|s| s.is_object()) {
+        out["sender"] = json!({"id": sender["id"], "name": sender["name"], "type": sender["type"]});
+    }
+    if let Some(attachments) = v.get("attachments") {
+        out["attachments"] = attachments.clone();
     }
     out
 }
@@ -280,8 +289,15 @@ async fn public_conv(st: &AppState, c: &Conv) -> Result<Value, ApiError> {
     let status = ["open", "resolved", "pending", "snoozed"]
         .get(c.status as usize)
         .unwrap_or(&"open");
+    let contact: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id::bigint, name FROM contacts WHERE account_id = $1 AND id = $2")
+            .bind(c.account_id)
+            .bind(c.contact_id)
+            .fetch_optional(&st.db)
+            .await?;
+    let contact = contact.map(|(id, name)| json!({"id": id, "name": name}));
     Ok(
-        json!({"id":c.display_id,"uuid":c.uuid,"inbox_id":c.inbox_id,"contact_last_seen_at":c.contact_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"agent_last_seen_at":c.agent_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"status":status,"messages":values,"contact":contact_json(&st.db,c.contact_id).await}),
+        json!({"id":c.display_id,"uuid":c.uuid,"inbox_id":c.inbox_id,"contact_last_seen_at":c.contact_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"agent_last_seen_at":c.agent_last_seen_at.map(|v| v.and_utc().timestamp()).unwrap_or(0),"status":status,"messages":values,"contact":contact}),
     )
 }
 
@@ -290,9 +306,9 @@ async fn conv_index(
     Path((ident, source)): Path<(String, String)>,
 ) -> ApiResult {
     let (inbox_id, account_id, _, _) = inbox(&st, &ident).await?;
-    let (ci, _) = contact(&st, inbox_id, &source).await?;
-    let rows: Vec<Conv> = sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE c.inbox_id = $1 AND c.account_id = $2 AND c.contact_inbox_id = $3 ORDER BY c.id DESC"))
-        .bind(inbox_id as i32).bind(account_id as i32).bind(ci).fetch_all(&st.db).await?;
+    contact(&st, inbox_id, &source).await?;
+    let rows: Vec<Conv> = sqlx::query_as(&format!("SELECT {CONV_COLS} FROM conversations c WHERE {PUBLIC_CONVERSATION_SCOPE} ORDER BY c.id DESC"))
+        .bind(account_id as i32).bind(inbox_id).bind(source).fetch_all(&st.db).await?;
     let mut out = Vec::new();
     for c in &rows {
         out.push(public_conv(&st, c).await?);
@@ -342,7 +358,14 @@ async fn toggle_typing(
         Some("off") => Some("conversation.typing_off"),
         _ => None,
     } {
-        emit(&st, &c, event, json!({"conversation":public_conv(&st,&c).await?,"user":contact_json(&st.db,c.contact_id).await})).await;
+        let conversation = public_conv(&st, &c).await?;
+        emit(
+            &st,
+            &c,
+            event,
+            json!({"user": conversation["contact"], "conversation": conversation}),
+        )
+        .await;
     }
     Ok(axum::http::StatusCode::OK)
 }
@@ -394,8 +417,8 @@ fn verify_hmac(
         return Err(fail());
     }
     let bytes = hex::decode(hash.unwrap_or_default()).map_err(|_| fail())?;
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(token.unwrap_or_default().as_bytes()).map_err(|_| fail())?;
+    let key = token.filter(|s| !s.is_empty()).ok_or_else(fail)?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).map_err(|_| fail())?;
     mac.update(id.as_bytes());
     mac.verify_slice(&bytes).map_err(|_| fail())?;
     Ok(true)
@@ -409,6 +432,14 @@ async fn contact_value(st: &AppState, ci: i64) -> ApiResult {
     ))
 }
 
+fn verified_lookup_identifier(verified: bool, identifier: Option<&str>) -> Option<&str> {
+    if verified {
+        identifier.filter(|id| !id.is_empty())
+    } else {
+        None
+    }
+}
+
 async fn contact_create(
     State(st): State<AppState>,
     Path(ident): Path<String>,
@@ -416,7 +447,7 @@ async fn contact_create(
 ) -> ApiResult {
     let (inbox_id, account_id, mandatory, token) = inbox(&st, &ident).await?;
     let id = body["identifier"].as_str();
-    verify_hmac(
+    let verified = verify_hmac(
         mandatory,
         token.as_deref(),
         id,
@@ -449,8 +480,8 @@ async fn contact_create(
         Err(e) => return Err(e),
     }
     let mut tx = st.db.begin().await?;
-    let existing: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM contacts WHERE account_id = $1 AND (($2::text IS NOT NULL AND identifier = $2) OR ($3::text IS NOT NULL AND email = $3)) LIMIT 1")
-        .bind(account_id as i32).bind(id).bind(body["email"].as_str()).fetch_optional(&mut *tx).await?;
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id::bigint FROM contacts WHERE account_id = $1 AND $2::text IS NOT NULL AND identifier = $2 LIMIT 1")
+        .bind(account_id as i32).bind(verified_lookup_identifier(verified, id)).fetch_optional(&mut *tx).await?;
     let contact_id = if let Some(id) = existing {
         if mandatory {
             let existing_identifier: Option<String> = sqlx::query_scalar(
@@ -547,4 +578,31 @@ async fn show(State(st): State<AppState>, Path(identifier): Path<String>) -> Api
     Ok(Json(
         json!({"identifier":row.0,"identity_validation_enabled":row.1,"name":row.2,"timezone":row.3,"working_hours":[],"working_hours_enabled":row.4,"csat_survey_enabled":row.5,"greeting_enabled":row.6}),
     ))
+}
+
+#[cfg(test)]
+mod security_regressions {
+    use super::*;
+
+    #[test]
+    fn public_contact_lookup_requires_verified_identifier() {
+        assert_eq!(verified_lookup_identifier(false, Some("person")), None);
+        assert_eq!(
+            verified_lookup_identifier(true, Some("person")),
+            Some("person")
+        );
+        assert_eq!(verified_lookup_identifier(true, None), None);
+    }
+
+    #[test]
+    fn public_message_shape_omits_internal_fields() {
+        let shaped = shape_public_message(
+            &json!({"id": 1, "private": false, "account_id": 2, "content": "hello", "sender": {"id": 3, "name": "Agent", "type": "user", "email": "private@example.com"}}),
+        );
+        assert_eq!(shaped["content"], "hello");
+        assert!(shaped.get("private").is_none());
+        assert!(shaped.get("account_id").is_none());
+        assert_eq!(shaped["sender"]["name"], "Agent");
+        assert!(shaped["sender"].get("email").is_none());
+    }
 }

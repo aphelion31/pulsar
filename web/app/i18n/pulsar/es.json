@@ -1,0 +1,137 @@
+{
+  "PULSAR_WHATSAPP": {
+    "WINDOW_OPEN": "La ventana de respuesta se cierra en {time}",
+    "WINDOW_CLOSING": "La ventana de respuesta se cierra en {time}. Después solo se pueden enviar plantillas aprobadas.",
+    "WINDOW_CLOSED": "La ventana de respuesta de 24 horas está cerrada. Solo se pueden enviar plantillas aprobadas hasta que el cliente responda.",
+    "WINDOW_NEVER": "El cliente todavía no escribió. Iniciá la conversación con una plantilla aprobada.",
+    "HOURS_MINUTES": "{h} h {m} min",
+    "MINUTES": "{m} min",
+    "SEND_TEMPLATE": "Enviar plantilla",
+    "TEMPLATE_TITLE": "Enviar una plantilla de WhatsApp",
+    "TEMPLATE_SELECT": "Elegí una plantilla",
+    "TEMPLATE_NONE": "No hay plantillas aprobadas. Sincronizalas desde la configuración de la bandeja.",
+    "TEMPLATE_VARIABLE": "Variable {n}",
+    "TEMPLATE_PREVIEW": "Vista previa",
+    "CANCEL": "Cancelar",
+    "SEND": "Enviar",
+    "OPTIONS_ADD": "Agregar opciones de respuesta",
+    "OPTIONS_TITLE": "Opciones de respuesta",
+    "OPTIONS_HINT": "Hasta 3 opciones se envían como botones; de 4 a 10, como lista.",
+    "OPTIONS_PLACEHOLDER": "Opción {n}",
+    "OPTIONS_ADD_ROW": "Agregar opción",
+    "OPTIONS_LIST_LABEL": "Texto del botón de la lista",
+    "OPTIONS_LIST_LABEL_DEFAULT": "Ver opciones",
+    "REACT": "Reaccionar",
+    "TEMPLATE_HEADER_UNSUPPORTED": "El tipo de encabezado de esta plantilla no se puede enviar desde aquí.",
+    "TEMPLATE_LOADING": "Cargando plantillas",
+    "HEADER_VARIABLE": "Variable de encabezado {n}",
+    "MEDIA_IMAGE": "URL de la imagen",
+    "MEDIA_VIDEO": "URL del video",
+    "MEDIA_DOCUMENT": "URL del documento",
+    "DOCUMENT_NAME": "Nombre del archivo (opcional)",
+    "BUTTON_URL": "Final del enlace para el botón {text}",
+    "BUTTON_CODE": "Código de oferta para el botón {text}",
+    "NEW_TITLE": "Nuevo mensaje para {name}",
+    "NEW_INBOX": "Bandeja",
+    "NEW_MESSAGE": "Mensaje",
+    "NEW_NO_INBOX": "Ninguna bandeja puede contactar a esta persona. Agregá primero un teléfono o un correo.",
+    "RETRY": "Intentar enviar de nuevo",
+    "SECRET_TITLE": "App secret de Meta",
+    "SECRET_HELP": "Sin él se rechazan los mensajes entrantes de WhatsApp. Copialo de tu app de Meta, en App settings, Basic.",
+    "SECRET_SET": "Hay un secret guardado. Ingresá uno nuevo para reemplazarlo.",
+    "SECRET_MISSING": "Esta bandeja no tiene un secret guardado. Los mensajes entrantes se rechazan salvo que el servidor tenga WHATSAPP_APP_SECRET.",
+    "SECRET_SAVE": "Guardar secret"
+  },
+  "STRIPE_INTEGRATION": {
+    "DISCONNECT_TITLE": "Desconectar Stripe",
+    "SIDEBAR": {
+      "BILLING_CARD": {
+        "TITLE": "Tarjeta de facturación para agentes",
+        "NOTE": "Los agentes ven las suscripciones y facturas del cliente junto a la conversación.",
+        "VISIBLE": "Visible"
+      }
+    },
+    "CAPTAIN": {
+      "TITLE": "Captain",
+      "NOTE": "Estos ajustes se aplican a todos los asistentes Captain de esta cuenta. Los clientes deben verificar su correo antes de que Captain acceda a Stripe.",
+      "BILLING": {
+        "TITLE": "Preguntas de facturación",
+        "NOTE": "Responder preguntas con acceso de solo lectura a Stripe.",
+        "ADVANCED": "Permisos",
+        "ACCESS": "{enabled} de {total} permisos activados"
+      },
+      "TOOLS": {
+        "FIND_CUSTOMER": {
+          "TITLE": "Datos del cliente",
+          "NOTE": "Buscar el perfil de facturación del cliente por su correo verificado."
+        },
+        "PAYMENT_LIST": {
+          "TITLE": "Pagos",
+          "NOTE": "Leer pagos recientes, importes, fechas y estado de reembolso."
+        },
+        "INVOICE_LIST": {
+          "TITLE": "Facturas",
+          "NOTE": "Leer facturas recientes, totales, importes pendientes y enlaces."
+        },
+        "SUBSCRIPTION_LIST": {
+          "TITLE": "Suscripciones",
+          "NOTE": "Leer suscripciones, planes, precios y fechas de renovación."
+        }
+      },
+      "REFUNDS": {
+        "TITLE": "Emitir reembolsos",
+        "NOTE": "Captain puede emitir reembolsos totales dentro de sus límites. Para otras solicitudes, ofrece poner al cliente en contacto con un agente.",
+        "LOCKED": "Active primero las preguntas de facturación.",
+        "MAX_AMOUNT": {
+          "TITLE": "Reembolso máximo por pago",
+          "CURRENCY": "Moneda",
+          "AMOUNT": "Importe máximo",
+          "ADD": "Añadir moneda",
+          "REMOVE": "Quitar moneda"
+        },
+        "PAYMENT_AGE": {
+          "TITLE": "Plazo de reembolso",
+          "AFTER": "día después del pago | días después del pago"
+        },
+        "COUNT": {
+          "TITLE": "Reembolsos por cliente",
+          "PERIOD": "Periodo de reembolsos (días)",
+          "WITHIN": "reembolso en | reembolsos en",
+          "DAYS": "día | días",
+          "HEADING": "Límite por cliente"
+        },
+        "INVALID_AMOUNT": "Introduzca un importe positivo en {currency} con un máximo de {digits} decimales, hasta {maximum}.",
+        "INVALID_DAYS": "Introduzca un número entero de 1 a 365 en cada límite de tiempo.",
+        "INVALID_COUNT": "Introduzca un número entero de 1 a 100 para los reembolsos por cliente.",
+        "EDIT_LIMITS": "Editar límites",
+        "SUMMARY": {
+          "PER_CUSTOMER": "Por cliente",
+          "MORE_CURRENCIES": "{amounts} y {count} moneda más | {amounts} y {count} monedas más",
+          "PAYMENT_AGE": "{count} día después del pago | {count} días después del pago",
+          "COUNT": "{refunds} en un periodo de {period}",
+          "DAYS": "{count} día | {count} días",
+          "REFUNDS": "{count} reembolso | {count} reembolsos",
+          "PREVIEW": "Captain puede reembolsar hasta {amounts} por pago dentro de {age} desde la compra. Cada cliente puede recibir hasta {limit}."
+        },
+        "DIALOG": {
+          "TITLE": "Límites de reembolso",
+          "NOTE": "Captain solo reembolsa las monedas indicadas. Los reembolsos que su equipo emite en Stripe también cuentan para el límite.",
+          "SAVE": "Guardar límites",
+          "ENABLE": "Activar reembolsos"
+        },
+        "DISABLE_NOTE": "Desactivar la facturación o los reembolsos borra los límites guardados."
+      },
+      "API": {
+        "SUCCESS": "Ajustes de Captain para Stripe guardados",
+        "ERROR": "No se pudieron guardar los ajustes de Captain para Stripe. Revise los límites e inténtelo de nuevo.",
+        "CONFLICT": "Los ajustes de Captain para Stripe se cambiaron en otro lugar. Revise los ajustes actuales e inténtelo de nuevo.",
+        "LOAD_ERROR": "No se pudieron cargar los ajustes de Captain para Stripe."
+      }
+    }
+  },
+  "AUDIT_LOGS": {
+    "STRIPE_CAPTAIN": {
+      "EDIT": "{agentName} cambió lo que Captain puede hacer en Stripe"
+    }
+  }
+}

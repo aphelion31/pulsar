@@ -63,6 +63,7 @@ export default function CompaniesCard({ company, onShowCompany }: Props) {
         <Avatar
           name={displayName}
           src={company.avatar_url || ""}
+          kind="company"
           size={36}
           hideOfflineStatus
         />

@@ -11,7 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
     entries.sort();
     for p in entries {
         if p.is_dir() {
@@ -24,7 +28,11 @@ fn walk(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 
 fn ident(tok: &str) -> String {
     let t = tok.trim_matches(|c: char| c == '"' || c == '(' || c == ')' || c == ',' || c == ';');
-    t.rsplit('.').next().unwrap_or(t).trim_matches('"').to_lowercase()
+    t.rsplit('.')
+        .next()
+        .unwrap_or(t)
+        .trim_matches('"')
+        .to_lowercase()
 }
 
 fn tenant_tables(root: &Path) -> BTreeSet<String> {
@@ -39,8 +47,15 @@ fn tenant_tables(root: &Path) -> BTreeSet<String> {
             let up = t.to_uppercase();
             if up.starts_with("CREATE TABLE") {
                 let rest = t["CREATE TABLE".len()..].trim_start();
-                let rest = rest.strip_prefix("IF NOT EXISTS").or_else(|| rest.strip_prefix("if not exists")).unwrap_or(rest).trim_start();
-                let name = rest.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+                let rest = rest
+                    .strip_prefix("IF NOT EXISTS")
+                    .or_else(|| rest.strip_prefix("if not exists"))
+                    .unwrap_or(rest)
+                    .trim_start();
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .next()
+                    .unwrap_or("");
                 current = Some(ident(name));
             } else if t.starts_with(");") || t == ")" {
                 current = None;
@@ -49,9 +64,16 @@ fn tenant_tables(root: &Path) -> BTreeSet<String> {
                     out.insert(c.clone());
                 }
             }
-            if up.starts_with("ALTER TABLE") && up.contains("ADD COLUMN") && up.contains("ACCOUNT_ID") {
+            if up.starts_with("ALTER TABLE")
+                && up.contains("ADD COLUMN")
+                && up.contains("ACCOUNT_ID")
+            {
                 let name = t.split_whitespace().nth(2).unwrap_or("");
-                let name = if name.eq_ignore_ascii_case("ONLY") { t.split_whitespace().nth(3).unwrap_or("") } else { name };
+                let name = if name.eq_ignore_ascii_case("ONLY") {
+                    t.split_whitespace().nth(3).unwrap_or("")
+                } else {
+                    name
+                };
                 out.insert(ident(name));
             }
         }
@@ -86,7 +108,10 @@ fn literals(src: &str) -> Vec<Literal> {
                 i += 1;
             }
             i += 2;
-        } else if c == 'r' && (b.get(i + 1) == Some(&'"') || b.get(i + 1) == Some(&'#')) && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_')) {
+        } else if c == 'r'
+            && (b.get(i + 1) == Some(&'"') || b.get(i + 1) == Some(&'#'))
+            && (i == 0 || !(b[i - 1].is_alphanumeric() || b[i - 1] == '_'))
+        {
             let mut j = i + 1;
             let mut hashes = 0;
             while b.get(j) == Some(&'#') {
@@ -114,7 +139,10 @@ fn literals(src: &str) -> Vec<Literal> {
                 text.push(b[j]);
                 j += 1;
             }
-            out.push(Literal { line: start_line, text });
+            out.push(Literal {
+                line: start_line,
+                text,
+            });
             i = j;
         } else if c == '"' {
             let start_line = line;
@@ -135,7 +163,10 @@ fn literals(src: &str) -> Vec<Literal> {
                 text.push(b[j]);
                 j += 1;
             }
-            out.push(Literal { line: start_line, text });
+            out.push(Literal {
+                line: start_line,
+                text,
+            });
             i = j + 1;
         } else if c == '\'' {
             if b.get(i + 1) == Some(&'\\') {
@@ -206,7 +237,10 @@ fn scan(root: &Path) -> BTreeMap<String, (String, usize, Vec<String>, String)> {
                 continue;
             }
             let norm = lit.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let hit: Vec<String> = touched_tables(&norm).into_iter().filter(|t| tenant.contains(t)).collect();
+            let hit: Vec<String> = touched_tables(&norm)
+                .into_iter()
+                .filter(|t| tenant.contains(t))
+                .collect();
             if hit.is_empty() || norm.to_lowercase().contains("account_id") {
                 continue;
             }
@@ -224,9 +258,11 @@ fn every_tenant_query_is_scoped_or_reviewed() {
     let found = scan(&root);
     let baseline_path = root.join("tests/tenant_scope_baseline.txt");
     if std::env::var("TENANT_SCOPE_UPDATE").is_ok() {
-        let mut body = String::from("# Reviewed SQL that touches an account_id table without mentioning account_id.\n# key = file|fnv1a(normalized sql)|tables. Regenerate with TENANT_SCOPE_UPDATE=1 cargo test --test tenant_scope\n");
+        let mut body = String::from(
+            "# Reviewed SQL that touches an account_id table without mentioning account_id.\n# key = file|fnv1a(normalized sql)|tables. Regenerate with TENANT_SCOPE_UPDATE=1 cargo test --test tenant_scope\n",
+        );
         for (k, (_, line, _, snip)) in &found {
-            body.push_str(&format!("{k}  # {line}: {snip}\n"));
+            body.push_str(&format!("{k}  # {line}: {snip}\n").replace(" \n", "\n"));
         }
         fs::write(&baseline_path, body).unwrap();
         return;
@@ -253,9 +289,15 @@ fn every_tenant_query_is_scoped_or_reviewed() {
 #[test]
 fn scanner_flags_an_unscoped_query() {
     let src = r#"let a = sqlx::query("SELECT name FROM teams WHERE id = $1"); let b = sqlx::query("SELECT 1 FROM teams WHERE id = $1 AND account_id = $2");"#;
-    let lits: Vec<_> = literals(src).into_iter().filter(|l| looks_like_sql(&l.text)).collect();
+    let lits: Vec<_> = literals(src)
+        .into_iter()
+        .filter(|l| looks_like_sql(&l.text))
+        .collect();
     assert_eq!(lits.len(), 2);
-    let unscoped: Vec<_> = lits.iter().filter(|l| !l.text.to_lowercase().contains("account_id")).collect();
+    let unscoped: Vec<_> = lits
+        .iter()
+        .filter(|l| !l.text.to_lowercase().contains("account_id"))
+        .collect();
     assert_eq!(unscoped.len(), 1);
     assert!(touched_tables(&unscoped[0].text).contains("teams"));
 }

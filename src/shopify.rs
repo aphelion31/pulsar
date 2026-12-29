@@ -1338,7 +1338,7 @@ async fn complete_install(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad("pending_install_token is required"))?;
-    let claims = crate::common::verify_oauth_claims(tok)
+    let claims = crate::common::verify_oauth_claims("shopify_install", tok)
         .ok_or_else(|| ApiError::bad("Invalid pending installation token"))?;
     let shop = claims["shop"]
         .as_str()
@@ -1531,10 +1531,7 @@ async fn custom_webhook_events(
     Ok(StatusCode::OK)
 }
 
-async fn shopify_public_hook(
-    db: &Db,
-    account_id: i64,
-) -> Result<(i64, String, Value), ApiError> {
+async fn shopify_public_hook(db: &Db, account_id: i64) -> Result<(i64, String, Value), ApiError> {
     let row: Option<(i64, Option<String>, Option<Value>)> = sqlx::query_as(
         "SELECT id::bigint, reference_id, settings FROM integrations_hooks
          WHERE account_id = $1::bigint AND app_id = 'shopify' AND status = 1

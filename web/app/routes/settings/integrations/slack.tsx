@@ -1,6 +1,6 @@
 import { ArrowLeft } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { Link, useOutletContext } from "react-router";
+import { Link, useOutletContext, useSearchParams } from "react-router";
 import Button from "~/components/next/Button";
 import { acct, api } from "~/lib/api";
 import type { ShellCtx } from "../../shell";
@@ -18,12 +18,13 @@ type Channel = { id: string; name: string; is_private?: boolean };
 export default function SlackIntegrationPage() {
   const { accountId } = useOutletContext<ShellCtx>();
   const base = acct(accountId);
+  const [searchParams, setSearchParams] = useSearchParams();
   const [app, setApp] = useState<SlackApp | null>(null);
   const [channels, setChannels] = useState<Channel[]>([]);
   const [selectedChannel, setSelectedChannel] = useState("");
   const [mode, setMode] = useState("alert");
-  const [code, setCode] = useState("");
   const [loading, setLoading] = useState(true);
+  const [authorizing, setAuthorizing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -45,8 +46,25 @@ export default function SlackIntegrationPage() {
 
   useEffect(() => {
     let active = true;
+    const oauthCode = searchParams.get("code");
+    const oauthState = searchParams.get("state") || "";
     setLoading(true);
-    load()
+    (async () => {
+      await load();
+      if (oauthCode) {
+        try {
+          await api(`${base}/integrations/slack`, {
+            method: "POST",
+            json: { code: oauthCode, state: oauthState },
+          });
+          await load();
+        } catch (e) {
+          if (active) setError(e instanceof Error ? e.message : "Could not connect Slack. Please try again.");
+        } finally {
+          if (active) setSearchParams({}, { replace: true });
+        }
+      }
+    })()
       .catch((e) => {
         if (active) setError(e instanceof Error ? e.message : "Failed to load Slack");
       })
@@ -56,23 +74,19 @@ export default function SlackIntegrationPage() {
     return () => {
       active = false;
     };
-  }, [load]);
+  }, [base, load, searchParams, setSearchParams]);
 
   const hook = app?.hooks?.[0];
 
-  async function handleConnect(e: React.FormEvent) {
-    e.preventDefault();
-    if (!code.trim()) return;
-    setBusy(true);
+  async function handleAuthorize() {
+    setAuthorizing(true);
     setError("");
     try {
-      await api(`${base}/integrations/slack`, { method: "POST", json: { code: code.trim() } });
-      setCode("");
-      await load();
+      const res = await api<{ url: string }>(`${base}/integrations/slack/auth`, { method: "POST" });
+      window.location.assign(res.url);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to connect Slack");
-    } finally {
-      setBusy(false);
+      setError(e instanceof Error ? e.message : "Could not connect Slack. Please try again.");
+      setAuthorizing(false);
     }
   }
 
@@ -155,13 +169,12 @@ export default function SlackIntegrationPage() {
           </div>
         </div>
       ) : (
-        <form onSubmit={handleConnect} className="max-w-xl space-y-4 rounded-xl border border-n-weak bg-n-solid-1 p-6">
-          <label className="flex flex-col gap-1 text-sm">
-            <span>Slack OAuth Authorization Code</span>
-            <input required value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste OAuth code" className="h-10 rounded-lg border border-n-weak bg-n-background px-3 font-mono text-xs" />
-          </label>
-          <Button solid blue type="submit" isLoading={busy} label="Connect Slack" />
-        </form>
+        <div className="max-w-xl space-y-4 rounded-xl border border-n-weak bg-n-solid-1 p-6">
+          <p className="text-sm text-n-slate-11">
+            Connect your Slack workspace to sync conversations and receive notifications.
+          </p>
+          <Button solid blue isLoading={authorizing} disabled={authorizing} onClick={handleAuthorize} label="Connect Slack" />
+        </div>
       )}
     </div>
   );

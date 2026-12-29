@@ -14,7 +14,9 @@ use chrono::NaiveDateTime;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::common::{ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts};
+use crate::common::{
+    AccountUser, ApiError, ApiResult, AppState, CurrentUser, now, require_account, ts,
+};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -168,6 +170,13 @@ pub(crate) fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, ApiError> {
     Ok(rows)
 }
 
+pub(crate) fn unescape_csv_formula(value: &str) -> &str {
+    match value.strip_prefix('\'') {
+        Some(rest) if rest.starts_with(['=', '+', '-', '@', '\t', '\r']) => rest,
+        _ => value,
+    }
+}
+
 async fn import_contacts(
     Path(account_id): Path<i64>,
     user: CurrentUser,
@@ -226,7 +235,7 @@ async fn import_contacts(
                 continue;
             }
             if !value.trim().is_empty() {
-                attrs.insert(key.clone(), json!(value.trim()));
+                attrs.insert(key.clone(), json!(unescape_csv_formula(value.trim())));
             }
         }
         let get = |k: &str| attrs.get(k).and_then(Value::as_str).map(str::to_string);
@@ -410,16 +419,22 @@ struct ContactInboxRow {
     inbox_channel_type: Option<String>,
 }
 
-async fn fetch_contact_inboxes(db: &Db, account_id: i64, contact_id: i64) -> Vec<Value> {
+async fn fetch_contact_inboxes(db: &Db, contact_id: i64, au: &AccountUser) -> Vec<Value> {
     let rows = sqlx::query_as::<_, ContactInboxRow>(
-        "SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
+        &format!("SELECT ci.source_id, i.id AS inbox_id, i.name AS inbox_name, i.channel_type AS inbox_channel_type
          FROM contact_inboxes ci
-         JOIN inboxes i ON i.id = ci.inbox_id
-         WHERE ci.contact_id = $1 AND i.account_id = $2
-         ORDER BY ci.id ASC"
+         JOIN contacts ct ON ct.id = ci.contact_id AND ct.account_id = $2
+         JOIN inboxes i ON i.id = ci.inbox_id AND i.account_id = $2
+         WHERE ci.contact_id = $1
+           AND ($3 OR EXISTS (SELECT 1 FROM inbox_members im WHERE im.inbox_id = i.id AND im.user_id = $4))
+           AND ($5 OR EXISTS (SELECT 1 FROM conversations c WHERE c.account_id = $2 AND c.contact_inbox_id = ci.id AND {}))
+         ORDER BY ci.id ASC", au.custom_scope_sql("$4"))
     )
     .bind(contact_id)
-    .bind(account_id as i32)
+    .bind(au.account_id)
+    .bind(au.is_admin())
+    .bind(au.user_id)
+    .bind(unrestricted_contact_inboxes(au))
     .fetch_all(db)
     .await
     .unwrap_or_default();
@@ -439,6 +454,40 @@ async fn fetch_contact_inboxes(db: &Db, account_id: i64, contact_id: i64) -> Vec
             })
         })
         .collect()
+}
+
+fn unrestricted_contact_inboxes(au: &AccountUser) -> bool {
+    au.is_admin()
+        || au.custom_perms.as_ref().is_none_or(|permissions| {
+            permissions
+                .iter()
+                .any(|permission| permission == "conversation_manage")
+        })
+}
+
+async fn require_contact_inbox_scope(
+    db: &Db,
+    au: &AccountUser,
+    contact_id: i64,
+    inbox_id: i64,
+) -> Result<(), ApiError> {
+    if unrestricted_contact_inboxes(au) {
+        return Ok(());
+    }
+    let visible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM conversations c WHERE c.account_id = $1 AND c.contact_id = $2 AND c.inbox_id = $3 AND $4::bigint IS NOT NULL AND {})",
+        au.custom_scope_sql("$4")
+    ))
+    .bind(au.account_id)
+    .bind(contact_id)
+    .bind(inbox_id)
+    .bind(au.user_id)
+    .fetch_one(db)
+    .await?;
+    if !visible {
+        return Err(ApiError::not_found());
+    }
+    Ok(())
 }
 
 fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
@@ -481,9 +530,14 @@ fn contact_to_json(c: &ContactRow, inboxes: Option<Vec<Value>>) -> Value {
     obj
 }
 
-async fn build_contact_json(db: &Db, c: &ContactRow, include_inboxes: bool) -> Value {
+async fn build_contact_json(
+    db: &Db,
+    c: &ContactRow,
+    include_inboxes: bool,
+    au: &AccountUser,
+) -> Value {
     let inboxes = if include_inboxes {
-        Some(fetch_contact_inboxes(db, c.account_id as i64, c.id as i64).await)
+        Some(fetch_contact_inboxes(db, c.id as i64, au).await)
     } else {
         None
     };
@@ -516,7 +570,7 @@ async fn index(
     Query(params): Query<ContactsQuery>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     let offset = (page - 1) * RESULTS_PER_PAGE;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
@@ -603,7 +657,7 @@ async fn index(
 
     let mut payload = Vec::with_capacity(contacts.len());
     for c in &contacts {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -622,7 +676,7 @@ async fn search(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let q = match params.q.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s,
         _ => return Err(ApiError::bad("Specify search string with parameter q")),
@@ -662,7 +716,7 @@ async fn search(
 
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -682,7 +736,7 @@ async fn active(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     // mirrors ContactsController#active: contacts with a live widget presence
     let ids = crate::cable::presence_snapshot().online_contact_ids(account_id);
@@ -709,7 +763,7 @@ async fn active(
             .await?;
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
     Ok(Json(json!({
         "meta": {
@@ -726,6 +780,7 @@ pub(crate) struct FilterPayloadItem {
     pub(crate) attribute_key: String,
     pub(crate) filter_operator: String,
     pub(crate) values: Option<Vec<Value>>,
+    pub(crate) custom_attribute_type: Option<String>,
     #[serde(default)]
     pub(crate) query_operator: Option<String>,
 }
@@ -773,7 +828,8 @@ async fn filter_contact_inbox(
     let contact: Option<ContactRow> = sqlx::query_as("SELECT c.id, c.name, c.email, c.phone_number, c.account_id, c.created_at, c.updated_at, c.additional_attributes, c.identifier, c.custom_attributes, c.last_activity_at, c.blocked, c.company_id FROM contacts c JOIN contact_inboxes ci ON ci.contact_id = c.id WHERE c.account_id = $1 AND ci.inbox_id = $2 AND ci.source_id = $3 LIMIT 1")
         .bind(account_id).bind(body.inbox_id).bind(body.source_id).fetch_optional(&st.db).await?;
     let contact = contact.ok_or_else(ApiError::not_found)?;
-    Ok(Json(build_contact_json(&st.db, &contact, true).await))
+    require_contact_inbox_scope(&st.db, &au, contact.id as i64, body.inbox_id).await?;
+    Ok(Json(build_contact_json(&st.db, &contact, true, &au).await))
 }
 
 pub(crate) async fn build_contact_filter_where(
@@ -921,7 +977,7 @@ async fn filter(
     Query(params): Query<ContactsQuery>,
     Json(body): Json<FilterBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let page = params.page.unwrap_or(1).max(1);
     let offset = (page - 1) * RESULTS_PER_PAGE;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
@@ -958,7 +1014,7 @@ async fn filter(
 
     let mut payload = Vec::with_capacity(rows.len());
     for c in &rows {
-        payload.push(build_contact_json(&st.db, c, include_inboxes).await);
+        payload.push(build_contact_json(&st.db, c, include_inboxes, &au).await);
     }
 
     Ok(Json(json!({
@@ -977,7 +1033,7 @@ async fn show(
     State(st): State<AppState>,
     Query(params): Query<ContactsQuery>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     let include_inboxes = parse_include_inboxes(params.include_contact_inboxes.as_ref());
 
     let contact = sqlx::query_as::<_, ContactRow>(
@@ -991,7 +1047,7 @@ async fn show(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let payload = build_contact_json(&st.db, &contact, include_inboxes).await;
+    let payload = build_contact_json(&st.db, &contact, include_inboxes, &au).await;
     Ok(Json(json!({ "payload": payload })))
 }
 
@@ -1020,6 +1076,128 @@ fn conflict(message: &str, attribute: &str, existing_id: i32) -> Response {
         .into_response()
 }
 
+/// Channels where a `source_id` held by another contact is moved aside instead of rejected
+/// (Chatwoot `ContactInboxBuilder#allowed_channels?`).
+fn reclaimable_source_id(channel_type: &str) -> bool {
+    matches!(
+        channel_type,
+        "Channel::Email" | "Channel::Sms" | "Channel::TwilioSms" | "Channel::Whatsapp"
+    )
+}
+
+/// Chatwoot `ContactInboxBuilder#generate_source_id`.
+fn generate_source_id(
+    channel_type: &str,
+    twilio_whatsapp: bool,
+    email: Option<&str>,
+    phone: Option<&str>,
+) -> Result<String, ApiError> {
+    let phone = || {
+        phone.filter(|p| !p.trim().is_empty()).ok_or_else(|| {
+            ApiError::bad("param is missing or the value is empty: contact phone number")
+        })
+    };
+    Ok(match channel_type {
+        "Channel::Whatsapp" => phone()?.replace('+', ""),
+        "Channel::TwilioSms" if twilio_whatsapp => format!("whatsapp:{}", phone()?),
+        "Channel::TwilioSms" | "Channel::Sms" => phone()?.to_owned(),
+        "Channel::Email" => email
+            .filter(|e| !e.trim().is_empty())
+            .ok_or_else(|| ApiError::bad("param is missing or the value is empty: contact email"))?
+            .to_owned(),
+        "Channel::Api" | "Channel::WebWidget" => uuid::Uuid::new_v4().to_string(),
+        other => {
+            return Err(ApiError::bad(format!(
+                "Unsupported operation for this channel: {other}"
+            )));
+        }
+    })
+}
+
+/// Port of Chatwoot `ContactInboxBuilder`: finds or creates the contact inbox of a contact,
+/// generating the channel's `source_id` when none is given. Returns `(id, source_id)`.
+pub(crate) async fn build_contact_inbox(
+    db: &mut sqlx::PgConnection,
+    account_id: i64,
+    contact_id: i64,
+    inbox_id: i64,
+    source_id: Option<&str>,
+) -> Result<(i64, String), ApiError> {
+    let (channel_type, twilio_medium): (String, Option<i32>) = sqlx::query_as(
+        "SELECT i.channel_type, t.medium FROM inboxes i
+         LEFT JOIN channel_twilio_sms t ON i.channel_type = 'Channel::TwilioSms' AND t.id = i.channel_id
+         WHERE i.id = $1 AND i.account_id = $2",
+    )
+    .bind(inbox_id)
+    .bind(account_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let (email, phone): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT email, phone_number FROM contacts WHERE id = $1 AND account_id = $2",
+    )
+    .bind(contact_id)
+    .bind(account_id)
+    .fetch_optional(&mut *db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    let source = match source_id.filter(|s| !s.trim().is_empty()) {
+        Some(s) => s.to_owned(),
+        None => generate_source_id(
+            &channel_type,
+            twilio_medium == Some(1),
+            email.as_deref(),
+            phone.as_deref(),
+        )?,
+    };
+    for _ in 0..3 {
+        let inserted: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, pubsub_token, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, now(), now())
+             ON CONFLICT (inbox_id, source_id) DO NOTHING RETURNING id::bigint",
+        )
+        .bind(contact_id)
+        .bind(inbox_id)
+        .bind(&source)
+        .bind(uuid::Uuid::new_v4().simple().to_string())
+        .fetch_optional(&mut *db)
+        .await?;
+        if let Some(id) = inserted {
+            return Ok((id, source));
+        }
+        let holder: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT id::bigint, contact_id::bigint FROM contact_inboxes WHERE inbox_id = $1 AND source_id = $2",
+        )
+        .bind(inbox_id)
+        .bind(&source)
+        .fetch_optional(&mut *db)
+        .await?;
+        let Some((id, holder_contact)) = holder else {
+            continue;
+        };
+        if holder_contact == contact_id {
+            return Ok((id, source));
+        }
+        if !reclaimable_source_id(&channel_type) {
+            break;
+        }
+        // The phone/email moved to this contact (edit or merge): move the stale session aside.
+        let salt = uuid::Uuid::new_v4().as_u128();
+        let moved = if channel_type == "Channel::Email" {
+            format!("{}{source}", salt % 10)
+        } else {
+            format!("whatsapp:{source}{}", salt % 100)
+        };
+        sqlx::query("UPDATE contact_inboxes SET source_id = $1, updated_at = now() WHERE id = $2 AND inbox_id = $3")
+            .bind(moved)
+            .bind(id)
+            .bind(inbox_id)
+            .execute(&mut *db)
+            .await?;
+    }
+    Err(ApiError::bad("Source id has already been taken"))
+}
+
 // POST /contacts
 async fn create(
     Path(account_id): Path<i64>,
@@ -1027,7 +1205,10 @@ async fn create(
     State(st): State<AppState>,
     Json(body): Json<CreateContactBody>,
 ) -> Result<Response, ApiError> {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
+    if body.inbox_id.is_some() && !unrestricted_contact_inboxes(&au) {
+        return Err(ApiError::not_found());
+    }
 
     // Chatwoot #15453 / PR #15496: check-then-insert raced, so two concurrent creates with the same phone
     // (or email/identifier) both passed. Serialize creates per account; schema is Chatwoot's, no new index.
@@ -1125,7 +1306,6 @@ async fn create(
     .bind(&custom_attributes)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
 
     let mut contact_inbox_payload = json!({
         "inbox": Value::Null,
@@ -1133,32 +1313,27 @@ async fn create(
     });
 
     if let Some(inbox_id) = body.inbox_id {
+        if !au.is_admin()
+            && !crate::conversations::is_inbox_member(&st.db, inbox_id, user.id).await?
+        {
+            return Err(ApiError::not_found());
+        }
         let inbox: Option<(i32, String, Option<String>)> = sqlx::query_as(
             "SELECT id, name, channel_type FROM inboxes WHERE account_id = $1 AND id = $2",
         )
         .bind(account_id)
         .bind(inbox_id)
-        .fetch_optional(&st.db)
+        .fetch_optional(&mut *tx)
         .await?;
 
         if let Some((iid, iname, ichannel)) = inbox {
-            let source_id = body
-                .source_id
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            let pubsub_token = uuid::Uuid::new_v4().to_string();
-            let ci_now = now();
-
-            sqlx::query(
-                "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, created_at, updated_at, pubsub_token)
-                 VALUES ($1, $2, $3, $4, $4, $5)
-                 ON CONFLICT (inbox_id, source_id) DO NOTHING"
+            let (_, source_id) = build_contact_inbox(
+                &mut tx,
+                account_id,
+                row.id as i64,
+                inbox_id,
+                body.source_id.as_deref(),
             )
-            .bind(row.id as i64)
-            .bind(inbox_id)
-            .bind(&source_id)
-            .bind(ci_now)
-            .bind(&pubsub_token)
-            .execute(&st.db)
             .await?;
 
             contact_inbox_payload = json!({
@@ -1174,10 +1349,14 @@ async fn create(
             });
         }
     }
+    tx.commit().await?;
 
-    let contact_json = build_contact_json(&st.db, &row, true).await;
-    st.hub
-        .to_account(account_id, "contact.created", contact_json.clone());
+    let contact_json = build_contact_json(&st.db, &row, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.created",
+        build_contact_json(&st.db, &row, false, &au).await,
+    );
 
     Ok(Json(json!({
         "payload": {
@@ -1206,7 +1385,7 @@ async fn update(
     State(st): State<AppState>,
     Json(body): Json<UpdateContactBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     let existing = sqlx::query_as::<_, ContactRow>(
         "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
@@ -1326,9 +1505,12 @@ async fn update(
     .fetch_one(&st.db)
     .await?;
 
-    let contact_json = build_contact_json(&st.db, &updated_row, true).await;
-    st.hub
-        .to_account(account_id, "contact.updated", contact_json.clone());
+    let contact_json = build_contact_json(&st.db, &updated_row, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.updated",
+        build_contact_json(&st.db, &updated_row, false, &au).await,
+    );
 
     Ok(Json(json!({ "payload": contact_json })))
 }
@@ -1353,7 +1535,7 @@ async fn destroy(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let contact_json = build_contact_json(&st.db, &contact, false).await;
+    let contact_json = build_contact_json(&st.db, &contact, false, &au).await;
 
     // Delete contact inboxes, notes, taggings, and contact
     sqlx::query("DELETE FROM contact_inboxes WHERE contact_id = $1")
@@ -1546,10 +1728,12 @@ async fn labels_index(
     let labels: Vec<String> = sqlx::query_scalar(
         "SELECT t.name FROM tags t
          JOIN taggings tg ON tg.tag_id = t.id
+         JOIN contacts c ON c.id = tg.taggable_id AND c.account_id = $2
          WHERE tg.taggable_type = 'Contact' AND tg.taggable_id = $1 AND tg.context = 'labels'
          ORDER BY t.name ASC",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_all(&st.db)
     .await?;
 
@@ -1623,12 +1807,17 @@ async fn labels_create(
     Ok(Json(json!({ "payload": out_labels })))
 }
 
-async fn ensure_contact_in_account(db: &Db, account_id: i64, contact_id: i64) -> Result<(), ApiError> {
-    let found: Option<i32> = sqlx::query_scalar("SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2")
-        .bind(account_id as i32)
-        .bind(contact_id as i32)
-        .fetch_optional(db)
-        .await?;
+async fn ensure_contact_in_account(
+    db: &Db,
+    account_id: i64,
+    contact_id: i64,
+) -> Result<(), ApiError> {
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2")
+            .bind(account_id)
+            .bind(contact_id)
+            .fetch_optional(db)
+            .await?;
     found.map(|_| ()).ok_or_else(ApiError::not_found)
 }
 
@@ -1638,9 +1827,9 @@ async fn contact_inboxes_list(
     user: CurrentUser,
     State(st): State<AppState>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
     ensure_contact_in_account(&st.db, account_id, id).await?;
-    let inboxes = fetch_contact_inboxes(&st.db, account_id, id).await;
+    let inboxes = fetch_contact_inboxes(&st.db, id, &au).await;
     Ok(Json(json!({ "payload": inboxes })))
 }
 
@@ -1657,7 +1846,7 @@ async fn contact_inbox_create(
     State(st): State<AppState>,
     Json(body): Json<CreateContactInboxBody>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     // Verify contact belongs to account
     let contact_exists: Option<(i32,)> =
@@ -1670,6 +1859,13 @@ async fn contact_inbox_create(
         return Err(ApiError::not_found());
     }
 
+    // A WhatsApp source id moves here from its current contact, so the inbox must be the agent's own.
+    if !au.is_admin()
+        && !crate::conversations::is_inbox_member(&st.db, body.inbox_id, user.id).await?
+    {
+        return Err(ApiError::not_found());
+    }
+
     let inbox: Option<(i32, String, Option<String>)> = sqlx::query_as(
         "SELECT id, name, channel_type FROM inboxes WHERE account_id = $1 AND id = $2",
     )
@@ -1679,24 +1875,17 @@ async fn contact_inbox_create(
     .await?;
 
     let (iid, iname, ichannel) = inbox.ok_or_else(ApiError::not_found)?;
-    let source_id = body
-        .source_id
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let pubsub_token = uuid::Uuid::new_v4().to_string();
-    let ci_now = now();
-
-    sqlx::query(
-        "INSERT INTO contact_inboxes (contact_id, inbox_id, source_id, created_at, updated_at, pubsub_token)
-         VALUES ($1, $2, $3, $4, $4, $5)
-         ON CONFLICT (inbox_id, source_id) DO NOTHING"
+    require_contact_inbox_scope(&st.db, &au, id, body.inbox_id).await?;
+    let mut tx = st.db.begin().await?;
+    let (_, source_id) = build_contact_inbox(
+        &mut tx,
+        account_id,
+        id,
+        body.inbox_id,
+        body.source_id.as_deref(),
     )
-    .bind(id)
-    .bind(body.inbox_id)
-    .bind(&source_id)
-    .bind(ci_now)
-    .bind(&pubsub_token)
-    .execute(&st.db)
     .await?;
+    tx.commit().await?;
 
     Ok(Json(json!({
         "source_id": source_id,
@@ -1724,7 +1913,7 @@ async fn contactable_inboxes(
     user: CurrentUser,
     State(st): State<AppState>,
 ) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+    let au = require_account(&st.db, &user, account_id).await?;
 
     let contact = sqlx::query_as::<_, ContactRow>(
         "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
@@ -1738,9 +1927,13 @@ async fn contactable_inboxes(
     .ok_or_else(ApiError::not_found)?;
 
     let inboxes = sqlx::query_as::<_, InboxSlimRow>(
-        "SELECT id, name, channel_type FROM inboxes WHERE account_id = $1 ORDER BY id ASC",
+        "SELECT id, name, channel_type FROM inboxes i WHERE account_id = $1
+           AND ($2 OR EXISTS (SELECT 1 FROM inbox_members m WHERE m.inbox_id = i.id AND m.user_id = $3))
+         ORDER BY id ASC",
     )
     .bind(account_id)
+    .bind(au.is_admin())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
 
@@ -1850,12 +2043,35 @@ fn note_to_json(n: &NoteRow) -> Value {
 }
 
 // GET /contacts/{id}/notes
+const NOTES_PER_PAGE: i64 = 20;
+
+#[derive(Deserialize)]
+struct NotesPage {
+    page: Option<String>,
+}
+
 async fn notes_index(
     Path((account_id, id)): Path<(i64, i64)>,
     user: CurrentUser,
     State(st): State<AppState>,
+    Query(q): Query<NotesPage>,
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
+    let page = q
+        .page
+        .and_then(|p| p.parse::<i64>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let offset = (page - 1).saturating_mul(NOTES_PER_PAGE);
+
+    let total_count: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM notes n WHERE n.account_id = c.account_id AND n.contact_id = c.id)
+         FROM contacts c WHERE c.account_id = $1 AND c.id = $2",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
 
     let rows = sqlx::query_as::<_, NoteRow>(
         "SELECT n.id, n.content, n.account_id, n.contact_id, n.user_id, n.created_at, n.updated_at,
@@ -1863,15 +2079,20 @@ async fn notes_index(
          FROM notes n
          LEFT JOIN users u ON u.id = n.user_id
          WHERE n.account_id = $1 AND n.contact_id = $2
-         ORDER BY n.created_at DESC",
+         ORDER BY n.created_at DESC, n.id DESC LIMIT $3 OFFSET $4",
     )
     .bind(account_id)
     .bind(id)
+    .bind(NOTES_PER_PAGE)
+    .bind(offset)
     .fetch_all(&st.db)
     .await?;
 
     let payload: Vec<Value> = rows.iter().map(note_to_json).collect();
-    Ok(Json(json!(payload)))
+    let total_pages = (total_count + NOTES_PER_PAGE - 1) / NOTES_PER_PAGE;
+    Ok(Json(
+        json!({"payload": payload, "meta": {"total_count": total_count, "page": page, "total_pages": total_pages}}),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2039,7 +2260,7 @@ async fn notes_destroy(
     Ok(Json(json!({ "message": "Note deleted successfully" })))
 }
 
-fn json_merge(base: &mut Value, overlay: &Value) {
+pub(crate) fn json_merge(base: &mut Value, overlay: &Value) {
     if let (Value::Object(b), Value::Object(o)) = (&mut *base, overlay) {
         for (k, v) in o {
             json_merge(b.entry(k).or_insert(Value::Null), v);
@@ -2049,61 +2270,133 @@ fn json_merge(base: &mut Value, overlay: &Value) {
     }
 }
 
-/// POST /api/v1/accounts/{account_id}/actions/contact_merge
-/// Merge mergee_contact into base_contact.
-async fn contact_merge(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    Path(account_id): Path<i64>,
-    Json(body): Json<Value>,
-) -> ApiResult {
-    let _au = require_account(&st.db, &user, account_id).await?;
+#[derive(Debug, sqlx::FromRow)]
+struct MergeContactRow {
+    id: i32,
+    name: Option<String>,
+    email: Option<String>,
+    phone_number: Option<String>,
+    additional_attributes: Option<Value>,
+    identifier: Option<String>,
+    custom_attributes: Option<Value>,
+    verified_attributes: Option<Value>,
+}
 
-    let base_id = body["base_contact_id"]
-        .as_i64()
-        .or_else(|| {
-            body["base_contact_id"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-        })
-        .ok_or_else(|| ApiError::bad("base_contact_id is required"))?;
-    let mergee_id = body["mergee_contact_id"]
-        .as_i64()
-        .or_else(|| {
-            body["mergee_contact_id"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-        })
-        .ok_or_else(|| ApiError::bad("mergee_contact_id is required"))?;
+fn pick_merged_verifiable_attr(
+    attr: &str,
+    base_val: Option<&str>,
+    base_marks: &Value,
+    mergee_val: Option<&str>,
+    mergee_marks: &Value,
+    out_marks: &mut serde_json::Map<String, Value>,
+) -> Option<String> {
+    let base_verified = crate::contact_identity::attribute_verified(base_marks, attr, base_val);
+    let mergee_verified =
+        crate::contact_identity::attribute_verified(mergee_marks, attr, mergee_val);
+    if mergee_verified && !base_verified {
+        if let Some(mark) = mergee_marks.get(attr) {
+            out_marks.insert(attr.into(), mark.clone());
+        }
+        return mergee_val.map(str::to_string);
+    }
+    if base_val.is_some_and(|s| !s.trim().is_empty()) {
+        return base_val.map(str::to_string);
+    }
+    if mergee_verified && let Some(mark) = mergee_marks.get(attr) {
+        out_marks.insert(attr.into(), mark.clone());
+    }
+    mergee_val.map(str::to_string)
+}
 
-    let base: ContactRow = sqlx::query_as::<_, ContactRow>(
-        "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
-                additional_attributes, identifier, custom_attributes, last_activity_at, blocked, company_id
-         FROM contacts WHERE account_id = $1 AND id = $2",
+fn resolve_merged_contact_attrs(
+    base_name: Option<&str>,
+    base_email: Option<&str>,
+    base_phone: Option<&str>,
+    base_identifier: Option<&str>,
+    base_marks_raw: &Value,
+    mergee_name: Option<&str>,
+    mergee_email: Option<&str>,
+    mergee_phone: Option<&str>,
+    mergee_identifier: Option<&str>,
+    mergee_marks_raw: &Value,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Value,
+) {
+    let cleaned_base = crate::contact_identity::drop_stale_marks(
+        base_marks_raw,
+        base_identifier,
+        base_name,
+        base_email,
+        base_phone,
+    );
+    let mut merged_marks = cleaned_base.as_object().cloned().unwrap_or_default();
+
+    let final_name = pick_merged_verifiable_attr(
+        "name",
+        base_name,
+        &cleaned_base,
+        mergee_name,
+        mergee_marks_raw,
+        &mut merged_marks,
+    );
+    let final_email = pick_merged_verifiable_attr(
+        "email",
+        base_email,
+        &cleaned_base,
+        mergee_email,
+        mergee_marks_raw,
+        &mut merged_marks,
+    );
+    let final_phone = pick_merged_verifiable_attr(
+        "phone_number",
+        base_phone,
+        &cleaned_base,
+        mergee_phone,
+        mergee_marks_raw,
+        &mut merged_marks,
+    );
+    let final_identifier = pick_merged_verifiable_attr(
+        "identifier",
+        base_identifier,
+        &cleaned_base,
+        mergee_identifier,
+        mergee_marks_raw,
+        &mut merged_marks,
+    );
+
+    (
+        final_name,
+        final_email,
+        final_phone,
+        final_identifier,
+        Value::Object(merged_marks),
+    )
+}
+
+pub(crate) async fn merge_contacts_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    base_id: i64,
+    mergee_id: i64,
+) -> Result<(), ApiError> {
+    if base_id == mergee_id {
+        return Ok(());
+    }
+    let valid: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM contacts WHERE account_id = $1 AND id IN ($2, $3)",
     )
     .bind(account_id)
     .bind(base_id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-
-    if base_id == mergee_id {
-        let payload = build_contact_json(&st.db, &base, true).await;
-        return Ok(Json(payload));
-    }
-
-    let mergee: ContactRow = sqlx::query_as::<_, ContactRow>(
-        "SELECT id, name, email, phone_number, account_id, created_at, updated_at,
-                additional_attributes, identifier, custom_attributes, last_activity_at, blocked, company_id
-         FROM contacts WHERE account_id = $1 AND id = $2",
-    )
-    .bind(account_id)
     .bind(mergee_id)
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(ApiError::not_found)?;
-
-    let mut tx = st.db.begin().await?;
+    .fetch_one(&mut **tx)
+    .await?;
+    if valid != 2 {
+        return Err(ApiError::not_found());
+    }
 
     // 1. Reassign conversations
     sqlx::query(
@@ -2112,7 +2405,7 @@ async fn contact_merge(
     .bind(base_id)
     .bind(account_id)
     .bind(mergee_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     // 2. Reassign notes
@@ -2120,7 +2413,7 @@ async fn contact_merge(
         .bind(base_id)
         .bind(account_id)
         .bind(mergee_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
     // 3. Reassign messages sender (sender_type='Contact', sender_id=mergee_id)
@@ -2128,73 +2421,53 @@ async fn contact_merge(
         .bind(base_id)
         .bind(account_id as i32)
         .bind(mergee_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-    // 4. Reassign contact_inboxes (handling potential unique constraint collisions per inbox)
-    let mergee_inboxes: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT id::bigint, inbox_id::bigint, source_id FROM contact_inboxes WHERE contact_id = $1",
-    )
-    .bind(mergee_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    for (ci_id, inbox_id, _) in mergee_inboxes {
-        let exists_on_base: Option<i64> = sqlx::query_scalar(
-            "SELECT id::bigint FROM contact_inboxes WHERE contact_id = $1 AND inbox_id = $2",
-        )
+    // Preserve individual sessions even when they share an inbox. Source IDs are unique per inbox.
+    sqlx::query("UPDATE contact_inboxes SET contact_id = $1 WHERE contact_id = $2")
         .bind(base_id)
-        .bind(inbox_id)
-        .fetch_optional(&mut *tx)
+        .bind(mergee_id)
+        .execute(&mut **tx)
         .await?;
 
-        if exists_on_base.is_some() {
-            // Base contact already has an inbox link for this inbox; re-point conversations using this CI to base CI if any, then delete mergee CI
-            let base_ci_id = exists_on_base.unwrap();
-            sqlx::query(
-                "UPDATE conversations SET contact_inbox_id = $1 WHERE contact_inbox_id = $2",
-            )
-            .bind(base_ci_id)
-            .bind(ci_id)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("DELETE FROM contact_inboxes WHERE id = $1")
-                .bind(ci_id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            sqlx::query("UPDATE contact_inboxes SET contact_id = $1 WHERE id = $2")
-                .bind(base_id)
-                .bind(ci_id)
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
+    let base: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
+        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
+           FROM contacts WHERE account_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(base_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
 
-    // 5. Merge attributes (base contact attributes take precedence over mergee)
-    let final_name = if base.name.as_deref().unwrap_or("").trim().is_empty() {
-        mergee.name.clone()
-    } else {
-        base.name.clone()
-    };
+    let mergee: MergeContactRow = sqlx::query_as::<_, MergeContactRow>(
+        "SELECT id, name, email, phone_number, additional_attributes, identifier, custom_attributes, verified_attributes
+           FROM contacts WHERE account_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(mergee_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
 
-    let final_email = if base.email.as_deref().unwrap_or("").trim().is_empty() {
-        mergee.email.clone()
-    } else {
-        base.email.clone()
-    };
+    let base_marks = base.verified_attributes.as_ref().unwrap_or(&Value::Null);
+    let mergee_marks = mergee.verified_attributes.as_ref().unwrap_or(&Value::Null);
 
-    let final_phone = if base.phone_number.as_deref().unwrap_or("").trim().is_empty() {
-        mergee.phone_number.clone()
-    } else {
-        base.phone_number.clone()
-    };
-
-    let final_identifier = if base.identifier.as_deref().unwrap_or("").trim().is_empty() {
-        mergee.identifier.clone()
-    } else {
-        base.identifier.clone()
-    };
+    // 5 (#16780): Verified values on mergee beat unverified values on base; stale marks on base are dropped.
+    let (final_name, final_email, final_phone, final_identifier, merged_verified_marks) =
+        resolve_merged_contact_attrs(
+            base.name.as_deref(),
+            base.email.as_deref(),
+            base.phone_number.as_deref(),
+            base.identifier.as_deref(),
+            base_marks,
+            mergee.name.as_deref(),
+            mergee.email.as_deref(),
+            mergee.phone_number.as_deref(),
+            mergee.identifier.as_deref(),
+            mergee_marks,
+        );
 
     let mut merged_additional = mergee
         .additional_attributes
@@ -2215,28 +2488,68 @@ async fn contact_merge(
     // 6. Delete mergee contact
     sqlx::query("DELETE FROM contacts WHERE account_id = $1 AND id = $2")
         .bind(account_id)
-        .bind(mergee_id)
-        .execute(&mut *tx)
+        .bind(mergee.id as i64)
+        .execute(&mut **tx)
         .await?;
 
     // 7. Update base contact with merged attributes
     sqlx::query(
         "UPDATE contacts SET
             name = $1, email = $2, phone_number = $3, identifier = $4,
-            additional_attributes = $5, custom_attributes = $6, updated_at = now()
-         WHERE account_id = $7 AND id = $8",
+            additional_attributes = $5, custom_attributes = $6, verified_attributes = $7, updated_at = now()
+         WHERE account_id = $8 AND id = $9",
     )
     .bind(final_name)
     .bind(final_email)
     .bind(final_phone)
-    .bind(final_identifier)
+    .bind(&final_identifier)
     .bind(&merged_additional)
     .bind(&merged_custom)
+    .bind(&merged_verified_marks)
     .bind(account_id)
-    .bind(base_id)
-    .execute(&mut *tx)
+    .bind(base.id as i64)
+    .execute(&mut **tx)
     .await?;
 
+    if crate::contact_identity::identity_verified(
+        &merged_verified_marks,
+        final_identifier.as_deref(),
+    ) {
+        crate::contact_identity::clear_hmac_sessions_tx(tx, base_id).await?;
+    }
+
+    Ok(())
+}
+
+/// POST /api/v1/accounts/{account_id}/actions/contact_merge
+/// Merge mergee_contact into base_contact.
+async fn contact_merge(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(account_id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let au = require_account(&st.db, &user, account_id).await?;
+
+    let base_id = body["base_contact_id"]
+        .as_i64()
+        .or_else(|| {
+            body["base_contact_id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or_else(|| ApiError::bad("base_contact_id is required"))?;
+    let mergee_id = body["mergee_contact_id"]
+        .as_i64()
+        .or_else(|| {
+            body["mergee_contact_id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+        })
+        .ok_or_else(|| ApiError::bad("mergee_contact_id is required"))?;
+
+    let mut tx = st.db.begin().await?;
+    merge_contacts_in_tx(&mut tx, account_id, base_id, mergee_id).await?;
     tx.commit().await?;
 
     let updated_base: ContactRow = sqlx::query_as::<_, ContactRow>(
@@ -2249,8 +2562,118 @@ async fn contact_merge(
     .fetch_one(&st.db)
     .await?;
 
-    let payload = build_contact_json(&st.db, &updated_base, true).await;
-    st.hub
-        .to_account(account_id, "contact.updated", payload.clone());
+    let payload = build_contact_json(&st.db, &updated_base, true, &au).await;
+    st.hub.to_account(
+        account_id,
+        "contact.updated",
+        build_contact_json(&st.db, &updated_base, false, &au).await,
+    );
     Ok(Json(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_inbox_scope_respects_custom_conversation_roles() {
+        let mut user = AccountUser {
+            account_id: 1,
+            user_id: 2,
+            role: 0,
+            custom_perms: None,
+        };
+        assert!(unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec!["conversation_participating_manage".into()]);
+        assert!(!unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec!["conversation_manage".into()]);
+        assert!(unrestricted_contact_inboxes(&user));
+        user.custom_perms = Some(vec![]);
+        assert!(!unrestricted_contact_inboxes(&user));
+        user.role = 1;
+        assert!(unrestricted_contact_inboxes(&user));
+    }
+
+    #[test]
+    fn contact_filter_rejects_malformed_condition_keys() {
+        let valid =
+            json!({"attribute_key":"name", "filter_operator":"equal_to", "values":["Alice"]});
+        for key in [
+            "attribute_key",
+            "filter_operator",
+            "custom_attribute_type",
+            "query_operator",
+        ] {
+            let mut condition = valid.clone();
+            condition[key] = json!([]);
+            assert!(
+                serde_json::from_value::<FilterPayloadItem>(condition).is_err(),
+                "{key}"
+            );
+        }
+        assert!(serde_json::from_value::<FilterPayloadItem>(valid).is_ok());
+    }
+
+    #[test]
+    fn merge_prefers_verified_attributes_and_drops_stale_marks() {
+        let stale_base_marks = crate::contact_identity::merge_verified_marks(
+            &json!({}),
+            &[("identifier", "old-id"), ("name", "Old Base")],
+            "jwt",
+        )
+        .unwrap();
+        let mergee_marks = crate::contact_identity::merge_verified_marks(
+            &json!({}),
+            &[("email", "verified@example.com"), ("identifier", "jwt-id")],
+            "jwt",
+        )
+        .unwrap();
+
+        let (name, email, _phone, identifier, merged_marks) = resolve_merged_contact_attrs(
+            Some("Agent Edited Base"),
+            Some("unverified@example.com"),
+            None,
+            Some("manually-changed-id"),
+            &stale_base_marks,
+            Some("Mergee Name"),
+            Some("verified@example.com"),
+            Some("+15550001111"),
+            Some("jwt-id"),
+            &mergee_marks,
+        );
+
+        assert_eq!(name.as_deref(), Some("Agent Edited Base"));
+        assert_eq!(email.as_deref(), Some("verified@example.com"));
+        assert_eq!(identifier.as_deref(), Some("jwt-id"));
+        assert!(crate::contact_identity::identity_verified(
+            &merged_marks,
+            identifier.as_deref()
+        ));
+        assert!(crate::contact_identity::attribute_verified(
+            &merged_marks,
+            "email",
+            email.as_deref()
+        ));
+        assert!(!merged_marks.as_object().unwrap().contains_key("name"));
+    }
+}
+
+#[cfg(test)]
+mod source_id_tests {
+    use super::generate_source_id;
+
+    #[test]
+    fn follows_chatwoot_per_channel() {
+        let phone = Some("+62811");
+        let make = |c, wa| generate_source_id(c, wa, Some("a@b.co"), phone).unwrap();
+        assert_eq!(make("Channel::Whatsapp", false), "62811");
+        assert_eq!(make("Channel::TwilioSms", false), "+62811");
+        assert_eq!(make("Channel::TwilioSms", true), "whatsapp:+62811");
+        assert_eq!(make("Channel::Sms", false), "+62811");
+        assert_eq!(make("Channel::Email", false), "a@b.co");
+        assert!(uuid::Uuid::parse_str(&make("Channel::Api", false)).is_ok());
+        assert!(generate_source_id("Channel::Whatsapp", false, None, None).is_err());
+        assert!(generate_source_id("Channel::Email", false, None, phone).is_err());
+        assert!(generate_source_id("Channel::Telegram", false, None, phone).is_err());
+    }
 }

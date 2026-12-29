@@ -28,9 +28,11 @@ fn valid_domain(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if d.split('.')
-        .any(|lbl| lbl.is_empty() || lbl.len() > 63 || !lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-    {
+    if d.split('.').any(|lbl| {
+        lbl.is_empty()
+            || lbl.len() > 63
+            || !lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }) {
         return None;
     }
     Some(d)
@@ -143,16 +145,14 @@ async fn verify_dns_txt(domain: &str, expected_token: &str) -> Result<bool, Stri
             .await
             .map_err(|e| e.to_string())?;
         if resp.status().is_success() {
-            let v: Value =
-                serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or(Value::Null);
-            let verified = v["result"]
-                .as_array()
-                .is_some_and(|arr| {
-                    arr.iter().any(|item| {
-                        item["status"].as_str() == Some("active")
-                            || item["ssl"]["status"].as_str() == Some("active")
-                    })
-                });
+            let v: Value = serde_json::from_slice(&resp.bytes().await.unwrap_or_default())
+                .unwrap_or(Value::Null);
+            let verified = v["result"].as_array().is_some_and(|arr| {
+                arr.iter().any(|item| {
+                    item["status"].as_str() == Some("active")
+                        || item["ssl"]["status"].as_str() == Some("active")
+                })
+            });
             if verified {
                 return Ok(true);
             }
@@ -185,15 +185,13 @@ async fn verify_dns_txt(domain: &str, expected_token: &str) -> Result<bool, Stri
         }
         let body: Value =
             serde_json::from_slice(&resp.bytes().await.unwrap_or_default()).unwrap_or(Value::Null);
-        let matched = body["Answer"]
-            .as_array()
-            .is_some_and(|ans| {
-                ans.iter().any(|rec| {
-                    rec["data"]
-                        .as_str()
-                        .is_some_and(|d| d.trim_matches('"').contains(expected_token))
-                })
-            });
+        let matched = body["Answer"].as_array().is_some_and(|ans| {
+            ans.iter().any(|rec| {
+                rec["data"]
+                    .as_str()
+                    .is_some_and(|d| d.trim_matches('"').contains(expected_token))
+            })
+        });
         if matched {
             return Ok(true);
         }

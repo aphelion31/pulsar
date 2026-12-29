@@ -175,7 +175,8 @@ pub async fn openapi_json() -> Json<Value> {
 }
 
 pub async fn swagger_ui() -> Html<&'static str> {
-    Html(r#"<!doctype html>
+    Html(
+        r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -209,7 +210,8 @@ pub async fn swagger_ui() -> Html<&'static str> {
     });
   </script>
 </body>
-</html>"#)
+</html>"#,
+    )
 }
 
 pub async fn health() -> Json<Value> {

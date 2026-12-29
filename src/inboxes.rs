@@ -23,14 +23,13 @@ const FEATURE_BITS: [(&str, i64); 4] = [
 pub const DEFAULT_CSAT_RESPONSE_WINDOW_DAYS: i64 = 14;
 
 pub async fn csat_response_window_days(db: &Db, inbox_id: i64) -> i64 {
-    let raw: Option<Value> = sqlx::query_scalar(
-        "SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1",
-    )
-    .bind(inbox_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
+    let raw: Option<Value> =
+        sqlx::query_scalar("SELECT csat_config->'response_window_days' FROM inboxes WHERE id = $1")
+            .bind(inbox_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
     raw.and_then(|v| v.as_i64())
         .filter(|&d| d >= 1)
         .unwrap_or(DEFAULT_CSAT_RESPONSE_WINDOW_DAYS)
@@ -54,9 +53,7 @@ fn validate_and_normalize_csat_config(raw: &Value) -> Result<Value, ApiError> {
     if let Some(v) = out.get("response_window_days")
         && !v.is_null()
     {
-        let valid_int = v
-            .as_i64()
-            .filter(|&n| n >= 1 && (v.is_i64() || v.is_u64()));
+        let valid_int = v.as_i64().filter(|&n| n >= 1 && (v.is_i64() || v.is_u64()));
         let Some(n) = valid_int else {
             return Err(ApiError::bad(
                 "response_window_days must be a positive integer",
@@ -217,8 +214,10 @@ async fn agents_for(
 ) -> Result<Vec<Value>, ApiError> {
     let rows = sqlx::query(
         "SELECT u.id::bigint AS id, u.email, u.name, u.display_name,
-                u.confirmed_at IS NOT NULL AS confirmed, COALESCE(au.role, 0)::int AS role, au.auto_offline
+                u.confirmed_at IS NOT NULL AS confirmed, COALESCE(au.role, 0)::int AS role,
+                au.auto_offline, cr.id AS custom_role_id
          FROM account_users au JOIN users u ON u.id = au.user_id
+         LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id AND cr.account_id = au.account_id
          WHERE au.account_id::bigint = $1 AND ($2::bigint[] IS NULL OR u.id::bigint = ANY($2::bigint[]))
          ORDER BY u.name",
     )
@@ -245,7 +244,7 @@ async fn agents_for(
             "name": name,
             "role": auth::role_name(role),
             "thumbnail": "",
-            "custom_role_id": null,
+            "custom_role_id": r.try_get::<Option<i64>, _>("custom_role_id")?,
         }));
     }
     Ok(out)
@@ -292,11 +291,7 @@ async fn member_ids(db: &Db, inbox_id: i64) -> Result<Vec<i64>, ApiError> {
 }
 
 /// Mirrors Inbox#assignable_agents: intersection of member sets, plus account administrators.
-async fn assignable(
-    db: &Db,
-    account_id: i64,
-    inbox_ids: &[i64],
-) -> Result<Vec<Value>, ApiError> {
+async fn assignable(db: &Db, account_id: i64, inbox_ids: &[i64]) -> Result<Vec<Value>, ApiError> {
     let mut uniq = inbox_ids.to_vec();
     uniq.sort_unstable();
     uniq.dedup();
@@ -334,19 +329,195 @@ fn parse_inbox_ids(raw: Option<String>) -> Vec<i64> {
 // ---------- inboxes ----------
 
 async fn validate_portal_id(db: &Db, account_id: i64, portal_id: i64) -> Result<(), ApiError> {
-    let ok: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM portals WHERE id = $1::bigint AND account_id = $2::bigint)",
+    let portal_vis: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT config->>'visibility' FROM portals WHERE id = $1::bigint AND account_id = $2::bigint",
     )
     .bind(portal_id)
     .bind(account_id)
-    .fetch_one(db)
+    .fetch_optional(db)
     .await?;
-    if !ok {
+    let Some(vis) = portal_vis else {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Portal is invalid".into(),
         ));
+    };
+    if vis.as_deref() == Some("private_with_password") {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Portal cannot be password protected".into(),
+        ));
     }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmtpTlsMode {
+    Tls,
+    StartTls,
+    Plain,
+}
+
+fn smtp_tls_mode(ssl_tls: bool, starttls_auto: bool) -> SmtpTlsMode {
+    if ssl_tls {
+        SmtpTlsMode::Tls
+    } else if starttls_auto {
+        SmtpTlsMode::StartTls
+    } else {
+        SmtpTlsMode::Plain
+    }
+}
+
+async fn validate_email_channel_before_update(ch: &Value) -> Result<(), ApiError> {
+    if let Some(email) = ch.get("email") {
+        if !email
+            .as_str()
+            .is_some_and(|v| v.parse::<lettre::Address>().is_ok())
+        {
+            return Err(ApiError::bad("Email is invalid"));
+        }
+    }
+    if std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1") {
+        if ch["imap_enabled"].as_bool() == Some(true)
+            && let Some(addr) = ch["imap_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let port = ch["imap_port"]
+                .as_i64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(993);
+            if crate::email_inbound::resolve_mail_host(addr, port)
+                .await
+                .is_err()
+            {
+                return Err(ApiError::bad("Invalid IMAP server address"));
+            }
+        }
+        if ch["smtp_enabled"].as_bool() == Some(true)
+            && let Some(addr) = ch["smtp_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let port = ch["smtp_port"]
+                .as_i64()
+                .and_then(|p| u16::try_from(p).ok())
+                .unwrap_or(587);
+            if crate::email_inbound::resolve_mail_host(addr, port)
+                .await
+                .is_err()
+            {
+                return Err(ApiError::bad("Invalid SMTP server address"));
+            }
+        }
+    }
+    if std::env::var("PULSAR_VERIFY_EMAIL_CONNECTION").as_deref() == Ok("0") {
+        return Ok(());
+    }
+
+    if ch["smtp_enabled"].as_bool() == Some(true) {
+        let addr = ch["smtp_address"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad("SMTP address can't be blank"))?;
+        let port = ch["smtp_port"]
+            .as_i64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .ok_or_else(|| ApiError::bad("SMTP port is invalid"))?;
+        let ssl_tls = ch["smtp_enable_ssl_tls"].as_bool().unwrap_or(false);
+        let starttls_auto = ch["smtp_enable_starttls_auto"].as_bool().unwrap_or(true);
+        let mut builder = match smtp_tls_mode(ssl_tls, starttls_auto) {
+            SmtpTlsMode::Tls => {
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::relay(addr)
+                    .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?
+            }
+            SmtpTlsMode::StartTls => {
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::starttls_relay(addr)
+                    .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?
+            }
+            SmtpTlsMode::Plain => {
+                lettre::AsyncSmtpTransport::<lettre::Tokio1Executor>::builder_dangerous(addr)
+            }
+        }
+        .port(port);
+        if let Some(login) = ch["smtp_login"].as_str().filter(|s| !s.is_empty()) {
+            let pass = ch["smtp_password"].as_str().unwrap_or_default().to_owned();
+            builder = builder.credentials(
+                lettre::transport::smtp::authentication::Credentials::new(login.to_owned(), pass),
+            );
+        }
+        let transport: lettre::AsyncSmtpTransport<lettre::Tokio1Executor> = builder.build();
+        let ok = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.test_connection(),
+        )
+        .await
+        .map_err(|_| ApiError::bad("SMTP connection timed out"))?
+        .map_err(|e| ApiError::bad(format!("SMTP connection failed: {e}")))?;
+        if !ok {
+            return Err(ApiError::bad("SMTP connection check failed"));
+        }
+    }
+
+    if ch["imap_enabled"].as_bool() == Some(true) {
+        let addr = ch["imap_address"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ApiError::bad("IMAP address can't be blank"))?;
+        let port = ch["imap_port"]
+            .as_i64()
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|p| *p > 0)
+            .ok_or_else(|| ApiError::bad("IMAP port is invalid"))?;
+        let use_ssl = ch["imap_enable_ssl"].as_bool().unwrap_or(true);
+        let login = ch["imap_login"].as_str().unwrap_or_default().to_owned();
+        let pass = ch["imap_password"].as_str().unwrap_or_default().to_owned();
+        let check = async {
+            let tcp = tokio::net::TcpStream::connect((addr, port))
+                .await
+                .map_err(|e| ApiError::bad(format!("IMAP connection failed: {e}")))?;
+            if use_ssl {
+                let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let cfg = tokio_rustls::rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let server = tokio_rustls::rustls::pki_types::ServerName::try_from(addr.to_owned())
+                    .map_err(|e| ApiError::bad(format!("Invalid IMAP server name: {e}")))?;
+                let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg))
+                    .connect(server, tcp)
+                    .await
+                    .map_err(|e| ApiError::bad(format!("IMAP TLS failed: {e}")))?;
+                let client = async_imap::Client::new(tls);
+                if !login.is_empty() {
+                    let mut session = client
+                        .login(&login, &pass)
+                        .await
+                        .map_err(|(e, _)| ApiError::bad(format!("IMAP login failed: {e}")))?;
+                    let _ = session.logout().await;
+                }
+            } else {
+                let client = async_imap::Client::new(tcp);
+                if !login.is_empty() {
+                    let mut session = client
+                        .login(&login, &pass)
+                        .await
+                        .map_err(|(e, _)| ApiError::bad(format!("IMAP login failed: {e}")))?;
+                    let _ = session.logout().await;
+                }
+            }
+            Ok::<(), ApiError>(())
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), check)
+            .await
+            .map_err(|_| ApiError::bad("IMAP connection timed out"))??;
+    }
+
     Ok(())
 }
 
@@ -366,7 +537,10 @@ async fn update_email_channel(
     }
     if std::env::var("PULSAR_ENFORCE_PUBLIC_MAIL_SERVER").as_deref() == Ok("1") {
         if ch["imap_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["imap_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["imap_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["imap_port"]
                 .as_i64()
@@ -380,7 +554,10 @@ async fn update_email_channel(
             }
         }
         if ch["smtp_enabled"].as_bool() == Some(true)
-            && let Some(addr) = ch["smtp_address"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(addr) = ch["smtp_address"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
             let port = ch["smtp_port"]
                 .as_i64()
@@ -437,6 +614,20 @@ async fn update_email_channel(
     sqlx::query("UPDATE channel_email c SET (email, imap_enabled, imap_address, imap_port, imap_login, imap_password, imap_enable_ssl, imap_authentication, smtp_enabled, smtp_address, smtp_port, smtp_login, smtp_password, smtp_domain, smtp_enable_starttls_auto, smtp_authentication, smtp_openssl_verify_mode, smtp_enable_ssl_tls, updated_at) = (SELECT x.email, x.imap_enabled, x.imap_address, x.imap_port, x.imap_login, x.imap_password, x.imap_enable_ssl, x.imap_authentication, x.smtp_enabled, x.smtp_address, x.smtp_port, x.smtp_login, x.smtp_password, x.smtp_domain, x.smtp_enable_starttls_auto, x.smtp_authentication, x.smtp_openssl_verify_mode, x.smtp_enable_ssl_tls, now() FROM jsonb_populate_record(c, $3::jsonb) x) WHERE c.id = $1 AND c.account_id::bigint = $2")
         .bind(id).bind(account_id).bind(Value::Object(fields)).execute(&mut **tx).await?;
     Ok(())
+}
+
+/// The Meta app secret is write-only (Pulsar-only key): clients learn whether it is set, not its value.
+pub(crate) fn hide_app_secret(cfg: Option<Value>) -> Option<Value> {
+    let mut cfg = cfg?;
+    if let Some(o) = cfg.as_object_mut() {
+        let secret = o.remove("app_secret");
+        let set = secret
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        o.insert("app_secret_configured".into(), json!(set));
+    }
+    Some(cfg)
 }
 
 /// Mirrors api/v1/models/_inbox.json.jbuilder (+ channel-specific attrs).
@@ -911,7 +1102,10 @@ pub(crate) async fn inbox_json(
                 obj.insert("message_templates".into(), tmpl);
                 let cfg = c.try_get::<Option<Value>, _>("provider_config")?;
                 if admin {
-                    obj.insert("provider_config".into(), cfg.clone().into());
+                    obj.insert(
+                        "provider_config".into(),
+                        hide_app_secret(cfg.clone()).into(),
+                    );
                 }
                 let is_embedded = cfg
                     .as_ref()
@@ -1047,13 +1241,17 @@ pub(crate) async fn lock_and_check_inbox_limit(
     if let Some(limit) = limits
         .as_ref()
         .and_then(|v| v.get("inboxes"))
-        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse::<i64>().ok()))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
         .filter(|&n| n >= 0)
     {
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM inboxes WHERE account_id = $1")
-            .bind(account_id)
-            .fetch_one(&mut **tx)
-            .await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM inboxes WHERE account_id = $1")
+                .bind(account_id)
+                .fetch_one(&mut **tx)
+                .await?;
         if count >= limit {
             return Err(ApiError(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1248,6 +1446,21 @@ async fn inbox_update(
         }
     };
 
+    // Run email connection check before starting DB transaction so failures leave inbox/channel untouched (#16913).
+    if ch.is_object() {
+        let ct: Option<String> = sqlx::query_scalar(
+            "SELECT channel_type FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
+        )
+        .bind(id)
+        .bind(account_id)
+        .fetch_optional(&st.db)
+        .await?
+        .flatten();
+        if ct.as_deref() == Some("Channel::Email") {
+            validate_email_channel_before_update(ch).await?;
+        }
+    }
+
     let mut tx = st.db.begin().await?;
     sqlx::query(
         "UPDATE inboxes SET
@@ -1367,7 +1580,9 @@ async fn inbox_update(
                                 .iter()
                                 .any(|k| patch_cfg.get(*k).is_some_and(|v| obj.get(*k) != Some(v)));
                             for (k, v) in patch_cfg {
-                                obj.insert(k.clone(), v.clone());
+                                if k != "app_secret_configured" {
+                                    obj.insert(k.clone(), v.clone());
+                                }
                             }
                             if creds_changed {
                                 obj.remove("messaging_account_id");
@@ -1728,12 +1943,13 @@ async fn agent_create(
     };
 
     let mut tx = st.db.begin().await?;
+    let custom_role = find_agent_custom_role(&mut tx, account_id, &b["custom_role_id"]).await?;
     validate_saml_invitation(&mut tx, account_id, user.id, &email).await?;
     let (uid, invite_tok) = find_or_create_user(&mut tx, &email, &name).await?;
     if account_user_exists(&mut tx, account_id, uid).await? {
         return Err(ApiError::bad("Agent already exists in this account"));
     }
-    insert_account_user(&mut tx, account_id, uid, role).await?;
+    insert_account_user(&mut tx, account_id, uid, role, custom_role.flatten()).await?;
     tx.commit().await?;
     if let Some(tok) = invite_tok {
         spawn_agent_invite(&st.frontend_url, email, tok);
@@ -1787,7 +2003,7 @@ async fn agents_bulk_create(
         let name = email.split('@').next().unwrap_or("agent");
         let (uid, invite_tok) = find_or_create_user(&mut tx, email, name).await?;
         if !account_user_exists(&mut tx, account_id, uid).await? {
-            insert_account_user(&mut tx, account_id, uid, 0).await?;
+            insert_account_user(&mut tx, account_id, uid, 0, None).await?;
         }
         if let Some(tok) = invite_tok {
             invites.push((email.clone(), tok));
@@ -1952,18 +2168,65 @@ async fn insert_account_user(
     account_id: i64,
     uid: i64,
     role: i64,
+    custom_role_id: Option<i64>,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO account_users (account_id, user_id, role, created_at, updated_at)
-         VALUES ($1::bigint, $2::bigint, $3::bigint, now(), now())",
+        "INSERT INTO account_users (account_id, user_id, role, custom_role_id, created_at, updated_at)
+         VALUES ($1::bigint, $2::bigint, $3::bigint, $4, now(), now())",
     )
     .bind(account_id)
     .bind(uid)
     .bind(role)
+    .bind(custom_role_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
+
+/// `None` preserves a stale role on downgrade. A blank value clears it even then.
+async fn find_agent_custom_role(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    account_id: i64,
+    value: &Value,
+) -> Result<Option<Option<i64>>, ApiError> {
+    if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return Ok(Some(None));
+    }
+    let (flags, flags_ext): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(feature_flags, 0), COALESCE(feature_flags_ext_1, 0) FROM accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !auth::enabled_features(flags, flags_ext).contains_key("custom_roles") {
+        return Ok(None);
+    }
+    let id = value
+        .as_i64()
+        .or_else(|| value.as_str()?.parse().ok())
+        .ok_or_else(ApiError::not_found)?;
+    let role = sqlx::query_scalar(
+        "SELECT id FROM custom_roles WHERE account_id = $1 AND id = $2 FOR SHARE",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(Some(Some(role)))
+}
+
+/// A user's name is shared by every account they belong to (Chatwoot CW-6818). An admin may rename an agent
+/// only when the agent belongs to no other account; a request that keeps the current name is never blocked.
+fn shared_agent_rename_blocked(
+    current_name: &str,
+    requested: Option<&str>,
+    other_memberships: i64,
+) -> bool {
+    matches!(requested, Some(name) if name != current_name) && other_memberships > 0
+}
+
+const SHARED_AGENT_RENAME_MSG: &str =
+    "This agent belongs to multiple accounts. Their name can only be changed from their profile.";
 
 async fn agent_update(
     State(st): State<AppState>,
@@ -1974,6 +2237,30 @@ async fn agent_update(
     let au = require_account(&st.db, &user, account_id).await?;
     au.require_admin()?;
     let b = pick(&body, "agent");
+    let mut tx = st.db.begin().await?;
+    let custom_role = find_agent_custom_role(&mut tx, account_id, &b["custom_role_id"]).await?;
+
+    // Checked before any write so a rejected rename leaves the availability and role untouched.
+    let requested_name = ostr(b, "name").filter(|s| !s.trim().is_empty());
+    if let Some(requested) = requested_name.as_deref() {
+        let row = sqlx::query(
+            "SELECT u.name AS name,
+                (SELECT count(*) FROM account_users o
+                  WHERE o.user_id::bigint = u.id::bigint AND o.account_id::bigint <> $1)::bigint AS others
+             FROM users u JOIN account_users au ON au.user_id = u.id
+             WHERE au.account_id::bigint = $1 AND u.id::bigint = $2",
+        )
+        .bind(account_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+        let current: String = row.try_get("name")?;
+        let others: i64 = row.try_get("others")?;
+        if shared_agent_rename_blocked(&current, Some(requested), others) {
+            return Err(ApiError::bad(SHARED_AGENT_RENAME_MSG));
+        }
+    }
 
     let avail: Option<i32> = match ostr(b, "availability").as_deref() {
         None => None,
@@ -1989,12 +2276,12 @@ async fn agent_update(
         Some(_) => return Err(ApiError::bad("Invalid role")),
     };
 
-    let mut tx = st.db.begin().await?;
     let n = sqlx::query(
         "UPDATE account_users SET
             role = COALESCE($3::bigint, role),
             availability = COALESCE($4::int, availability),
             auto_offline = COALESCE($5, auto_offline),
+            custom_role_id = CASE WHEN $6 THEN $7 ELSE custom_role_id END,
             updated_at = now()
          WHERE account_id::bigint = $1 AND user_id::bigint = $2",
     )
@@ -2003,13 +2290,15 @@ async fn agent_update(
     .bind(role)
     .bind(avail)
     .bind(obool(b, "auto_offline"))
+    .bind(custom_role.is_some())
+    .bind(custom_role.flatten())
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if n == 0 {
         return Err(ApiError::not_found());
     }
-    if let Some(name) = ostr(b, "name").filter(|s| !s.trim().is_empty()) {
+    if let Some(name) = requested_name {
         sqlx::query("UPDATE users SET name = $2, updated_at = now() WHERE id::bigint = $1")
             .bind(id)
             .bind(name)
@@ -2075,6 +2364,7 @@ async fn agent_destroy(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    crate::settings::remove_personal_canned_responses(&mut tx, account_id, id).await?;
     sqlx::query(
         "UPDATE conversations SET assignee_id = NULL, updated_at = now()
          WHERE account_id::bigint = $1 AND assignee_id::bigint = $2",
@@ -2369,6 +2659,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_agent_rename_rules() {
+        // Renaming an agent who belongs to another account is rejected.
+        assert!(shared_agent_rename_blocked("Ana", Some("Bima"), 1));
+        // Keeping the current name is never blocked, even for shared agents.
+        assert!(!shared_agent_rename_blocked("Ana", Some("Ana"), 2));
+        // Single-account agents can be renamed, and a request without a name is not a rename.
+        assert!(!shared_agent_rename_blocked("Ana", Some("Bima"), 0));
+        assert!(!shared_agent_rename_blocked("Ana", None, 3));
+    }
+
+    #[test]
     fn csat_config_validation() {
         assert!(validate_and_normalize_csat_config(&json!({})).is_ok());
         assert!(validate_and_normalize_csat_config(&json!({"response_window_days": null})).is_ok());
@@ -2384,8 +2685,31 @@ mod tests {
     fn csat_expiry_boundary() {
         let created = 1_700_000_000;
         let window = 7;
-        assert!(!csat_survey_expired(9, created, created + window * 86_400 - 1, window));
-        assert!(csat_survey_expired(9, created, created + window * 86_400, window));
-        assert!(!csat_survey_expired(0, created, created + 30 * 86_400, window));
+        assert!(!csat_survey_expired(
+            9,
+            created,
+            created + window * 86_400 - 1,
+            window
+        ));
+        assert!(csat_survey_expired(
+            9,
+            created,
+            created + window * 86_400,
+            window
+        ));
+        assert!(!csat_survey_expired(
+            0,
+            created,
+            created + 30 * 86_400,
+            window
+        ));
+    }
+
+    #[test]
+    fn smtp_plain_mode_disables_starttls_when_both_flags_false() {
+        assert_eq!(smtp_tls_mode(true, false), SmtpTlsMode::Tls);
+        assert_eq!(smtp_tls_mode(true, true), SmtpTlsMode::Tls);
+        assert_eq!(smtp_tls_mode(false, true), SmtpTlsMode::StartTls);
+        assert_eq!(smtp_tls_mode(false, false), SmtpTlsMode::Plain);
     }
 }

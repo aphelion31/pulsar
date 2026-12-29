@@ -1,7 +1,7 @@
 //! OWNED BY A WORKER. See WORKERS.md for the contract.
 //! Public web widget. `routes()` is merged at the ROOT router: use full paths (/widget, /api/v1/widget/...). No CurrentUser.
 //! Visitor identity = HS256 token (X-Auth-Token header; cw_conversation query on /widget).
-//! HS256 is hand-rolled on sha2 because jsonwebtoken 11 has no crypto backend enabled in Cargo.toml (would panic).
+//! HS256 is hand-rolled on sha2 to avoid a JWT dependency for one algorithm.
 use crate::tenant::Db;
 use axum::{
     Json, Router,
@@ -101,7 +101,9 @@ const WIDGET_SQL: &str = "SELECT w.website_token, w.widget_color, w.welcome_titl
   w.pre_chat_form_enabled, w.pre_chat_form_options, w.hmac_mandatory, w.feature_flags,
   i.id::bigint AS inbox_id, i.name AS inbox_name, i.account_id::bigint AS account_id, i.working_hours_enabled,
   i.out_of_office_message, i.timezone, i.csat_survey_enabled, i.allow_messages_after_resolved,
-  COALESCE(a.locale, 0) AS locale, COALESCE(a.status, 0) AS account_status
+  COALESCE(a.locale, 0) AS locale, COALESCE(a.status, 0) AS account_status,
+  COALESCE(a.feature_flags, 0)::bigint AS account_flags,
+  COALESCE(a.feature_flags_ext_1, 0)::bigint AS account_flags_ext
   FROM channel_web_widgets w
   JOIN inboxes i ON i.channel_id = w.id AND i.channel_type = 'Channel::WebWidget'
   JOIN accounts a ON a.id = i.account_id
@@ -183,6 +185,9 @@ async fn label_remove_by_id(
 /// GET /api/v1/widget/campaigns: mirrors widget/campaigns_controller.rb + campaigns/index.json.jbuilder.
 async fn campaigns(State(st): State<AppState>, Query(q): Query<Q>) -> ApiResult {
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
+    if !w.account_feature("campaigns") {
+        return Ok(Json(json!([])));
+    }
     let rows: Vec<(i64, Value, Option<bool>, String, Option<i64>)> = sqlx::query_as(
         "SELECT display_id::bigint, COALESCE(trigger_rules,'{}'::jsonb), trigger_only_during_business_hours, message, sender_id::bigint
          FROM campaigns WHERE inbox_id = $1 AND account_id = $2 AND enabled ORDER BY id",
@@ -197,9 +202,27 @@ async fn campaigns(State(st): State<AppState>, Query(q): Query<Q>) -> ApiResult 
             Some(u) => crate::conversations::user_json(&st.db, w.account_id, u).await,
             None => Value::Null,
         };
+        let sender = campaign_sender(sender);
         out.push(json!({ "id": id, "trigger_rules": rules, "trigger_only_during_business_hours": bh.unwrap_or(false), "message": message, "sender": sender }));
     }
     Ok(Json(json!(out)))
+}
+
+fn campaign_sender(mut sender: Value) -> Value {
+    if let Some(sender) = sender.as_object_mut() {
+        sender.remove("email");
+    }
+    sender
+}
+
+#[cfg(test)]
+#[test]
+fn campaign_sender_omits_email() {
+    assert_eq!(
+        campaign_sender(json!({"id": 3, "name": "Agent", "email": "private@example.com"})),
+        json!({"id": 3, "name": "Agent"})
+    );
+    assert_eq!(campaign_sender(Value::Null), Value::Null);
 }
 
 /// POST /api/v1/widget/events: only `campaign.triggered` has an effect (campaign_listener.rb +
@@ -212,7 +235,7 @@ async fn events(
 ) -> ApiResult {
     let w = widget_of(&st.db, q.website_token.as_deref()).await?;
     let s = required(&st, &w, &headers).await?;
-    if b["name"] != "campaign.triggered" {
+    if b["name"] != "campaign.triggered" || !w.account_feature("campaigns") {
         return Ok(Json(json!({})));
     }
     let info = &b["event_info"];
@@ -324,6 +347,14 @@ struct Wd {
     allow_messages_after_resolved: Option<bool>,
     locale: i32,
     account_status: i32,
+    account_flags: i64,
+    account_flags_ext: i64,
+}
+
+impl Wd {
+    fn account_feature(&self, name: &str) -> bool {
+        crate::auth::enabled_features(self.account_flags, self.account_flags_ext).contains_key(name)
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -591,10 +622,22 @@ fn presence(c: &Cs) -> Value {
     })
 }
 
+// Keep legacy widget scope. JWT sharing requires both sessions to prove the same identity.
+const WIDGET_CONVERSATION_SCOPE: &str = "c.account_id = $1 AND c.inbox_id = $2 AND (
+    c.contact_inbox_id = $3 OR EXISTS (
+        SELECT 1 FROM contact_inboxes requester
+        JOIN contacts ct ON ct.id = requester.contact_id AND ct.account_id = c.account_id
+        JOIN contact_inboxes peer ON peer.contact_id = ct.id AND peer.inbox_id = requester.inbox_id
+        WHERE requester.id = $3 AND requester.inbox_id = c.inbox_id
+          AND peer.id = c.contact_inbox_id AND c.contact_id = ct.id
+          AND pulsar_session_verified(requester.verified_identifier, false, ct.identifier, ct.verified_attributes)
+          AND peer.verified_identifier = requester.verified_identifier
+    ))";
+
 async fn latest_conv(db: &Db, w: &Wd, ci_id: i64) -> ApiResult<Option<Conv>> {
     Ok(sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c
-         WHERE c.account_id = $1 AND c.inbox_id = $2 AND c.contact_inbox_id = $3
+         WHERE {WIDGET_CONVERSATION_SCOPE}
          ORDER BY c.id DESC LIMIT 1"
     ))
     .bind(w.account_id as i32)
@@ -756,8 +799,24 @@ fn strip_html(raw: &str) -> String {
 }
 
 /// Safe contact update: name/phone/custom_attributes merge; email only if not taken by another contact.
-/// ponytail: identifier is never set from the client (would allow binding to another visitor's contact).
+/// #16780: Visitor input cannot overwrite verified attributes.
 async fn apply_contact(db: &Db, w: &Wd, cid: i64, src: &Value) -> ApiResult<()> {
+    let existing: (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<Value>,
+    ) = sqlx::query_as(
+        "SELECT name, email, phone_number, verified_attributes
+           FROM contacts WHERE id = $1::bigint AND account_id = $2::bigint",
+    )
+    .bind(cid)
+    .bind(w.account_id)
+    .fetch_optional(db)
+    .await?
+    .unwrap_or((None, None, None, None));
+    let marks = existing.3.unwrap_or_else(|| json!({}));
+
     let clean = |k: &str| {
         src[k]
             .as_str()
@@ -765,9 +824,27 @@ async fn apply_contact(db: &Db, w: &Wd, cid: i64, src: &Value) -> ApiResult<()> 
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let name = clean("name");
-    let phone = clean("phone_number");
-    let mut email = clean("email").map(|e| e.to_lowercase());
+    let name = if crate::contact_identity::attribute_verified(&marks, "name", existing.0.as_deref())
+    {
+        None
+    } else {
+        clean("name")
+    };
+    let phone = if crate::contact_identity::attribute_verified(
+        &marks,
+        "phone_number",
+        existing.2.as_deref(),
+    ) {
+        None
+    } else {
+        clean("phone_number")
+    };
+    let mut email =
+        if crate::contact_identity::attribute_verified(&marks, "email", existing.1.as_deref()) {
+            None
+        } else {
+            clean("email").map(|e| e.to_lowercase())
+        };
     if let Some(e) = &email {
         let taken: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM contacts WHERE account_id = $1::bigint AND lower(email) = $2 AND id <> $3::bigint",
@@ -863,12 +940,6 @@ async fn channel_json(db: &Db, w: &Wd, token: &str) -> Value {
         .filter(|(_, b)| w.feature_flags as i64 & b != 0)
         .map(|(n, _)| *n)
         .collect();
-    let (acc_flags, acc_flags_ext): (i64, i64) = sqlx::query_as("SELECT COALESCE(feature_flags,0)::bigint, COALESCE(feature_flags_ext_1,0)::bigint FROM accounts WHERE id = $1")
-        .bind(w.account_id)
-        .fetch_one(db)
-        .await
-        .unwrap_or((0, 0));
-    let account_features = crate::auth::enabled_features(acc_flags, acc_flags_ext);
     let portal_row: Option<(String, Option<Value>)> = sqlx::query_as(
         "SELECT p.slug, p.config->'allowed_locales'
          FROM inboxes i
@@ -876,6 +947,7 @@ async fn channel_json(db: &Db, w: &Wd, token: &str) -> Value {
             OR (i.channel_type = 'Channel::WebWidget' AND p.channel_web_widget_id = i.channel_id))
             AND p.account_id = i.account_id
          WHERE i.id = $1::bigint AND NOT COALESCE(p.archived, false)
+           AND COALESCE(p.config->>'visibility', 'public') <> 'private_with_password'
          LIMIT 1",
     )
     .bind(w.inbox_id)
@@ -891,7 +963,7 @@ async fn channel_json(db: &Db, w: &Wd, token: &str) -> Value {
         "auth_token": token,
         "avatar_url": crate::storage::avatar_url(db, "Inbox", w.inbox_id).await,
         "csat_survey_enabled": w.csat_survey_enabled.unwrap_or(false),
-        "disable_branding": account_features.get("disable_branding").and_then(Value::as_bool).unwrap_or(false),
+        "disable_branding": w.account_feature("disable_branding"),
         "enabled_features": features,
         "enabled_languages": LANGUAGES.iter().map(|(name, code)| json!({ "name": name, "iso_639_1_code": code })).collect::<Vec<_>>(),
         "has_a_connected_agent_bot": "",
@@ -1128,7 +1200,7 @@ async fn msg_create(
         .await?;
     let existing: Option<Conv> = sqlx::query_as(&format!(
         "SELECT {CONV_COLS} FROM conversations c
-         WHERE c.account_id = $1 AND c.inbox_id = $2 AND c.contact_inbox_id = $3
+         WHERE {WIDGET_CONVERSATION_SCOPE}
          ORDER BY c.id DESC LIMIT 1"
     ))
     .bind(w.account_id as i32)
@@ -1215,13 +1287,14 @@ async fn msg_update(
     // scoped to ALL of this visitor's conversations in this inbox, never to ids from elsewhere
     let m: Msg = sqlx::query_as(&format!(
         "SELECT {MSG_COLS} FROM messages m
-         WHERE m.id::bigint = $1 AND m.conversation_id IN (
-           SELECT id FROM conversations WHERE contact_inbox_id = $2::bigint AND inbox_id = $3::bigint AND account_id = $4::bigint)"
+         WHERE m.id::bigint = $4 AND m.account_id = $1 AND m.conversation_id IN (
+           SELECT c.id FROM conversations c WHERE {WIDGET_CONVERSATION_SCOPE}) AND {}",
+        crate::conversations::AWAITING_CONTACT_INPUT_SQL
     ))
-    .bind(id)
+    .bind(w.account_id as i32)
+    .bind(w.inbox_id as i32)
     .bind(s.c.ci_id)
-    .bind(w.inbox_id)
-    .bind(w.account_id)
+    .bind(id)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(ApiError::not_found)?;
@@ -1247,7 +1320,9 @@ async fn msg_update(
         }
         sqlx::query(
             "UPDATE messages SET content_attributes = (COALESCE(content_attributes::jsonb, '{}'::jsonb) || $2::jsonb)::json,
-               updated_at = now() WHERE id = $1 AND account_id = $3",
+               updated_at = now() WHERE id = $1 AND account_id = $3
+               AND NOT (COALESCE(additional_attributes, '{}'::jsonb) ? 'captain_stripe_refund_prompt'
+                        AND COALESCE(content_attributes::jsonb, '{}'::jsonb) ? 'submitted_values')",
         )
         .bind(m.id as i32)
         .bind(json!({ "submitted_values": v }))
@@ -1256,9 +1331,10 @@ async fn msg_update(
         .await?;
         // message_updated drives the CSAT response builder (csat_survey_listener.rb) and webhooks
         let fresh: Msg = sqlx::query_as(&format!(
-            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1"
+            "SELECT {MSG_COLS} FROM messages m WHERE m.id = $1 AND m.account_id = $2"
         ))
         .bind(m.id as i32)
+        .bind(w.account_id)
         .fetch_one(&st.db)
         .await?;
         let c = reload(&st.db, fresh.conversation_id).await?;
@@ -1354,22 +1430,54 @@ async fn apply_contact_with_identity(
             "HMAC failed: Invalid Identifier Hash Provided".into(),
         ));
     }
-    if must_verify && identifier.is_some() {
-        sqlx::query("UPDATE contact_inboxes SET hmac_verified = true WHERE id = $1")
-            .bind(s.c.ci_id)
-            .execute(&st.db)
-            .await?;
-    }
     apply_contact(&st.db, w, s.c.contact_id, b).await?;
     if let Some(id) = identifier {
-        // Identifier is unique per account. Only set it when no other contact already owns it.
-        sqlx::query("UPDATE contacts SET identifier = $2 WHERE id = $1::bigint AND account_id = $3::bigint
-            AND NOT EXISTS (SELECT 1 FROM contacts o WHERE o.account_id = $3::bigint AND o.identifier = $2 AND o.id <> $1::bigint)")
-            .bind(s.c.contact_id)
-            .bind(id)
+        let cur: (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Value>,
+        ) = sqlx::query_as(
+            "SELECT identifier, name, email, phone_number, verified_attributes
+               FROM contacts WHERE id = $1::bigint AND account_id = $2::bigint",
+        )
+        .bind(s.c.contact_id)
+        .bind(w.account_id)
+        .fetch_optional(&st.db)
+        .await?
+        .unwrap_or((None, None, None, None, None));
+        let marks = cur.4.unwrap_or_else(|| json!({}));
+        let any_verified = crate::contact_identity::any_attribute_verified(
+            &marks,
+            cur.0.as_deref(),
+            cur.1.as_deref(),
+            cur.2.as_deref(),
+            cur.3.as_deref(),
+        );
+        if !any_verified {
+            // Identifier is unique per account. Only set it when no other contact already owns it.
+            sqlx::query("UPDATE contacts SET identifier = $2 WHERE id = $1::bigint AND account_id = $3::bigint
+                AND NOT EXISTS (SELECT 1 FROM contacts o WHERE o.account_id = $3::bigint AND o.identifier = $2 AND o.id <> $1::bigint)")
+                .bind(s.c.contact_id)
+                .bind(id)
+                .bind(w.account_id)
+                .execute(&st.db)
+                .await?;
+        }
+        if must_verify {
+            sqlx::query(
+                "UPDATE contact_inboxes ci SET hmac_verified = true FROM contacts c
+                WHERE ci.id = $1 AND ci.inbox_id = $2 AND c.id = ci.contact_id
+                  AND c.account_id = $3 AND c.identifier = $4",
+            )
+            .bind(s.c.ci_id)
+            .bind(w.inbox_id)
             .bind(w.account_id)
+            .bind(id)
             .execute(&st.db)
             .await?;
+        }
     }
     contact_response(st, w, &s.c.source_id, s.c.ci_id, s.iat, s.c.contact_id).await
 }
@@ -1531,7 +1639,8 @@ async fn conv_transcript(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(10);
-    if crate::auth::check_rate_limit(&st.db, &format!("widget_transcript:{}", c.account_id), true).await
+    if crate::auth::check_rate_limit(&st.db, &format!("widget_transcript:{}", c.account_id), true)
+        .await
         > limit
     {
         return Err(ApiError(

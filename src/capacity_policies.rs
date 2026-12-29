@@ -561,12 +561,13 @@ async fn inbox_limits_update(
     .await?
     .ok_or_else(ApiError::not_found)?;
 
-    let inbox_name: Option<String> =
-        sqlx::query_scalar("SELECT name FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2")
-            .bind(row.1)
-            .bind(account_id)
-            .fetch_optional(&st.db)
-            .await?;
+    let inbox_name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM inboxes WHERE id::bigint = $1 AND account_id::bigint = $2",
+    )
+    .bind(row.1)
+    .bind(account_id)
+    .fetch_optional(&st.db)
+    .await?;
 
     Ok(Json(json!({
         "id": row.0,

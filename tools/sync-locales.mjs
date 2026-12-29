@@ -86,6 +86,14 @@ function labelFor(code) {
   }
 }
 
+// Overlays add keys inside Chatwoot namespaces, so merge objects instead of replacing them.
+function deepMerge(target, extra) {
+  for (const [key, value] of Object.entries(extra)) {
+    if (value && typeof value === "object" && target[key] && typeof target[key] === "object") deepMerge(target[key], value);
+    else target[key] = value;
+  }
+}
+
 mkdirSync(outDir, { recursive: true });
 
 const allCodes = readdirSync(chatwootLocaleRoot)
@@ -108,6 +116,11 @@ for (const loc of allCodes) {
     const parsed = JSON.parse(raw);
     Object.assign(merged, parsed);
   }
+  // Pulsar-only strings (not in Chatwoot) live in web/app/i18n/pulsar/<loc>.json.
+  const overlay = join(pulsarRoot, "web/app/i18n/pulsar", `${loc}.json`);
+  try {
+    deepMerge(merged, JSON.parse(readFileSync(overlay, "utf8")));
+  } catch {}
   const dest = join(outDir, `${loc}.json`);
   writeFileSync(dest, JSON.stringify(merged));
 }

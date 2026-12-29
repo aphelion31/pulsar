@@ -1,158 +1,102 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router";
+import { Dialog } from "~/components/next/Dialog";
+import { fieldClass, TemplateFields, type TemplateMessage } from "~/components/next/conversation/TemplateFields";
 import Button from "~/components/next/Button";
-import Spinner from "~/components/next/Spinner";
-import TextArea from "~/components/next/TextArea";
-import { acct, api } from "~/lib/api";
+import { acct, api, type Contact, type Inbox } from "~/lib/api";
 import { t } from "~/lib/i18n";
-import type { ContactItem } from "./types";
 
-type ContactableInbox = {
-  source_id: string;
-  inbox: { id: number; name: string; channel_type: string };
-};
+type Reachable = { source_id: string; inbox: Inbox };
 
-type Props = {
-  accountId: number;
-  contact: ContactItem;
-  open: boolean;
-  onClose: () => void;
-  onCreated: (conversationId: number) => void;
-};
-
-/** Starts an outgoing conversation with a contact (POST /conversations with an initial message). */
-export default function NewConversationDialog({ accountId, contact, open, onClose, onCreated }: Props) {
-  const [inboxes, setInboxes] = useState<ContactableInbox[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [inboxId, setInboxId] = useState<number | null>(null);
-  const [message, setMessage] = useState("");
+/** Starts a conversation with a contact. WhatsApp only accepts an approved template as the first message. */
+export default function NewConversationDialog({ accountId, contact, onClose }: { accountId: number; contact: Contact; onClose: () => void }) {
+  const navigate = useNavigate();
+  const [options, setOptions] = useState<Reachable[] | null>(null);
+  const [inboxId, setInboxId] = useState(0);
+  const [text, setText] = useState("");
+  const [template, setTemplate] = useState<TemplateMessage | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (!open) return;
-    let active = true;
-    setLoading(true);
-    setError("");
-    setMessage("");
-    api<{ payload: ContactableInbox[] }>(`${acct(accountId)}/contacts/${contact.id}/contactable_inboxes`)
-      .then((r) => {
-        if (!active) return;
-        const list = r.payload ?? [];
-        setInboxes(list);
-        setInboxId(list[0]?.inbox.id ?? null);
+    let live = true;
+    Promise.all([
+      api<{ payload: Reachable[] }>(`${acct(accountId)}/contacts/${contact.id}/contactable_inboxes`),
+      // Agents only get the inboxes they belong to here, and the others reject the conversation.
+      api<{ payload: Inbox[] }>(`${acct(accountId)}/inboxes`),
+    ])
+      .then(([reachable, mine]) => {
+        if (!live) return;
+        const list = reachable.payload.filter((r) => mine.payload.some((i) => i.id === r.inbox.id));
+        setOptions(list);
+        if (list.length === 1) setInboxId(list[0].inbox.id);
       })
-      .catch((e: unknown) => {
-        if (active) setError(e instanceof Error ? e.message : t("NEW_CONVERSATION.FORM.ERROR_MESSAGE"));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+      .catch((e) => live && (setOptions([]), setError(e instanceof Error ? e.message : String(e))));
     return () => {
-      active = false;
+      live = false;
     };
-  }, [open, accountId, contact.id]);
+  }, [accountId, contact.id]);
 
-  if (!open) return null;
-
-  const selected = inboxes.find((i) => i.inbox.id === inboxId);
-  const canSend = !!selected && message.trim().length > 0 && !busy;
+  const chosen = options?.find((o) => o.inbox.id === inboxId);
+  const whatsapp = chosen?.inbox.channel_type === "Channel::Whatsapp";
+  const message = whatsapp ? template : text.trim() ? { content: text.trim() } : null;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!selected || !message.trim()) return;
+    if (!chosen || !message || busy) return;
     setBusy(true);
     setError("");
     try {
-      const conv = await api<{ id: number }>(`${acct(accountId)}/conversations`, {
+      const created = await api<{ id: number }>(`${acct(accountId)}/conversations`, {
         method: "POST",
-        json: {
-          inbox_id: selected.inbox.id,
-          contact_id: contact.id,
-          source_id: selected.source_id,
-          message: { content: message.trim() },
-        },
+        json: { inbox_id: inboxId, contact_id: contact.id, source_id: chosen.source_id, message },
       });
-      onCreated(conv.id);
+      navigate(`/accounts/${accountId}/conversations/${created.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("NEW_CONVERSATION.FORM.ERROR_MESSAGE"));
-    } finally {
+      setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
     }
   }
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="new-conversation-title"
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-200"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
-      }}
-    >
-      <form
-        onSubmit={submit}
-        className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-n-weak bg-n-surface-1 p-6 shadow-2xl flex flex-col gap-5"
-      >
-        <div className="flex flex-col gap-1 border-b border-n-weak pb-3">
-          <h3 id="new-conversation-title" className="text-base font-medium text-n-slate-12">
-            {t("NEW_CONVERSATION.TITLE")}
-          </h3>
-          <p className="text-xs text-n-slate-11">{t("NEW_CONVERSATION.DESC")}</p>
-        </div>
-
-        {error && (
-          <div role="alert" className="rounded-lg bg-n-ruby-9/10 border border-n-ruby-8/30 p-3 text-xs text-n-ruby-11">
-            {error}
-          </div>
+    <Dialog title={t("PULSAR_WHATSAPP.NEW_TITLE", { name: contact.name || contact.phone_number || contact.email || "" })} onClose={onClose}>
+      <form onSubmit={submit} className="space-y-3">
+        {options?.length === 0 && !error && <p className="text-xs text-n-slate-11">{t("PULSAR_WHATSAPP.NEW_NO_INBOX")}</p>}
+        {!!options?.length && (
+          <label className="block text-xs text-n-slate-11">
+            {t("PULSAR_WHATSAPP.NEW_INBOX")}
+            <select
+              value={inboxId || ""}
+              onChange={(e) => {
+                setInboxId(Number(e.target.value));
+                setTemplate(null);
+              }}
+              className={fieldClass}
+            >
+              <option value=""></option>
+              {options.map((o) => (
+                <option key={o.inbox.id} value={o.inbox.id}>
+                  {o.inbox.name}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
-
-        <div className="text-sm text-n-slate-11">
-          {t("NEW_CONVERSATION.FORM.TO.LABEL")}:{" "}
-          <span className="font-medium text-n-slate-12">{contact.name || contact.email || contact.phone_number}</span>
-        </div>
-
-        {loading ? (
-          <div className="flex justify-center py-4">
-            <Spinner />
-          </div>
-        ) : inboxes.length === 0 ? (
-          <p className="text-sm text-n-slate-11">{t("NEW_CONVERSATION.NO_INBOX")}</p>
-        ) : (
-          <>
-            <label className="grid gap-1 text-sm text-n-slate-12">
-              {t("NEW_CONVERSATION.FORM.INBOX.LABEL")}
-              <select
-                value={inboxId ?? ""}
-                onChange={(e) => setInboxId(Number(e.target.value))}
-                className="rounded-lg border border-n-weak bg-n-background px-3 py-2 text-sm"
-              >
-                {inboxes.map((i) => (
-                  <option key={i.inbox.id} value={i.inbox.id}>
-                    {i.inbox.name}
-                  </option>
-                ))}
-              </select>
+        {chosen &&
+          (whatsapp ? (
+            <TemplateFields key={inboxId} accountId={accountId} inboxId={inboxId} onChange={setTemplate} />
+          ) : (
+            <label className="block text-xs text-n-slate-11">
+              {t("PULSAR_WHATSAPP.NEW_MESSAGE")}
+              <textarea rows={4} required value={text} onChange={(e) => setText(e.target.value)} className={fieldClass} />
             </label>
-            <div className="grid gap-1 text-sm text-n-slate-12">
-              <span>{t("NEW_CONVERSATION.FORM.MESSAGE.LABEL")}</span>
-              <TextArea
-                modelValue={message}
-                onModelValueChange={setMessage}
-                placeholder={t("NEW_CONVERSATION.FORM.MESSAGE.PLACEHOLDER")}
-                autofocus
-                autoHeight
-                minHeight="6rem"
-              />
-            </div>
-          </>
-        )}
-
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="faded" color="slate" label={t("NEW_CONVERSATION.FORM.CANCEL")} onClick={onClose} disabled={busy} />
-          <Button type="submit" label={t("NEW_CONVERSATION.FORM.SUBMIT")} disabled={!canSend} isLoading={busy} />
+          ))}
+        {error && <p role="alert" className="text-xs text-n-ruby-11">{error}</p>}
+        <div className="flex justify-end gap-2 pt-1">
+          <Button type="button" sm slate faded label={t("PULSAR_WHATSAPP.CANCEL")} onClick={onClose} />
+          <Button type="submit" sm disabled={busy || !message} label={t("PULSAR_WHATSAPP.SEND")} />
         </div>
       </form>
-    </div>
+    </Dialog>
   );
 }

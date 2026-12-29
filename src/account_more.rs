@@ -105,7 +105,9 @@ pub fn validate_google_service_account(
         }
     }
     if obj.get("type").and_then(Value::as_str) != Some("service_account") {
-        return Err(ApiError::bad("Google credentials type must be service_account"));
+        return Err(ApiError::bad(
+            "Google credentials type must be service_account",
+        ));
     }
     let email = obj
         .get("client_email")
@@ -521,7 +523,7 @@ async fn csat_metrics(
 
 /// CSVSafe: quote every cell, double embedded quotes, and prefix formula-leading cells with `'`.
 fn csv_cell(s: &str) -> String {
-    let s = if s.starts_with(['=', '+', '-', '@']) {
+    let s = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
         format!("'{s}")
     } else {
         s.to_string()
@@ -658,8 +660,14 @@ mod tests {
 
     #[test]
     fn dialogflow_region_validation() {
-        assert_eq!(dialogflow_endpoint("").unwrap(), "https://dialogflow.googleapis.com");
-        assert_eq!(dialogflow_endpoint("global").unwrap(), "https://dialogflow.googleapis.com");
+        assert_eq!(
+            dialogflow_endpoint("").unwrap(),
+            "https://dialogflow.googleapis.com"
+        );
+        assert_eq!(
+            dialogflow_endpoint("global").unwrap(),
+            "https://dialogflow.googleapis.com"
+        );
         assert_eq!(
             dialogflow_endpoint("europe-west1").unwrap(),
             "https://europe-west1-dialogflow.googleapis.com"
@@ -669,11 +677,15 @@ mod tests {
 
     #[test]
     fn leadsquared_endpoint_validation() {
-        assert!(valid_leadsquared_endpoint_url("https://api.leadsquared.com"));
+        assert!(valid_leadsquared_endpoint_url(
+            "https://api.leadsquared.com"
+        ));
         assert!(valid_leadsquared_endpoint_url(
             "https://api-in21.leadsquared.com/v2"
         ));
-        assert!(!valid_leadsquared_endpoint_url("http://api.leadsquared.com"));
+        assert!(!valid_leadsquared_endpoint_url(
+            "http://api.leadsquared.com"
+        ));
         assert!(!valid_leadsquared_endpoint_url(
             "https://api.leadsquared.com:8443"
         ));

@@ -69,6 +69,11 @@ async fn issue_token(
         .and_then(|t| t.as_object().cloned())
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
+    let mut dropped: Vec<String> = tokens
+        .iter()
+        .filter(|(_, v)| v["expiry"].as_i64().unwrap_or(0) <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
     tokens.retain(|_, v| v["expiry"].as_i64().unwrap_or(0) > now);
     while tokens.len() >= MAX_DEVICES {
         let oldest = tokens
@@ -76,16 +81,17 @@ async fn issue_token(
             .min_by_key(|(_, v)| v["expiry"].as_i64().unwrap_or(0))
             .map(|(k, _)| k.clone());
         match oldest {
-            Some(k) => tokens.remove(&k),
+            Some(k) => {
+                tokens.remove(&k);
+                dropped.push(k);
+            }
             None => break,
         };
     }
-    tokens.insert(
-        client.clone(),
-        json!({ "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() }),
-    );
-    sqlx::query("UPDATE users SET tokens = $1::json, updated_at = now() WHERE id = $2")
-        .bind(Value::Object(tokens))
+    let new_token = json!({ (client.clone()): { "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() } });
+    sqlx::query("UPDATE users SET tokens = ((CASE WHEN jsonb_typeof(tokens::jsonb) = 'object' THEN tokens::jsonb ELSE '{}'::jsonb END - $1::text[]) || $2::jsonb)::json, updated_at = now() WHERE id = $3")
+        .bind(dropped)
+        .bind(new_token)
         .bind(user_id)
         .execute(db)
         .await?;
@@ -440,13 +446,13 @@ pub async fn confirm(State(db): State<Db>, Json(body): Json<Value>) -> ApiResult
     if token.is_empty() {
         return Ok(msg_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token"));
     }
-    let row: Option<(i64, String, Option<Value>, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
-        "SELECT id::bigint, uid, tokens::jsonb, confirmed_at FROM users WHERE confirmation_token = $1",
+    let row: Option<(i64, String, Option<chrono::NaiveDateTime>)> = sqlx::query_as(
+        "SELECT id::bigint, uid, confirmed_at FROM users WHERE confirmation_token = $1",
     )
     .bind(token)
     .fetch_optional(&db)
     .await?;
-    let Some((id, uid, tokens, confirmed_at)) = row else {
+    let Some((id, uid, confirmed_at)) = row else {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(json!({ "message": "Invalid token", "redirect_url": "/" })),
@@ -460,11 +466,21 @@ pub async fn confirm(State(db): State<Db>, Json(body): Json<Value>) -> ApiResult
         )
             .into_response());
     }
-    sqlx::query("UPDATE users SET confirmed_at = now(), updated_at = now() WHERE id = $1")
+    let mut tx = db.begin().await?;
+    let updated = sqlx::query("UPDATE users SET confirmed_at = now(), confirmation_token = NULL, tokens = '{}'::json, updated_at = now() WHERE id = $1 AND confirmed_at IS NULL AND confirmation_token = $2")
         .bind(id)
-        .execute(&db)
+        .bind(token)
+        .execute(&mut *tx)
         .await?;
-    let (client, auth_tok, expiry) = issue_token(&db, id, tokens).await?;
+    if updated.rows_affected() == 0 {
+        return Ok(msg_err(StatusCode::UNPROCESSABLE_ENTITY, "Invalid token"));
+    }
+    sqlx::query("DELETE FROM user_sessions WHERE user_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let (client, auth_tok, expiry) = issue_token(&db, id, None).await?;
     let data = crate::auth::user_json(&db, id).await?;
     Ok((
         auth_headers(&uid, &client, &auth_tok, expiry),
@@ -483,9 +499,14 @@ pub async fn resend_confirmation(
 ) -> Result<StatusCode, ApiError> {
     let body = body.map(|b| b.0).unwrap_or_default();
     let remote_ip = crate::auth::extract_remote_ip(&headers, peer);
-    if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:ip:{remote_ip}"), 1800, 5)
-        .await
-        .is_some()
+    if crate::auth::check_window_rate_limit(
+        &db,
+        &format!("resend_confirmation:ip:{remote_ip}"),
+        1800,
+        5,
+    )
+    .await
+    .is_some()
     {
         return Err(ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -493,10 +514,17 @@ pub async fn resend_confirmation(
         ));
     }
     let query_email = q.get("email").map(String::as_str);
-    if let Some(tkey) = crate::auth::normalized_auth_email(query_email, body.get("email"), None, false) {
-        if crate::auth::check_window_rate_limit(&db, &format!("resend_confirmation:{tkey}"), 3600, 5)
-            .await
-            .is_some()
+    if let Some(tkey) =
+        crate::auth::normalized_auth_email(query_email, body.get("email"), None, false)
+    {
+        if crate::auth::check_window_rate_limit(
+            &db,
+            &format!("resend_confirmation:{tkey}"),
+            3600,
+            5,
+        )
+        .await
+        .is_some()
         {
             return Err(ApiError(
                 StatusCode::TOO_MANY_REQUESTS,

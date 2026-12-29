@@ -248,8 +248,12 @@ pub async fn require_account(
     user: &CurrentUser,
     account_id: i64,
 ) -> Result<AccountUser, ApiError> {
-    let role: Option<(i32, Option<Vec<String>>)> = sqlx::query_as(
-        "SELECT COALESCE(au.role,0), cr.permissions FROM account_users au
+    let role: Option<(i32, Option<Vec<String>>, bool)> = sqlx::query_as(
+        "SELECT COALESCE(au.role,0), CASE WHEN au.custom_role_id IS NULL THEN NULL ELSE COALESCE(cr.permissions, ARRAY[]::text[]) END,
+                COALESCE(a.settings->>'enforce_mfa', 'false') = 'true' AND u.otp_required_for_login IS NOT TRUE
+         FROM account_users au
+         JOIN accounts a ON a.id = au.account_id
+         JOIN users u ON u.id = au.user_id
          LEFT JOIN custom_roles cr ON cr.id = au.custom_role_id AND cr.account_id = au.account_id
          WHERE au.account_id = $1 AND au.user_id = $2",
     )
@@ -257,7 +261,13 @@ pub async fn require_account(
     .bind(user.id)
     .fetch_optional(db)
     .await?;
-    let (role, custom_perms) = role.ok_or_else(ApiError::unauthorized)?;
+    let (role, custom_perms, needs_mfa) = role.ok_or_else(ApiError::unauthorized)?;
+    if needs_mfa {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "Enable MFA in your profile to access this account".into(),
+        ));
+    }
     Ok(AccountUser {
         account_id,
         user_id: user.id,
@@ -281,6 +291,24 @@ pub async fn account_feature_enabled(
     Ok(flags.is_some_and(|(ff, ext)| crate::auth::enabled_features(ff, ext).contains_key(feature)))
 }
 
+/// Chatwoot filter and automation conditions share the same key types.
+pub fn validate_condition_keys(c: &Value) -> Result<(), ApiError> {
+    if !c["attribute_key"].is_string()
+        || !c["filter_operator"].is_string()
+        || !(c["custom_attribute_type"].is_null() || c["custom_attribute_type"].is_string())
+    {
+        return Err(ApiError::bad("Invalid value"));
+    }
+    if !c["query_operator"].is_null()
+        && !c["query_operator"].as_str().is_some_and(|op| {
+            op.is_empty() || op.eq_ignore_ascii_case("and") || op.eq_ignore_ascii_case("or")
+        })
+    {
+        return Err(ApiError::bad("Invalid query operator"));
+    }
+    Ok(())
+}
+
 /// Rails-style `to_i` for optional timestamps (nil -> 0).
 pub fn ts(t: Option<chrono::NaiveDateTime>) -> i64 {
     t.map(|t| t.and_utc().timestamp()).unwrap_or(0)
@@ -290,8 +318,8 @@ pub fn now() -> chrono::NaiveDateTime {
     chrono::Utc::now().naive_utc()
 }
 
-/// Sign arbitrary JSON claims for OAuth state without touching jsonwebtoken's CryptoProvider.
-pub(crate) fn sign_oauth_claims(claims: &Value) -> String {
+/// Sign JSON claims for one purpose. A token is only valid for the purpose it was signed for.
+pub(crate) fn sign_oauth_claims(purpose: &str, claims: &Value) -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     use sha2_compat::Sha256;
@@ -301,13 +329,15 @@ pub(crate) fn sign_oauth_claims(claims: &Value) -> String {
     let body = serde_json::to_vec(claims).unwrap_or_default();
     let payload_b64 = URL_SAFE_NO_PAD.encode(&body);
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(purpose.as_bytes());
+    mac.update(b"\0");
     mac.update(payload_b64.as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
     format!("{payload_b64}.{sig_b64}")
 }
 
 /// Verify HMAC signature and `exp` on an OAuth state token signed by `sign_oauth_claims`.
-pub(crate) fn verify_oauth_claims(token: &str) -> Option<Value> {
+pub(crate) fn verify_oauth_claims(purpose: &str, token: &str) -> Option<Value> {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     use sha2_compat::Sha256;
@@ -317,15 +347,190 @@ pub(crate) fn verify_oauth_claims(token: &str) -> Option<Value> {
     let secret =
         std::env::var("SECRET_KEY_BASE").unwrap_or_else(|_| "pulsar-dev-secret-change-me".into());
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(purpose.as_bytes());
+    mac.update(b"\0");
     mac.update(payload_b64.as_bytes());
     mac.verify_slice(&sig).ok()?;
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
     let claims: Value = serde_json::from_slice(&bytes).ok()?;
-    if claims["exp"]
-        .as_i64()
-        .is_some_and(|exp| exp < chrono::Utc::now().timestamp())
+    if claims["exp"].as_i64()? <= chrono::Utc::now().timestamp() {
+        return None;
+    }
+    Some(claims)
+}
+
+const CONNECTION_OAUTH_TTL: i64 = 15 * 60;
+
+pub(crate) fn secret_key_base_is_placeholder(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .unwrap_or_default()
+            .trim()
+            .replace(['\'', '"'], "")
+            .as_str(),
+        "" | "pulsar-dev-secret-change-me"
+            | "replace_with_lengthy_secure_hex"
+            | "replace_with_your_own_secret_string"
+            | "replace_with_your_super_duper_secret_key_base"
+            | "wsedrfghjhygtfrdecfvbhnygtfvbtyftctdrxresxcygvujhb"
+            | "precompile_placeholder"
+            | "<long-secret-key>"
+    )
+}
+
+pub(crate) fn secret_key_base_status() -> &'static str {
+    if secret_key_base_is_placeholder(std::env::var("SECRET_KEY_BASE").ok().as_deref()) {
+        "placeholder"
+    } else {
+        "configured"
+    }
+}
+
+fn oauth_browser_cookie(
+    provider: &str,
+    value: &str,
+    ttl: i64,
+    frontend: &str,
+) -> axum::http::HeaderValue {
+    let secure = if frontend.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    axum::http::HeaderValue::from_str(&format!(
+        "pulsar_{provider}_connection_state={value}; Path=/{provider}/callback; HttpOnly; SameSite=Lax; Max-Age={ttl}{secure}"
+    )).expect("static provider and URL-safe cookie value")
+}
+
+fn oauth_browser_digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+pub(crate) fn start_connection_oauth(
+    provider: &str,
+    frontend: &str,
+    mut claims: Value,
+) -> (String, axum::http::HeaderValue) {
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
+    claims["browser"] = json!(oauth_browser_digest(&nonce));
+    claims["provider"] = json!(provider);
+    claims["exp"] = json!(chrono::Utc::now().timestamp() + CONNECTION_OAUTH_TTL);
+    (
+        sign_oauth_claims(&format!("connection_oauth:{provider}"), &claims),
+        oauth_browser_cookie(provider, &nonce, CONNECTION_OAUTH_TTL, frontend),
+    )
+}
+
+pub(crate) fn connection_oauth_claims(
+    provider: &str,
+    headers: &axum::http::HeaderMap,
+    state: Option<&String>,
+) -> Option<Value> {
+    let cookie =
+        crate::super_admin::cookie_value(headers, &format!("pulsar_{provider}_connection_state"))?;
+    let claims = verify_oauth_claims(&format!("connection_oauth:{provider}"), state?)?;
+    let digest = claims["browser"].as_str()?;
+    let expiration = claims["exp"].as_i64()?;
+    if claims["provider"].as_str()? != provider
+        || expiration <= chrono::Utc::now().timestamp()
+        || !crate::mfa::ct_eq(digest.as_bytes(), oauth_browser_digest(&cookie).as_bytes())
     {
         return None;
     }
     Some(claims)
+}
+
+pub(crate) fn consume_connection_oauth(
+    provider: &str,
+    frontend: &str,
+    mut response: Response,
+) -> Response {
+    response.headers_mut().append(
+        axum::http::header::SET_COOKIE,
+        oauth_browser_cookie(provider, "", 0, frontend),
+    );
+    response
+}
+
+#[cfg(test)]
+mod upstream_guard_tests {
+    use super::*;
+    use axum::http::{HeaderMap, header};
+
+    #[test]
+    fn connection_oauth_requires_the_starting_browser_and_provider() {
+        for provider in ["google", "microsoft", "instagram", "tiktok", "notion"] {
+            let base = "https://example.test";
+            let (state, cookie) = start_connection_oauth(provider, base, json!({"account_id": 42}));
+            let (other_state, _) =
+                start_connection_oauth(provider, base, json!({"account_id": 42}));
+            assert_ne!(state, other_state);
+            let mut headers = HeaderMap::new();
+            assert!(connection_oauth_claims(provider, &headers, Some(&state)).is_none());
+            let cookie = cookie.to_str().unwrap();
+            assert!(cookie.contains(&format!("Path=/{provider}/callback")));
+            assert!(cookie.contains("HttpOnly; SameSite=Lax; Max-Age=900; Secure"));
+            headers.insert(
+                header::COOKIE,
+                cookie.split(';').next().unwrap().parse().unwrap(),
+            );
+            assert!(connection_oauth_claims(provider, &headers, Some(&other_state)).is_none());
+            assert!(connection_oauth_claims(provider, &headers, None).is_none());
+            assert_eq!(
+                connection_oauth_claims(provider, &headers, Some(&state)).unwrap()["account_id"],
+                42
+            );
+            let response = consume_connection_oauth(provider, base, StatusCode::OK.into_response());
+            assert!(
+                response.headers()[header::SET_COOKIE]
+                    .to_str()
+                    .unwrap()
+                    .contains("Max-Age=0")
+            );
+        }
+    }
+
+    #[test]
+    fn signed_claims_are_separated_by_purpose() {
+        let claims = json!({"exp": chrono::Utc::now().timestamp() + 60});
+        let token = sign_oauth_claims("one", &claims);
+        assert_eq!(verify_oauth_claims("one", &token), Some(claims));
+        assert!(verify_oauth_claims("two", &token).is_none());
+    }
+
+    #[test]
+    fn signed_claims_require_an_expiry() {
+        for claims in [json!({}), json!({"exp": "invalid"}), json!({"exp": 0})] {
+            assert!(verify_oauth_claims("test", &sign_oauth_claims("test", &claims)).is_none());
+        }
+        let claims = json!({"exp": chrono::Utc::now().timestamp() + 60});
+        assert_eq!(
+            verify_oauth_claims("test", &sign_oauth_claims("test", &claims)),
+            Some(claims)
+        );
+    }
+
+    #[test]
+    fn detects_known_secret_placeholders_not_configured_values() {
+        for key in [
+            None,
+            Some(""),
+            Some(" \"replace_with_lengthy_secure_hex\"\n"),
+            Some("replace_with_your_own_secret_string"),
+            Some("replace_with_your_super_duper_secret_key_base"),
+            Some("wsedrfghjhygtfrdecfvbhnygtfvbtyftctdrxresxcygvujhb"),
+            Some("precompile_placeholder"),
+            Some("<long-secret-key>"),
+            Some("pulsar-dev-secret-change-me"),
+        ] {
+            assert!(secret_key_base_is_placeholder(key));
+        }
+        for key in [
+            uuid::Uuid::new_v4().simple().to_string(),
+            format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4()),
+        ] {
+            assert!(!secret_key_base_is_placeholder(Some(&key)));
+        }
+    }
 }

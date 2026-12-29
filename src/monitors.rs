@@ -28,6 +28,15 @@ fn preview_cache() -> &'static Mutex<HashMap<String, Value>> {
     PREVIEW_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn cache_preview(map: &mut HashMap<String, Value>, key: String, result: Value) {
+    if map.len() >= 1000 {
+        if let Some(key) = map.keys().next().cloned() {
+            map.remove(&key);
+        }
+    }
+    map.insert(key, result);
+}
+
 pub fn account_routes() -> Router<AppState> {
     Router::new()
         .route("/monitors", get(index).post(create))
@@ -414,10 +423,25 @@ async fn preview(
         "payload": matched_payload,
     });
     if let Ok(mut map) = preview_cache().lock() {
-        map.insert(format!("{account_id}:{token}"), result.clone());
+        cache_preview(&mut map, format!("{account_id}:{token}"), result.clone());
     }
 
     Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+#[cfg(test)]
+mod preview_cache_tests {
+    use super::*;
+
+    #[test]
+    fn preview_cache_has_a_hard_limit() {
+        let mut map = HashMap::new();
+        for i in 0..1001 {
+            cache_preview(&mut map, i.to_string(), json!(i));
+        }
+        assert_eq!(map.len(), 1000);
+        assert_eq!(map.get("1000"), Some(&json!(1000)));
+    }
 }
 
 async fn preview_status(
