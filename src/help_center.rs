@@ -1341,12 +1341,15 @@ async fn article_preview_token(
     require_account(&st.db, &u, account).await?;
     let p = portal(&st.db, account, &slug).await?;
     let _ = article_row(&st.db, id(&p), aid).await?;
-    let preview_token = crate::common::sign_oauth_claims(&json!({
-        "purpose": "article_preview",
-        "article_id": aid,
-        "portal_id": id(&p),
-        "exp": chrono::Utc::now().timestamp() + 3600,
-    }));
+    let preview_token = crate::common::sign_oauth_claims(
+        "article_preview",
+        &json!({
+            "purpose": "article_preview",
+            "article_id": aid,
+            "portal_id": id(&p),
+            "exp": chrono::Utc::now().timestamp() + 3600,
+        }),
+    );
     Ok(Json(json!({ "preview_token": preview_token })))
 }
 async fn article_update(
@@ -2075,19 +2078,22 @@ fn portal_cookie_name(pid: i64) -> String {
 }
 
 fn sign_portal_access_token(pid: i64, salt: &str, now_ts: i64) -> String {
-    crate::common::sign_oauth_claims(&json!({
-        "purpose": "portal_access",
-        "portal_id": pid,
-        "pw": salt,
-        "exp": now_ts + PORTAL_ACCESS_TTL_SECS,
-    }))
+    crate::common::sign_oauth_claims(
+        "portal_access",
+        &json!({
+            "purpose": "portal_access",
+            "portal_id": pid,
+            "pw": salt,
+            "exp": now_ts + PORTAL_ACCESS_TTL_SECS,
+        }),
+    )
 }
 
 fn verify_portal_access_token(p: &Value, token: &str, now_ts: i64) -> bool {
     let Some(expected_salt) = portal_password_salt(p) else {
         return false;
     };
-    let Some(claims) = crate::common::verify_oauth_claims(token) else {
+    let Some(claims) = crate::common::verify_oauth_claims("portal_access", token) else {
         return false;
     };
     claims["purpose"].as_str() == Some("portal_access")
@@ -2569,7 +2575,7 @@ async fn public_article(
         return Ok(*resp);
     }
     let preview_aid = q.get("preview_token").and_then(|tok| {
-        let claims = crate::common::verify_oauth_claims(tok)?;
+        let claims = crate::common::verify_oauth_claims("article_preview", tok)?;
         if claims["purpose"].as_str() == Some("article_preview")
             && claims["portal_id"].as_i64() == Some(id(&p))
         {

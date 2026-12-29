@@ -198,7 +198,7 @@ where
 
         // 2. SuperAdmin session cookie
         if let Some(tok) = cookie_value(&parts.headers, SA_COOKIE)
-            && let Some(claims) = verify_oauth_claims(&tok)
+            && let Some(claims) = verify_oauth_claims("super_admin", &tok)
             && let Some(uid) = claims["super_admin_id"].as_i64()
         {
             let user_type: Option<Option<String>> =
@@ -219,13 +219,21 @@ where
     }
 }
 
-fn sa_cookie_header(user_id: i64) -> HeaderValue {
-    let tok = sign_oauth_claims(&json!({
-        "super_admin_id": user_id,
-        "exp": chrono::Utc::now().timestamp() + 7 * 86400,
-    }));
+fn sa_cookie_header(user_id: i64, frontend_url: &str) -> HeaderValue {
+    let tok = sign_oauth_claims(
+        "super_admin",
+        &json!({
+            "super_admin_id": user_id,
+            "exp": chrono::Utc::now().timestamp() + 7 * 86400,
+        }),
+    );
+    let secure = if frontend_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
     HeaderValue::from_str(&format!(
-        "{SA_COOKIE}={tok}; HttpOnly; SameSite=Lax; Path=/"
+        "{SA_COOKIE}={tok}; HttpOnly; SameSite=Lax; Path=/{secure}"
     ))
     .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
@@ -234,13 +242,33 @@ fn clear_sa_cookie_header() -> HeaderValue {
     HeaderValue::from_static("pulsar_super_admin_token=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
 }
 
+#[cfg(test)]
+mod cookie_tests {
+    #[test]
+    fn super_admin_cookie_is_secure_on_https() {
+        assert!(
+            super::sa_cookie_header(1, "https://example.com")
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+        assert!(
+            !super::sa_cookie_header(1, "http://localhost")
+                .to_str()
+                .unwrap()
+                .contains("; Secure")
+        );
+    }
+}
+
 async fn super_admin_sign_in(
-    State(db): State<PgPool>,
+    State(st): State<AppState>,
     crate::common::OptionalPeerIp(peer): crate::common::OptionalPeerIp,
     headers: HeaderMap,
     Query(q): Query<std::collections::HashMap<String, String>>,
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
+    let db = st.db;
     let body = body.map(|b| b.0).unwrap_or_default();
     let remote_ip = auth::extract_remote_ip(&headers, peer);
     if auth::check_window_rate_limit(&db, &format!("super_admin_login:ip:{remote_ip}"), 60, 10)
@@ -345,7 +373,7 @@ async fn super_admin_sign_in(
 
     let (client, token, expiry) = auth::issue_token(&db, id, tokens).await?;
     let mut headers = auth::auth_headers(&uid, &client, &token, expiry);
-    headers.insert(header::SET_COOKIE, sa_cookie_header(id));
+    headers.insert(header::SET_COOKIE, sa_cookie_header(id, &st.frontend_url));
     let data = auth::user_json(&db, id).await?;
     Ok((headers, Json(json!({ "data": data }))).into_response())
 }
@@ -419,9 +447,10 @@ async fn onboarding_show(State(db): State<PgPool>, headers: HeaderMap) -> ApiRes
 }
 
 async fn onboarding_create(
-    State(db): State<PgPool>,
+    State(st): State<AppState>,
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
+    let db = st.db;
     let mut tx = db.begin().await?;
     // Serialize competing first-run requests through the existence check and insert.
     sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
@@ -514,7 +543,7 @@ async fn onboarding_create(
 
     let (client, token, expiry) = auth::issue_token(&db, uid, None).await?;
     let mut hdrs = auth::auth_headers(&email, &client, &token, expiry);
-    hdrs.insert(header::SET_COOKIE, sa_cookie_header(uid));
+    hdrs.insert(header::SET_COOKIE, sa_cookie_header(uid, &st.frontend_url));
     let user_data = auth::user_json(&db, uid).await?;
 
     Ok((
@@ -988,7 +1017,7 @@ async fn users_create(
     let pw = b["password"]
         .as_str()
         .filter(|s| s.len() >= 6)
-        .unwrap_or("Password123!")
+        .ok_or_else(|| ApiError::bad("Password must be at least 6 characters"))?
         .to_string();
     let user_type = b["type"]
         .as_str()
@@ -1051,11 +1080,13 @@ async fn users_update(
 
     if let Some(pw) = b["password"].as_str().filter(|s| s.len() >= 6) {
         let hash = auth::hash_password_async(pw.to_string()).await?;
-        sqlx::query("UPDATE users SET encrypted_password = $1 WHERE id = $2::bigint")
-            .bind(hash)
-            .bind(id)
-            .execute(&db)
-            .await?;
+        sqlx::query(
+            "UPDATE users SET encrypted_password = $1, tokens = '{}'::json WHERE id = $2::bigint",
+        )
+        .bind(hash)
+        .bind(id)
+        .execute(&db)
+        .await?;
     }
 
     Ok(Json(user_summary_json(&db, id).await?))

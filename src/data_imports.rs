@@ -598,10 +598,28 @@ async fn abandon(
 }
 
 fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
+    crate::data_exports::writer::csv_safe_cell(&Value::String(s.to_owned()))
+}
+
+#[cfg(test)]
+mod csv_security_tests {
+    use super::*;
+
+    #[test]
+    fn import_csv_escapes_spreadsheet_formulas() {
+        assert_eq!(csv_field("=1+1"), "'=1+1");
+        assert_eq!(csv_field("+628123"), "'+628123");
+        assert_eq!(csv_field("\t=1+1"), "'\t=1+1");
+        let encoded = csv_field("+628123");
+        let rows = crate::contacts::parse_csv(&encoded).unwrap();
+        assert_eq!(
+            crate::contacts::unescape_csv_formula(&rows[0][0]),
+            "+628123"
+        );
+        assert_eq!(
+            crate::contacts::unescape_csv_formula("'ordinary"),
+            "'ordinary"
+        );
     }
 }
 
@@ -970,7 +988,10 @@ async fn upsert_contact(
         }
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            attrs.insert(key.clone(), json!(trimmed));
+            attrs.insert(
+                key.clone(),
+                json!(crate::contacts::unescape_csv_formula(trimmed)),
+            );
         }
     }
     let get = |k: &str| attrs.get(k).and_then(Value::as_str).map(str::to_string);

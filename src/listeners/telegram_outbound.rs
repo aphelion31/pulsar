@@ -84,10 +84,11 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&body)?)
         .send()
-        .await?;
+        .await
+        .map_err(reqwest::Error::without_url)?;
 
     let status = resp.status();
-    let bytes = resp.bytes().await?;
+    let bytes = resp.bytes().await.map_err(reqwest::Error::without_url)?;
     let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
 
     if !status.is_success() || parsed["ok"].as_bool() == Some(false) {
@@ -96,7 +97,10 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
             parsed["error_code"]
                 .as_i64()
                 .unwrap_or(status.as_u16() as i64),
-            parsed["description"].as_str().unwrap_or("telegram error")
+            parsed["description"]
+                .as_str()
+                .unwrap_or("telegram error")
+                .replace(&bot_token, "[redacted]")
         );
         sqlx::query(
             "UPDATE messages SET status = 3, external_error = $1, updated_at = now()

@@ -120,10 +120,13 @@ async fn auth(
         .await?
         .require_admin()?;
     let client_id = std::env::var("LINEAR_CLIENT_ID").unwrap_or_default();
-    let state = sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "exp": chrono::Utc::now().timestamp() + 1800,
-    }));
+    let state = sign_oauth_claims(
+        "linear_oauth",
+        &json!({
+            "account_id": account_id,
+            "exp": chrono::Utc::now().timestamp() + 1800,
+        }),
+    );
     let redirect_uri = format!("{}/linear/callback", st.frontend_url.trim_end_matches('/'));
     let qs = {
         let mut ser = url::form_urlencoded::Serializer::new(String::new());
@@ -158,7 +161,7 @@ async fn callback(
     let base = st.frontend_url.trim_end_matches('/');
     let Some(account_id) = q
         .get("state")
-        .and_then(|s| verify_oauth_claims(s))
+        .and_then(|s| verify_oauth_claims("linear_oauth", s))
         .and_then(|c| c["account_id"].as_i64())
     else {
         return Redirect::temporary(base).into_response();

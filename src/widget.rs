@@ -1,7 +1,7 @@
 //! OWNED BY A WORKER. See WORKERS.md for the contract.
 //! Public web widget. `routes()` is merged at the ROOT router: use full paths (/widget, /api/v1/widget/...). No CurrentUser.
 //! Visitor identity = HS256 token (X-Auth-Token header; cw_conversation query on /widget).
-//! HS256 is hand-rolled on sha2 because jsonwebtoken 11 has no crypto backend enabled in Cargo.toml (would panic).
+//! HS256 is hand-rolled on sha2 to avoid a JWT dependency for one algorithm.
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -202,9 +202,27 @@ async fn campaigns(State(st): State<AppState>, Query(q): Query<Q>) -> ApiResult 
             Some(u) => crate::conversations::user_json(&st.db, w.account_id, u).await,
             None => Value::Null,
         };
+        let sender = campaign_sender(sender);
         out.push(json!({ "id": id, "trigger_rules": rules, "trigger_only_during_business_hours": bh.unwrap_or(false), "message": message, "sender": sender }));
     }
     Ok(Json(json!(out)))
+}
+
+fn campaign_sender(mut sender: Value) -> Value {
+    if let Some(sender) = sender.as_object_mut() {
+        sender.remove("email");
+    }
+    sender
+}
+
+#[cfg(test)]
+#[test]
+fn campaign_sender_omits_email() {
+    assert_eq!(
+        campaign_sender(json!({"id": 3, "name": "Agent", "email": "private@example.com"})),
+        json!({"id": 3, "name": "Agent"})
+    );
+    assert_eq!(campaign_sender(Value::Null), Value::Null);
 }
 
 /// POST /api/v1/widget/events: only `campaign.triggered` has an effect (campaign_listener.rb +

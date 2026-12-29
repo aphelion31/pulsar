@@ -482,7 +482,10 @@ async fn verify_webhook(Query(q): Query<HashMap<String, String>>) -> Response {
         })
         .or_else(|| std::env::var("FB_VERIFY_TOKEN").ok())
         .unwrap_or_default();
-    if mode == Some("subscribe") && !expected.is_empty() && token == Some(expected.as_str()) {
+    if mode == Some("subscribe")
+        && !expected.is_empty()
+        && token.is_some_and(|token| crate::mfa::ct_eq(token.as_bytes(), expected.as_bytes()))
+    {
         (StatusCode::OK, challenge).into_response()
     } else {
         StatusCode::FORBIDDEN.into_response()

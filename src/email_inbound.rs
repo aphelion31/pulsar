@@ -132,7 +132,7 @@ pub(crate) async fn resolve_mail_host(host: &str, port: u16) -> anyhow::Result<V
     filter_mail_addrs(addrs, enforce_public)
 }
 
-async fn connect_mail_tcp(
+pub(crate) async fn connect_mail_tcp(
     addrs: &[SocketAddr],
     host: &str,
     port: u16,

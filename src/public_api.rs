@@ -171,7 +171,7 @@ async fn message_index(
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(i64::MAX);
     let mut rows: Vec<Msg> = sqlx::query_as(&format!(
-        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.id < $3 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
+        "SELECT {MSG_COLS} FROM messages m WHERE m.conversation_id = $1 AND m.account_id = $2 AND m.private = false AND m.message_type <> 2 AND m.id < $3 ORDER BY m.created_at DESC, m.id DESC LIMIT 20"
     ))
     .bind(c.id as i32)
     .bind(c.account_id as i32)
