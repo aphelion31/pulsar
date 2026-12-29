@@ -1337,7 +1337,7 @@ async fn complete_install(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad("pending_install_token is required"))?;
-    let claims = crate::common::verify_oauth_claims(tok)
+    let claims = crate::common::verify_oauth_claims("shopify_install", tok)
         .ok_or_else(|| ApiError::bad("Invalid pending installation token"))?;
     let shop = claims["shop"]
         .as_str()

@@ -242,6 +242,8 @@ mod tests {
             "\"[\"\"vip\"\",\"\"support\"\"]\""
         );
         assert_eq!(csv_safe_cell(&Value::Null), "");
+        assert_eq!(csv_safe_cell(&json!("+628123")), "'+628123");
+        assert_eq!(csv_safe_cell(&json!("\t=1+1")), "'\t=1+1");
     }
 
     #[test]

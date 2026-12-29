@@ -443,7 +443,7 @@ async fn user_update(
     if v.get("custom_attributes").is_some_and(|x| !x.is_object()) {
         return Err(ApiError::bad("invalid custom_attributes"));
     }
-    sqlx::query("UPDATE users SET name=COALESCE($2,name),display_name=COALESCE($3,display_name),email=COALESCE($4,email),uid=COALESCE($4,uid),encrypted_password=COALESCE($5,encrypted_password),custom_attributes=COALESCE(custom_attributes,'{}'::jsonb) || COALESCE($6,'{}'::jsonb),updated_at=now() WHERE id=$1").bind(id).bind(v["name"].as_str()).bind(v["display_name"].as_str()).bind(email).bind(hash).bind(v.get("custom_attributes")).execute(&db).await?;
+    sqlx::query("UPDATE users SET name=COALESCE($2,name),display_name=COALESCE($3,display_name),email=COALESCE($4,email),uid=COALESCE($4,uid),encrypted_password=COALESCE($5,encrypted_password),tokens=CASE WHEN $5::text IS NOT NULL THEN '{}'::json ELSE tokens END,custom_attributes=COALESCE(custom_attributes,'{}'::jsonb) || COALESCE($6,'{}'::jsonb),updated_at=now() WHERE id=$1").bind(id).bind(v["name"].as_str()).bind(v["display_name"].as_str()).bind(email).bind(hash).bind(v.get("custom_attributes")).execute(&db).await?;
     Ok(Json(user_json(&db, id, app).await?))
 }
 async fn user_delete(

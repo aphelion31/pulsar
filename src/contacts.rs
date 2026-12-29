@@ -170,6 +170,13 @@ pub(crate) fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, ApiError> {
     Ok(rows)
 }
 
+pub(crate) fn unescape_csv_formula(value: &str) -> &str {
+    match value.strip_prefix('\'') {
+        Some(rest) if rest.starts_with(['=', '+', '-', '@', '\t', '\r']) => rest,
+        _ => value,
+    }
+}
+
 async fn import_contacts(
     Path(account_id): Path<i64>,
     user: CurrentUser,
@@ -228,7 +235,7 @@ async fn import_contacts(
                 continue;
             }
             if !value.trim().is_empty() {
-                attrs.insert(key.clone(), json!(value.trim()));
+                attrs.insert(key.clone(), json!(unescape_csv_formula(value.trim())));
             }
         }
         let get = |k: &str| attrs.get(k).and_then(Value::as_str).map(str::to_string);
@@ -1717,13 +1724,26 @@ async fn labels_index(
 ) -> ApiResult {
     let _au = require_account(&st.db, &user, account_id).await?;
 
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM contacts WHERE account_id = $1 AND id = $2)",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&st.db)
+    .await?;
+    if !exists {
+        return Err(ApiError::not_found());
+    }
+
     let labels: Vec<String> = sqlx::query_scalar(
         "SELECT t.name FROM tags t
          JOIN taggings tg ON tg.tag_id = t.id
+         JOIN contacts c ON c.id = tg.taggable_id AND c.account_id = $2
          WHERE tg.taggable_type = 'Contact' AND tg.taggable_id = $1 AND tg.context = 'labels'
          ORDER BY t.name ASC",
     )
     .bind(id)
+    .bind(account_id)
     .fetch_all(&st.db)
     .await?;
 

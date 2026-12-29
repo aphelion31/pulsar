@@ -47,15 +47,18 @@ pub fn account_routes() -> Router<AppState> {
 }
 
 fn sign_state(account_id: i64, extra: &str) -> String {
-    crate::common::sign_oauth_claims(&json!({
-        "account_id": account_id,
-        "extra": extra,
-        "exp": chrono::Utc::now().timestamp() + 1800,
-    }))
+    crate::common::sign_oauth_claims(
+        "social_oauth",
+        &json!({
+            "account_id": account_id,
+            "extra": extra,
+            "exp": chrono::Utc::now().timestamp() + 1800,
+        }),
+    )
 }
 
 fn verify_state(token: &str) -> Option<(i64, String)> {
-    let claims = crate::common::verify_oauth_claims(token)?;
+    let claims = crate::common::verify_oauth_claims("social_oauth", token)?;
     Some((
         claims["account_id"].as_i64()?,
         claims["extra"].as_str().unwrap_or("").to_string(),

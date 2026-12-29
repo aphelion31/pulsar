@@ -123,18 +123,23 @@ pub async fn notification_subscription_create(
     .await?;
 
     let row: (i64, i64, i32, Value, Option<String>) = if let Some(eid) = existing_id {
+        // Another user may take over a browser subscription only from the same browser, which knows
+        // its auth secret. Chatwoot stored the keys flat, Pulsar stores them under "keys".
         sqlx::query_as(
             "UPDATE notification_subscriptions
              SET user_id = $2, subscription_type = $3, subscription_attributes = $4, updated_at = now()
-             WHERE id = $1
+             WHERE id = $1 AND (user_id = $2 OR subscription_type <> 1
+               OR COALESCE(subscription_attributes->'keys'->>'auth', subscription_attributes->>'auth')
+                IS NOT DISTINCT FROM COALESCE($4::jsonb->'keys'->>'auth', $4::jsonb->>'auth'))
              RETURNING id, user_id, subscription_type, subscription_attributes, identifier",
         )
         .bind(eid)
         .bind(user.id)
         .bind(sub_type)
         .bind(attrs)
-        .fetch_one(&db)
+        .fetch_optional(&db)
         .await?
+        .ok_or_else(|| ApiError::bad("Subscription belongs to another user"))?
     } else {
         sqlx::query_as(
             "INSERT INTO notification_subscriptions
@@ -862,7 +867,7 @@ pub async fn reset_password(
     };
     let hash = hash_password_async(password.to_owned()).await?;
     // Atomic update prevents two concurrent requests from consuming the same token.
-    let row: Option<(i64, String, Option<Value>)> = sqlx::query_as("UPDATE users SET encrypted_password=$1, reset_password_token=NULL, reset_password_sent_at=NULL, confirmation_token=NULL, confirmed_at=COALESCE(confirmed_at,now()), updated_at=now() WHERE reset_password_token=$2 AND reset_password_sent_at >= now() - CASE WHEN confirmed_at IS NULL AND EXISTS (SELECT 1 FROM account_users WHERE user_id=users.id AND inviter_id IS NOT NULL) THEN interval '7 days' ELSE interval '6 hours' END RETURNING id::bigint, uid, tokens::jsonb")
+    let row: Option<(i64, String, Option<Value>)> = sqlx::query_as("UPDATE users SET encrypted_password=$1, tokens='{}'::json, reset_password_token=NULL, reset_password_sent_at=NULL, confirmation_token=NULL, confirmed_at=COALESCE(confirmed_at,now()), updated_at=now() WHERE reset_password_token=$2 AND reset_password_sent_at >= now() - CASE WHEN confirmed_at IS NULL AND EXISTS (SELECT 1 FROM account_users WHERE user_id=users.id AND inviter_id IS NOT NULL) THEN interval '7 days' ELSE interval '6 hours' END RETURNING id::bigint, uid, tokens::jsonb")
         .bind(hash).bind(reset_digest(token)).fetch_optional(&db).await?;
     let Some((id, uid, tokens)) = row else {
         return Ok(invalid());
@@ -1094,6 +1099,11 @@ pub(crate) async fn issue_token(
         .and_then(|t| t.as_object().cloned())
         .unwrap_or_default();
     let now = chrono::Utc::now().timestamp();
+    let mut dropped: Vec<String> = tokens
+        .iter()
+        .filter(|(_, v)| v["expiry"].as_i64().unwrap_or(0) <= now)
+        .map(|(k, _)| k.clone())
+        .collect();
     tokens.retain(|_, v| v["expiry"].as_i64().unwrap_or(0) > now);
     while tokens.len() >= MAX_DEVICES {
         let oldest = tokens
@@ -1101,16 +1111,17 @@ pub(crate) async fn issue_token(
             .min_by_key(|(_, v)| v["expiry"].as_i64().unwrap_or(0))
             .map(|(k, _)| k.clone());
         match oldest {
-            Some(k) => tokens.remove(&k),
+            Some(k) => {
+                tokens.remove(&k);
+                dropped.push(k);
+            }
             None => break,
         };
     }
-    tokens.insert(
-        client.clone(),
-        json!({ "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() }),
-    );
-    sqlx::query("UPDATE users SET tokens = $1::json, updated_at = now() WHERE id = $2")
-        .bind(Value::Object(tokens))
+    let new_token = json!({ (client.clone()): { "token": hash, "expiry": expiry, "updated_at": chrono::Utc::now().to_rfc3339() } });
+    sqlx::query("UPDATE users SET tokens = ((CASE WHEN jsonb_typeof(tokens::jsonb) = 'object' THEN tokens::jsonb ELSE '{}'::jsonb END - $1::text[]) || $2::jsonb)::json, updated_at = now() WHERE id = $3")
+        .bind(dropped)
+        .bind(new_token)
         .bind(user_id)
         .execute(db)
         .await?;
@@ -1255,9 +1266,10 @@ pub async fn profile_update(
             ));
         }
         let hash = hash_password_async(pw.to_owned()).await?;
-        sqlx::query("UPDATE users SET encrypted_password=$1, updated_at=now() WHERE id=$2")
+        sqlx::query("UPDATE users SET encrypted_password=$1, tokens = CASE WHEN tokens::jsonb ? $3 THEN jsonb_build_object($3::text, tokens::jsonb -> $3::text)::json ELSE '{}'::json END, updated_at=now() WHERE id=$2")
             .bind(hash)
             .bind(user.id)
+            .bind(user.client.as_deref())
             .execute(&db)
             .await?;
     }
