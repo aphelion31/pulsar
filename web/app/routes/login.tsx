@@ -15,6 +15,8 @@ export default function Login() {
   const [busy, setBusy] = useState(false);
   const [wiggle, setWiggle] = useState(false);
   const [mfaToken, setMfaToken] = useState<string | null>(null);
+  const [emailCode, setEmailCode] = useState(false);
+  const [rememberDevice, setRememberDevice] = useState(true);
   const [otpCode, setOtpCode] = useState("");
   const [useBackup, setUseBackup] = useState(false);
   const [googleEnabled, setGoogleEnabled] = useState(false);
@@ -83,6 +85,9 @@ export default function Login() {
         const body = await res.json().catch(() => ({}));
         if (body.mfa_required && body.mfa_token) {
           setMfaToken(body.mfa_token);
+          setEmailCode(body.verification_channel === "email");
+          setRememberDevice(true);
+          setUseBackup(false);
           return;
         }
       }
@@ -109,7 +114,11 @@ export default function Login() {
         body: JSON.stringify(
           useBackup
             ? { mfa_token: mfaToken, backup_code: otpCode.trim() }
-            : { mfa_token: mfaToken, otp_code: otpCode.trim() }
+            : {
+                mfa_token: mfaToken,
+                otp_code: otpCode.trim(),
+                ...(emailCode && { remember_device: rememberDevice }),
+              }
         ),
       });
       const me = await authResponse(res);
@@ -139,10 +148,13 @@ export default function Login() {
         <form onSubmit={submitMfa} className="space-y-5">
           <div className="flex items-center gap-2 text-n-slate-12">
             <ShieldCheck className="size-5 text-n-brand" />
-            <h2 className="text-base font-medium">Two-factor verification</h2>
+            <h2 className="text-base font-medium">{emailCode ? t("MFA_VERIFICATION.EMAIL_TITLE") : "Two-factor verification"}
+            </h2>
           </div>
           <p className="text-sm text-n-slate-11">
-            {useBackup
+            {emailCode
+              ? `${t("MFA_VERIFICATION.EMAIL_DESCRIPTION")} ${t("MFA_VERIFICATION.ENTER_EMAIL_CODE")}`
+              : useBackup
               ? "Enter one of your backup recovery codes."
               : "Enter the 6-digit code from your authenticator app."}
           </p>
@@ -156,9 +168,21 @@ export default function Login() {
               value={otpCode}
               onChange={(e) => setOtpCode(e.target.value)}
               placeholder={useBackup ? "xxxx-xxxx" : "123456"}
+              autoComplete="one-time-code"
+              inputMode={useBackup ? undefined : "numeric"}
               className={inputCls}
             />
           </label>
+          {emailCode && (
+            <label className="flex items-center gap-2 text-sm text-n-slate-11">
+              <input
+                type="checkbox"
+                checked={rememberDevice}
+                onChange={(e) => setRememberDevice(e.target.checked)}
+              />
+              {t("MFA_VERIFICATION.REMEMBER_DEVICE")}
+            </label>
+          )}
           {error && (
             <p role="alert" className="text-sm text-n-ruby-11">
               {error}
@@ -174,6 +198,7 @@ export default function Login() {
           <div className="flex items-center justify-between text-xs text-n-slate-11">
             <button
               type="button"
+              hidden={emailCode}
               onClick={() => {
                 setUseBackup((v) => !v);
                 setOtpCode("");

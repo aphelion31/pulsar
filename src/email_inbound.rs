@@ -477,7 +477,22 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
         })
         .unwrap_or_default()
     };
-    let text_full = msg.body_text(0).map(|b| b.into_owned()).unwrap_or_default();
+    // Some clients split the body around an attached file, so one mail can have several body parts.
+    let join = |parts: Vec<String>| {
+        let parts: Vec<_> = parts.into_iter().filter(|p| !p.trim().is_empty()).collect();
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    };
+    let text_full = join(
+        (0..msg.text_body_count())
+            .filter_map(|i| msg.body_text(i).map(|b| b.into_owned()))
+            .collect(),
+    )
+    .unwrap_or_default();
+    let html_full = join(
+        (0..msg.html_body_count())
+            .filter_map(|i| msg.body_html(i).map(|b| b.into_owned()))
+            .collect(),
+    );
     let text_reply = strip_quoted_reply(&text_full);
     let mut attachments: Vec<ParsedAttachment> = msg
         .attachments()
@@ -515,7 +530,7 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
         date: msg.date().map(|d| d.to_rfc3339()),
         text_full,
         text_reply,
-        html_full: msg.body_html(0).map(|b| b.into_owned()),
+        html_full,
         attachments,
         x_original_from,
         x_original_sender,
@@ -753,6 +768,27 @@ mod tests {
             vec!["m0@x.com".to_string(), "m1@x.com".to_string()]
         );
         assert_eq!(p.from_email.as_deref(), Some("ann@example.com"));
+    }
+
+    fn split_mail(mime: &str, above: &str, below: &str) -> ParsedMail {
+        let raw = format!(
+            "From: a@x.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"s\"\r\n\r\n--s\r\nContent-Type: {mime}; charset=utf-8\r\n\r\n{above}\r\n--s\r\nContent-Type: text/plain; name=\"info.txt\"\r\nContent-Disposition: attachment; filename=\"info.txt\"\r\n\r\nDevice info\r\n--s\r\nContent-Type: {mime}; charset=utf-8\r\n\r\n{below}\r\n--s--\r\n"
+        );
+        parse_mail(raw.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn keeps_the_text_below_an_attached_file() {
+        let p = split_mail("text/plain", "", "How do I cancel?");
+        assert_eq!(p.text_reply, "How do I cancel?");
+        assert_eq!(p.attachments.len(), 1);
+        let p = split_mail("text/plain", "Hello", "How do I cancel?");
+        assert_eq!(p.text_full, "Hello\nHow do I cancel?");
+        let p = split_mail("text/html", "<p>Hello</p>", "<p>How do I cancel?</p>");
+        assert_eq!(
+            p.html_full.as_deref(),
+            Some("<p>Hello</p>\n<p>How do I cancel?</p>")
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod conversations;
 mod custom_domains;
 mod data_exports;
 mod data_imports;
+mod device_verification;
 mod dyte;
 mod email_inbound;
 mod events;

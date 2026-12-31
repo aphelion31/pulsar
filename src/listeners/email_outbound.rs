@@ -64,6 +64,12 @@ pub async fn handle(st: AppState, ev: Event) {
     }
     if let Err(e) = send(&st, &ev).await {
         tracing::warn!(error = %e, "outbound email failed");
+        if let Some(id) = ev.data["id"].as_i64()
+            && let Err(e) =
+                super::sms_outbound::mark_failed(&st, id, ev.account_id, &e.to_string()).await
+        {
+            tracing::warn!(error = %e, "outbound email status not saved");
+        }
     }
 }
 
@@ -71,8 +77,11 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
     let Some(id) = ev.data["id"].as_i64() else {
         return Ok(());
     };
-    let Some(r) = sqlx::query("SELECT m.id::bigint, m.content, c.uuid::text, c.display_id, c.additional_attributes, i.name AS inbox_name, ce.email, ce.smtp_enabled, ce.smtp_address, ce.smtp_port, ce.smtp_login, ce.smtp_password, ce.smtp_enable_ssl_tls, ce.smtp_enable_starttls_auto, ct.email AS contact_email, u.name AS sender_name, (SELECT content_attributes FROM messages WHERE conversation_id = c.id AND message_type = 0 ORDER BY id DESC LIMIT 1) AS incoming FROM messages m JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Email' JOIN channel_email ce ON ce.id = i.channel_id AND ce.account_id = i.account_id JOIN contacts ct ON ct.id = c.contact_id AND ct.account_id = c.account_id LEFT JOIN users u ON m.sender_type = 'User' AND u.id = m.sender_id WHERE m.id::bigint = $1 AND m.account_id::bigint = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false)")
+    let Some(r) = sqlx::query("SELECT a.status AS account_status, m.id::bigint, m.content, c.uuid::text, c.display_id, c.additional_attributes, i.name AS inbox_name, ce.email, ce.smtp_enabled, ce.smtp_address, ce.smtp_port, ce.smtp_login, ce.smtp_password, ce.smtp_enable_ssl_tls, ce.smtp_enable_starttls_auto, ct.email AS contact_email, u.name AS sender_name, (SELECT content_attributes FROM messages WHERE conversation_id = c.id AND message_type = 0 ORDER BY id DESC LIMIT 1) AS incoming FROM messages m JOIN accounts a ON a.id = m.account_id JOIN conversations c ON c.id = m.conversation_id AND c.account_id = m.account_id JOIN inboxes i ON i.id = c.inbox_id AND i.account_id = c.account_id AND i.channel_type = 'Channel::Email' JOIN channel_email ce ON ce.id = i.channel_id AND ce.account_id = i.account_id JOIN contacts ct ON ct.id = c.contact_id AND ct.account_id = c.account_id LEFT JOIN users u ON m.sender_type = 'User' AND u.id = m.sender_id WHERE m.id::bigint = $1 AND m.account_id::bigint = $2 AND m.message_type = 1 AND NOT COALESCE(m.private, false)")
         .bind(id).bind(ev.account_id).fetch_optional(&st.db).await? else { return Ok(()); };
+    if r.try_get::<Option<i32>, _>("account_status")?.unwrap_or(0) != 0 {
+        anyhow::bail!("This account is suspended");
+    }
     let channel: String = r.try_get("email")?;
     let recipient: Option<String> = r.try_get("contact_email")?;
     let Some(recipient) = recipient.filter(|s| !s.is_empty()) else {
