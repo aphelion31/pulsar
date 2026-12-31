@@ -112,7 +112,7 @@ async fn send(st: &AppState, ev: &Event) -> anyhow::Result<()> {
         r.try_get::<Option<bool>, _>("smtp_enable_starttls_auto")?
             .unwrap_or(true)
     } else {
-        true
+        crate::mailer::starttls()
     };
     let port = if enabled {
         u16::try_from(r.try_get::<Option<i32>, _>("smtp_port")?.unwrap_or(0))?
