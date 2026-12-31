@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end check of sign-in codes for new devices and of failed email replies, with a mock SMTP server.
 
-Needs a THROWAWAY database:
+Needs a THROWAWAY database with migrations/0001_schema.sql and later loaded:
 
     DATABASE_URL=postgres://... PSQL="docker exec -i <name> psql -U postgres -d pulsar" \
       tools/device-verification-test.py /path/to/pulsar
@@ -99,6 +99,7 @@ def main(binary):
         wait_for(up, "server start")
         subprocess.run([binary, "seed", ADMIN, PASSWORD, "DeviceCo"], env=env, check=True, capture_output=True)
 
+        sql("DELETE FROM installation_configs WHERE name LIKE 'DEVICE_VERIFICATION_%'")
         check(sign_in()[0] == 200 and not MAILS, "off by default: the password is enough")
         config("DEVICE_VERIFICATION_ENABLED", True)
 

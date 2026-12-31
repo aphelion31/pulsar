@@ -171,6 +171,10 @@ fn code_matches(claims: &Value, code: &str) -> bool {
         .is_some_and(|c| crate::mfa::ct_eq(c.as_bytes(), digest.as_bytes()))
 }
 
+fn refused(msg: &str) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
 pub async fn redeem(db: &Db, claims: &Value, code: Option<&str>) -> ApiResult<User> {
     let jti = claims["jti"].as_str().unwrap_or_default();
     let user = match claims["uid"].as_i64() {
@@ -179,12 +183,10 @@ pub async fn redeem(db: &Db, claims: &Value, code: Option<&str>) -> ApiResult<Us
     };
     let user = user
         .filter(|u| claims["stamp"] == u.stamp())
-        .ok_or_else(|| {
-            ApiError::bad("Your account changed since this code was issued, sign in again")
-        })?;
+        .ok_or_else(|| refused("Your account changed since this code was issued, sign in again"))?;
     let code = code
         .filter(|c| !c.trim().is_empty())
-        .ok_or_else(|| ApiError::bad("Enter the 6-digit code we sent to your email."))?;
+        .ok_or_else(|| refused("Enter the 6-digit code we sent to your email."))?;
     // Counted before the comparison, so parallel guesses cannot pass the cap.
     if check_window_rate_limit(
         db,
@@ -195,12 +197,12 @@ pub async fn redeem(db: &Db, claims: &Value, code: Option<&str>) -> ApiResult<Us
     .await
     .is_some()
     {
-        return Err(ApiError::bad(
+        return Err(refused(
             "Too many incorrect codes, sign in again to get a new one",
         ));
     }
     if !code_matches(claims, code) {
-        return Err(ApiError::bad(
+        return Err(refused(
             "Incorrect code. Enter the 6-digit code we sent to your email.",
         ));
     }
@@ -208,7 +210,7 @@ pub async fn redeem(db: &Db, claims: &Value, code: Option<&str>) -> ApiResult<Us
         .await
         .is_some()
     {
-        return Err(ApiError::bad(
+        return Err(refused(
             "Verification code expired, sign in again to get a new one",
         ));
     }
