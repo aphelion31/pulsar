@@ -138,6 +138,13 @@ pub fn verify_hmac_proof(
 }
 
 fn verify_time_claims(claims: &Map<String, Value>, now_unix: i64) -> bool {
+    // `iat` only has to be a number, clocks are not compared.
+    if claims
+        .get("iat")
+        .is_some_and(|v| !v.as_f64().is_some_and(f64::is_finite))
+    {
+        return false;
+    }
     // Reject non-numeric exp/nbf values before comparing against current unix timestamp.
     if let Some(exp_val) = claims.get("exp") {
         let Some(exp) = exp_val.as_f64().filter(|v| v.is_finite()) else {
@@ -889,6 +896,7 @@ mod tests {
             json!({ "identifier": "u1", "exp": "tomorrow" }),
             json!({ "identifier": "u1", "nbf": [1] }),
             json!({ "identifier": "u1", "nbf": "now" }),
+            json!({ "identifier": "u1", "iat": "yesterday" }),
         ] {
             let tok = sign_hs256(json!({ "alg": "HS256" }), bad_claim, "secret-one");
             assert!(verify_jwt_proof_at(Some(&tok), &secrets, now_ts).is_invalid());

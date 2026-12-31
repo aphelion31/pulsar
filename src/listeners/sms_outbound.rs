@@ -15,7 +15,7 @@ pub async fn handle(st: AppState, ev: Event) {
     }
 }
 
-async fn mark_failed(
+pub(super) async fn mark_failed(
     st: &AppState,
     msg_id: i64,
     account_id: i64,

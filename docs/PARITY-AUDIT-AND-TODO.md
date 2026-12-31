@@ -303,3 +303,12 @@ Orbit must embed and apply `migrations/0016_captain_state.sql` (`pulsar_captain_
 - Differences from upstream: a sent refund with an unknown outcome stays blocked for 24 hours (upstream 10 minutes). Prompts are also bound to the conversation status and Stripe connection they were asked under. Captain's answers are English only. There is no response credit accounting, scenario routing or playground execution for these tools.
 - [x] Checks: unit tests in `src/captain_stripe/` and `tools/captain-stripe-test.py` (mock Stripe, LLM and SMTP against a throwaway database).
 
+
+### P18 — Chatwoot Device Verification, Split Emails & Numeric Message Types (`611e861c3c..1c3094e974`, no schema change)
+
+- [x] `1c3094e974` (`#17253`): emailed code for password sign-ins from an unrecognized device, now that upstream allows it on self-hosted installations (`src/device_verification.rs`, `web/app/routes/login.tsx`). Off by default; `DEVICE_VERIFICATION_ENABLED` and `DEVICE_VERIFICATION_EXEMPT_EMAILS` are in the super admin general settings. Unlike upstream, it cannot be turned on without SMTP, and a mail failure is reported at sign-in. Clearing trusted devices now works.
+- [x] `d3f491fb15` (`#17252`): numeric `message_type` 0 and 1 mean incoming and outgoing.
+- [x] `efb09ab1ba` (`#17241`): email text and HTML written below an attached file is kept.
+- [x] `74144bd67d` (`#17244`), partly: suspended accounts cannot send email replies, and a failed email reply is marked as failed with its reason. Email replies also follow `SMTP_ENABLE_STARTTLS_AUTO=false` now. The trial limit is Chatwoot Cloud only (ADR-005).
+- [x] `2a3fac3b58` (`#17206`), partly: a contact token with a non-numeric `iat` is invalid. The rest is Ruby dependencies.
+- **N/A**: `fed3e94419` (SAML certificate parsing; Pulsar does not consume SAML responses), `510ad0168b` (`#17192`, Stripe Tax for Chatwoot Cloud), `d9b0a52495` (`#17243`; Pulsar has no delayed automation runner).

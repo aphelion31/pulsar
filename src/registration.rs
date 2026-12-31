@@ -120,7 +120,7 @@ fn parse_config_scalar(v: &Value) -> Option<String> {
 }
 
 /// Mirrors `GlobalConfigService.load(key, default)`.
-async fn load_config(db: &Db, key: &str, default: &str) -> String {
+pub(crate) async fn load_config(db: &Db, key: &str, default: &str) -> String {
     let row: Option<(Value,)> = sqlx::query_as(
         "SELECT serialized_value FROM installation_configs WHERE name = $1 ORDER BY created_at DESC LIMIT 1",
     )
