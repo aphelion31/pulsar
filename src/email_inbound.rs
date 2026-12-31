@@ -478,21 +478,12 @@ pub(crate) fn parse_mail(raw: &[u8]) -> anyhow::Result<ParsedMail> {
         .unwrap_or_default()
     };
     // Some clients split the body around an attached file, so one mail can have several body parts.
-    let join = |parts: Vec<String>| {
-        let parts: Vec<_> = parts.into_iter().filter(|p| !p.trim().is_empty()).collect();
-        (!parts.is_empty()).then(|| parts.join("\n"))
-    };
-    let text_full = join(
-        (0..msg.text_body_count())
-            .filter_map(|i| msg.body_text(i).map(|b| b.into_owned()))
-            .collect(),
-    )
-    .unwrap_or_default();
-    let html_full = join(
-        (0..msg.html_body_count())
-            .filter_map(|i| msg.body_html(i).map(|b| b.into_owned()))
-            .collect(),
-    );
+    let mut texts: Vec<_> = msg.text_bodies().collect();
+    texts.retain(|b| !b.trim().is_empty());
+    let text_full = texts.join("\n");
+    let mut htmls: Vec<_> = msg.html_bodies().collect();
+    htmls.retain(|b| !b.trim().is_empty());
+    let html_full = (!htmls.is_empty()).then(|| htmls.join("\n"));
     let text_reply = strip_quoted_reply(&text_full);
     let mut attachments: Vec<ParsedAttachment> = msg
         .attachments()
