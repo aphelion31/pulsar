@@ -29,17 +29,20 @@ pub async fn send_html(to: &str, subject: &str, html: String) -> anyhow::Result<
     Ok(())
 }
 
+/// STARTTLS on the global SMTP connection, unless `SMTP_ENABLE_STARTTLS_AUTO=false`.
+pub(crate) fn starttls() -> bool {
+    !std::env::var("SMTP_ENABLE_STARTTLS_AUTO").is_ok_and(|v| v.eq_ignore_ascii_case("false"))
+}
+
 fn transport(host: &str) -> anyhow::Result<AsyncSmtpTransport<Tokio1Executor>> {
     // config/initializers/mailer.rb: SMTP_SSL/SMTP_TLS = implicit TLS; SMTP_ENABLE_STARTTLS_AUTO=false = plain
     // connection (internal relays). Otherwise STARTTLS, which lettre requires rather than attempts.
     let implicit = ["SMTP_TLS", "SMTP_SSL"]
         .iter()
         .any(|k| std::env::var(k).is_ok_and(|v| v.eq_ignore_ascii_case("true")));
-    let starttls =
-        !std::env::var("SMTP_ENABLE_STARTTLS_AUTO").is_ok_and(|v| v.eq_ignore_ascii_case("false"));
     let mut builder = if implicit {
         AsyncSmtpTransport::<Tokio1Executor>::relay(host)?
-    } else if starttls {
+    } else if starttls() {
         AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)?
     } else {
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)

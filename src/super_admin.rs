@@ -1617,6 +1617,17 @@ pub(crate) fn unwrap_serialized_value(v: &Value) -> Value {
 }
 
 fn validate_installation_config_value(name: &str, val: &Value) -> Result<(), ApiError> {
+    if name == "DEVICE_VERIFICATION_ENABLED" {
+        let on = *val == Value::Bool(true)
+            || val.as_str().is_some_and(crate::device_verification::is_on);
+        return if on && !crate::mailer::configured() {
+            Err(ApiError::bad(
+                "Device verification needs SMTP to be configured, or users cannot sign in",
+            ))
+        } else {
+            Ok(())
+        };
+    }
     if name != "BILLING_HELP" {
         return Ok(());
     }
@@ -1820,6 +1831,8 @@ fn allowed_app_config_keys(category: &str) -> &'static [&'static str] {
             "WEBHOOK_TIMEOUT",
             "MAXIMUM_FILE_UPLOAD_SIZE",
             "WIDGET_TOKEN_EXPIRY",
+            "DEVICE_VERIFICATION_ENABLED",
+            "DEVICE_VERIFICATION_EXEMPT_EMAILS",
         ],
     }
 }

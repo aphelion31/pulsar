@@ -493,7 +493,7 @@ async fn email(st: &AppState, id: i64) -> anyhow::Result<()> {
     crate::mailer::send_html(&to, &subject, body).await
 }
 
-fn html_escape(s: &str) -> String {
+pub(crate) fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

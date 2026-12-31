@@ -259,8 +259,7 @@ pub async fn trusted_devices_destroy(
     user: CurrentUser,
 ) -> ApiResult<StatusCode> {
     sqlx::query(
-        "UPDATE users SET custom_attributes = COALESCE(custom_attributes, '{}'::jsonb) - 'trusted_devices', updated_at = now()
-         WHERE id = $1",
+        "UPDATE users SET device_trust_version = device_trust_version + 1, updated_at = now() WHERE id = $1",
     )
     .bind(user.id)
     .execute(&db)
@@ -894,7 +893,7 @@ pub async fn sign_in(
         .filter(|s| !s.is_empty())
         .map(String::as_str);
     if let Some(mfa_token) = query_mfa.or_else(|| body["mfa_token"].as_str()) {
-        return sign_in_mfa(&db, &remote_ip, mfa_token, &body).await;
+        return sign_in_mfa(&db, &headers, &remote_ip, mfa_token, &body).await;
     }
     if check_window_rate_limit(&db, &format!("login:ip:{remote_ip}"), 60, 20)
         .await
@@ -1010,6 +1009,15 @@ pub async fn sign_in(
         )
             .into_response());
     }
+    if let Some(token) =
+        crate::device_verification::challenge(&db, id, &headers, &remote_ip).await?
+    {
+        return Ok((
+            StatusCode::PARTIAL_CONTENT,
+            Json(json!({ "mfa_required": true, "verification_channel": "email", "mfa_token": token })),
+        )
+            .into_response());
+    }
     let (client, token, expiry) = issue_token(&db, id, tokens).await?;
     sqlx::query(
         "UPDATE users SET sign_in_count = sign_in_count + 1, last_sign_in_at = current_sign_in_at, current_sign_in_at = now() WHERE id = $1",
@@ -1028,6 +1036,7 @@ pub async fn sign_in(
 /// Second sign-in step. Throttles per remote_ip and per decoded MFA token user (#16820).
 async fn sign_in_mfa(
     db: &Db,
+    headers: &HeaderMap,
     remote_ip: &str,
     mfa_token: &str,
     body: &Value,
@@ -1047,7 +1056,12 @@ async fn sign_in_mfa(
             "Invalid or expired MFA token".into(),
         )
     };
-    let id = crate::mfa::verify_mfa_token(mfa_token).ok_or_else(bad)?;
+    let device = crate::device_verification::decode(mfa_token);
+    let id = device
+        .as_ref()
+        .and_then(|c| c["uid"].as_i64())
+        .or_else(|| crate::mfa::verify_mfa_token(mfa_token))
+        .ok_or_else(bad)?;
     if check_window_rate_limit(db, &format!("mfa_login:user:{id}"), 60, 10)
         .await
         .is_some()
@@ -1059,7 +1073,10 @@ async fn sign_in_mfa(
     }
     let otp = body["otp_code"].as_str();
     let backup = body["backup_code"].as_str();
-    if !crate::mfa::consume_for_sign_in(db, id, otp, backup).await? {
+    let mut new_device = None;
+    if let Some(claims) = &device {
+        new_device = Some(crate::device_verification::redeem(db, claims, otp).await?);
+    } else if !crate::mfa::consume_for_sign_in(db, id, otp, backup).await? {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Invalid verification code".into(),
@@ -1076,11 +1093,22 @@ async fn sign_in_mfa(
         .execute(db)
         .await?;
     let data = user_json(db, id).await?;
-    Ok((
+    let mut response = (
         auth_headers(&uid, &client, &token, expiry),
         Json(json!({ "data": data })),
     )
-        .into_response())
+        .into_response();
+    if let Some(user) = new_device {
+        // Trusted unless the user unticked the box: older clients do not send the field.
+        if body["remember_device"].as_bool().unwrap_or(true) {
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                crate::device_verification::trust_cookie(&user),
+            );
+        }
+        crate::device_verification::notify_new_device(db, user, headers, remote_ip);
+    }
+    Ok(response)
 }
 
 pub(crate) async fn issue_token(

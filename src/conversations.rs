@@ -2941,6 +2941,9 @@ fn validate_select_items(attrs: &Value) -> Result<(), ApiError> {
 fn parse_message_type(v: Option<&Value>) -> Result<i32, ApiError> {
     match v {
         None | Some(Value::Null) => Ok(1),
+        // Older integrations still send the numeric values.
+        Some(v) if *v == 0 || v == "0" => Ok(0),
+        Some(v) if *v == 1 || v == "1" => Ok(1),
         Some(Value::String(s)) => {
             idx(&MSG_TYPES, s).ok_or_else(|| unsupported_message_type_error(v))
         }
@@ -4120,19 +4123,27 @@ mod tests {
     }
 
     #[test]
-    fn parse_message_type_names_only() {
+    fn parse_message_type_names_and_legacy_numbers() {
         assert_eq!(parse_message_type(None).unwrap(), 1);
         assert_eq!(parse_message_type(Some(&Value::Null)).unwrap(), 1);
         assert_eq!(parse_message_type(Some(&json!("incoming"))).unwrap(), 0);
         assert_eq!(parse_message_type(Some(&json!("outgoing"))).unwrap(), 1);
         assert_eq!(parse_message_type(Some(&json!("activity"))).unwrap(), 2);
         assert_eq!(parse_message_type(Some(&json!("template"))).unwrap(), 3);
-        assert!(parse_message_type(Some(&json!(0))).is_err());
+        for (value, expected) in [
+            (json!(0), 0),
+            (json!("0"), 0),
+            (json!(1), 1),
+            (json!("1"), 1),
+        ] {
+            assert_eq!(parse_message_type(Some(&value)).unwrap(), expected);
+        }
         assert_eq!(
-            parse_message_type(Some(&json!(0))).unwrap_err().1,
-            "Invalid message_type \"0\". Use one of: outgoing, incoming."
+            parse_message_type(Some(&json!(2))).unwrap_err().1,
+            "Invalid message_type \"2\". Use one of: outgoing, incoming."
         );
-        assert!(parse_message_type(Some(&json!(1))).is_err());
+        assert!(parse_message_type(Some(&json!("2"))).is_err());
+        assert!(parse_message_type(Some(&json!(3))).is_err());
         assert!(parse_message_type(Some(&json!("unknown"))).is_err());
         assert!(parse_message_type(Some(&json!(true))).is_err());
     }
