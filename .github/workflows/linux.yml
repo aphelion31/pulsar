@@ -20,7 +20,7 @@ jobs:
       - name: Package binary, web client and database migrations
         run: |
           install -m 755 target/release/pulsar ./pulsar
-          tar czf pulsar-linux-amd64.tar.gz pulsar web/build/client migrations LICENSE LICENSE-CHATWOOT LICENSE-INKFOLK
+          tar czf pulsar-linux-amd64.tar.gz pulsar web/build/client migrations LICENSE LICENSE-MIT LICENSE-CHATWOOT LICENSE-INKFOLK
           sha256sum pulsar-linux-amd64.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
