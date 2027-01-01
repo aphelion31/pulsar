@@ -4,7 +4,7 @@ Thank you for helping keep Pulsar and its users safe.
 
 ## Reporting a vulnerability
 
-Report it through this [private form](https://github.com/aphelion31/pulsar/security/advisories/new). Please do not open a public issue. Describe a clear and realistic impact, the affected version, and the steps to reproduce it.
+Report it through this [private form](https://github.com/aphelionhq/pulsar/security/advisories/new). Please do not open a public issue. Describe a clear and realistic impact, the affected version, and the steps to reproduce it.
 
 Test on your own installation only, never on someone else's.
 

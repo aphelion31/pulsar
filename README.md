@@ -10,10 +10,10 @@
 </p>
 
 <p>
-  <a href="https://github.com/aphelion31/pulsar/actions/workflows/ci.yml"><img src="https://github.com/aphelion31/pulsar/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
-  <a href="https://github.com/aphelion31/pulsar/releases/latest"><img src="https://img.shields.io/github/v/release/aphelion31/pulsar?style=flat-square&amp;logo=github" alt="Release"></a>
-  <a href="https://github.com/aphelion31/pulsar/commits/develop"><img src="https://img.shields.io/github/last-commit/aphelion31/pulsar/develop?style=flat-square&amp;logo=github" alt="Last Commit"></a><!-- stars-badge:start -->
-  <a href="https://github.com/aphelion31/pulsar/stargazers"><img src="https://img.shields.io/github/stars/aphelion31/pulsar?style=flat-square&amp;logo=github" alt="GitHub Stars"></a><!-- stars-badge:end -->
+  <a href="https://github.com/aphelionhq/pulsar/actions/workflows/ci.yml"><img src="https://github.com/aphelionhq/pulsar/actions/workflows/ci.yml/badge.svg?branch=develop" alt="CI"></a>
+  <a href="https://github.com/aphelionhq/pulsar/releases/latest"><img src="https://img.shields.io/github/v/release/aphelionhq/pulsar?style=flat-square&amp;logo=github" alt="Release"></a>
+  <a href="https://github.com/aphelionhq/pulsar/commits/develop"><img src="https://img.shields.io/github/last-commit/aphelionhq/pulsar/develop?style=flat-square&amp;logo=github" alt="Last Commit"></a><!-- stars-badge:start -->
+  <a href="https://github.com/aphelionhq/pulsar/stargazers"><img src="https://img.shields.io/github/stars/aphelionhq/pulsar?style=flat-square&amp;logo=github" alt="GitHub Stars"></a><!-- stars-badge:end -->
   <a href="Cargo.toml"><img src="docs/badges/rust.svg" alt="Rust"></a>
   <a href="web/package.json"><img src="docs/badges/react-router.svg" alt="React Router"></a>
   <a href="LICENSE"><img src="docs/badges/license.svg" alt="License"></a>
@@ -23,8 +23,8 @@
 
 <div align="center">
 
-  <a href="https://github.com/aphelion31/pulsar/releases/download/readme-assets/pulsar-showcase.mp4">
-    <img src="https://github.com/aphelion31/pulsar/releases/download/readme-assets/pulsar-showcase.webp?v=2" alt="Pulsar product showcase" width="900">
+  <a href="https://github.com/aphelionhq/pulsar/releases/download/readme-assets/pulsar-showcase.mp4">
+    <img src="https://github.com/aphelionhq/pulsar/releases/download/readme-assets/pulsar-showcase.webp?v=2" alt="Pulsar product showcase" width="900">
   </a>
 
   <p><em>Pulsar workspace tour — click to watch the full HD MP4</em></p>
@@ -215,7 +215,7 @@ BASE=http://127.0.0.1:3000 tools/chatwoot-issues.sh   # regression checks
 
 ## Star History
 
-<a href="https://github.com/aphelion31/pulsar/stargazers">
+<a href="https://github.com/aphelionhq/pulsar/stargazers">
   <img src="docs/images/star-history.svg" alt="Pulsar cumulative GitHub stars over time" width="800">
 </a>
 
@@ -226,6 +226,6 @@ BASE=http://127.0.0.1:3000 tools/chatwoot-issues.sh   # regression checks
 
 ## Security & License
 
-Found a vulnerability? Please report it privately via [GitHub security advisories](https://github.com/aphelion31/pulsar/security/advisories/new).
+Found a vulnerability? Please report it privately via [GitHub security advisories](https://github.com/aphelionhq/pulsar/security/advisories/new).
 
-Thanks to everyone who [contributes](https://github.com/aphelion31/pulsar/graphs/contributors), and to the Chatwoot team and community. Pulsar is released under the MIT License (see [`LICENSE`](LICENSE)), including schema and API compatibility derived from Chatwoot (MIT, © Chatwoot Inc., see [`LICENSE-CHATWOOT`](LICENSE-CHATWOOT)). Chatwoot's `enterprise/` code is under a separate license and is not used.
+Thanks to everyone who [contributes](https://github.com/aphelionhq/pulsar/graphs/contributors), and to the Chatwoot team and community. Pulsar is released under the MIT License (see [`LICENSE`](LICENSE)), including schema and API compatibility derived from Chatwoot (MIT, © Chatwoot Inc., see [`LICENSE-CHATWOOT`](LICENSE-CHATWOOT)). Chatwoot's `enterprise/` code is under a separate license and is not used.

@@ -4,7 +4,7 @@ Thanks for taking the time to contribute! :tada::+1:
 
 ## Issues
 
-- Use the bug report or feature request form.
+- Use the bug report form for bugs. New features start as a proposal, see [GOVERNANCE.md](https://github.com/aphelionhq/.github/blob/main/GOVERNANCE.md).
 - Report security problems privately, see [SECURITY.md](SECURITY.md).
 - Closed issues are locked after 30 quiet days. Open a new one if the problem comes back.
 
