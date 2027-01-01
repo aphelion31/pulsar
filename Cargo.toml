@@ -3,7 +3,7 @@ name = "pulsar"
 version = "1.23.0"
 edition = "2024"
 description = "Pulsar: lightweight Rust rewrite of Chatwoot with a React Router frontend"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 aes-gcm = "0.10"
