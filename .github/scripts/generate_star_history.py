@@ -149,18 +149,18 @@ def sync_readme(readme_text: str, repository: str, star_count: int) -> str:
 
 def self_test() -> None:
     today = dt.date(2026, 11, 27)
-    empty_svg = render_svg("aphelion31/pulsar", [], today=today)
+    empty_svg = render_svg("aphelionhq/pulsar", [], today=today)
     ET.fromstring(empty_svg)
     assert "0 stars" in empty_svg
     assert "+0 this week so far" in empty_svg
 
-    few_svg = render_svg("aphelion31/pulsar", [today - dt.timedelta(days=14), today - dt.timedelta(days=1), today], today=today)
+    few_svg = render_svg("aphelionhq/pulsar", [today - dt.timedelta(days=14), today - dt.timedelta(days=1), today], today=today)
     ET.fromstring(few_svg)
     assert "3 stars" in few_svg
     assert "+2 this week so far" in few_svg
 
     many = [today - dt.timedelta(days=i % 120) for i in range(1500)]
-    many_svg = render_svg("aphelion31/pulsar", many, today=today)
+    many_svg = render_svg("aphelionhq/pulsar", many, today=today)
     ET.fromstring(many_svg)
     assert "1,500 stars" in many_svg
 
@@ -168,17 +168,17 @@ def self_test() -> None:
         "<p><!-- stars-badge:start --><!-- stars-badge:end --></p>\n"
         "<!-- star-history:start --><!-- star-history:end -->\n"
     )
-    hidden = sync_readme(sample, "aphelion31/pulsar", 0)
+    hidden = sync_readme(sample, "aphelionhq/pulsar", 0)
     assert "GitHub Stars" not in hidden and "Star History" not in hidden
-    shown = sync_readme(hidden, "aphelion31/pulsar", 5)
+    shown = sync_readme(hidden, "aphelionhq/pulsar", 5)
     assert "GitHub Stars" in shown and "Star History" in shown
-    assert sync_readme(shown, "aphelion31/pulsar", 5) == shown
-    assert sync_readme(shown, "aphelion31/pulsar", 0) == hidden
+    assert sync_readme(shown, "aphelionhq/pulsar", 5) == shown
+    assert sync_readme(shown, "aphelionhq/pulsar", 0) == hidden
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", default="aphelion31/pulsar")
+    parser.add_argument("--repo", default="aphelionhq/pulsar")
     parser.add_argument("--output", type=Path, default=Path("docs/images/star-history.svg"))
     parser.add_argument("--readme", type=Path, default=Path("README.md"))
     parser.add_argument("--self-test", action="store_true")

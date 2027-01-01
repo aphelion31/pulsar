@@ -16,7 +16,7 @@ concurrency:
 jobs:
   lock:
     runs-on: ubuntu-latest
-    if: github.repository == 'aphelion31/pulsar'
+    if: github.repository == 'aphelionhq/pulsar'
     steps:
       - uses: dessant/lock-threads@v5
         with:
